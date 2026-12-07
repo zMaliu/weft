@@ -40,6 +40,7 @@ export function emptyProjectDoc({ idea, name }) {
       updatedAt: at,
       step: 'clarify',
       origin: { kind: 'direct' },
+      localPath: '',
     },
     clarify: {
       round: 1,
@@ -82,6 +83,7 @@ function normalizeDoc(raw) {
       createdAt: raw.project.createdAt || nowIso(),
       updatedAt: raw.project.updatedAt || nowIso(),
       step: STEPS.includes(raw.project.step) ? raw.project.step : 'clarify',
+      localPath: str(raw.project.localPath),
       origin: raw.project.origin && typeof raw.project.origin === 'object'
         ? {
             kind: ['idea', 'github'].includes(raw.project.origin.kind) ? raw.project.origin.kind : 'direct',
@@ -152,6 +154,9 @@ function normalizeDoc(raw) {
       files: Number(raw.scaffold.files) || 0,
       testCommand: str(raw.scaffold.testCommand),
       notes: str(raw.scaffold.notes),
+      fileMap: arr(raw.scaffold.fileMap).map((f) => ({ path: str(f && f.path), content: str(f && f.content) })).filter((f) => f.path),
+      localFiles: Number(raw.scaffold.localFiles) || 0,
+      localNote: str(raw.scaffold.localNote),
     } : null,
     reviews: arr(raw.reviews).slice(0, 20).map((r) => ({
       id: str(r.id) || 'rv_' + Math.random().toString(36).slice(2, 8),
@@ -316,7 +321,11 @@ export function projectPayload(doc) {
     scenarios: clone(doc.scenarios),
     scenarioDraft: clone(doc.scenarioDraft),
     taskPlanDraft: clone(doc.taskPlanDraft),
-    scaffold: clone(doc.scaffold),
+    scaffold: (() => {
+      const s = clone(doc.scaffold);
+      if (s) delete s.fileMap;
+      return s;
+    })(),
     reviews: clone(doc.reviews),
     progress: clone(doc.progress),
     stats: {
@@ -441,10 +450,11 @@ export async function createProjectFromGithub(meta) {
   return saveProject(doc);
 }
 
-export async function createProject({ idea, name, origin, summary, step }) {
+export async function createProject({ idea, name, origin, summary, step, localPath }) {
   const text = str(idea);
   if (text.length < 6) throw v2Error(400, '请用一句话说清想法（至少 6 个字）');
   const doc = emptyProjectDoc({ idea: text, name });
+  doc.project.localPath = str(localPath);
   if (origin && ['idea', 'github'].includes(origin.kind)) {
     doc.project.origin = {
       kind: origin.kind,
@@ -460,7 +470,7 @@ export async function createProject({ idea, name, origin, summary, step }) {
   return saveProject(doc);
 }
 
-export async function createProjectFromIdea(ideaDoc) {
+export async function createProjectFromIdea(ideaDoc, localPath = '') {
   const analysis = ideaDoc.analysis || {};
   const summary = {
     users: str(analysis.targetUsers),
@@ -476,6 +486,7 @@ export async function createProjectFromIdea(ideaDoc) {
     origin: { kind: 'idea', ideaId: ideaDoc.id },
     summary,
     step: 'framework',
+    localPath,
   });
   return doc;
 }
@@ -584,6 +595,19 @@ function normalizeIdea(raw) {
     name: str(raw.name) || str(raw.idea).slice(0, 14) || '未命名想法',
     status: ['draft', 'analyzed', 'transferred'].includes(raw.status) ? raw.status : 'draft',
     analysis: raw.analysis && typeof raw.analysis === 'object' ? raw.analysis : null,
+    analysisStale: Boolean(raw.analysisStale),
+    qa: arr(raw.qa).slice(0, 5).map((r, i) => ({
+      round: Number(r && r.round) || i + 1,
+      questions: arr(r && r.questions).map((q, j) => ({
+        id: str(q && q.id) || 'q' + (j + 1),
+        question: str(q && q.question),
+        why: str(q && q.why),
+      })).filter((q) => q.question),
+      answers: arr(r && r.answers).map((a) => ({
+        question: str(a && a.question),
+        answer: str(a && a.answer),
+      })).filter((a) => a.question),
+    })),
     projectId: str(raw.projectId) || null,
     createdAt: raw.createdAt || nowIso(),
     updatedAt: raw.updatedAt || nowIso(),
@@ -599,6 +623,8 @@ export function emptyIdeaDoc({ idea, name }) {
     name: str(name) || text.slice(0, 14) || '未命名想法',
     status: 'draft',
     analysis: null,
+    analysisStale: false,
+    qa: [],
     projectId: null,
     createdAt: at,
     updatedAt: at,
@@ -665,10 +691,51 @@ export async function listIdeas() {
   return out;
 }
 
+export async function updateIdea(id, { idea, name }) {
+  const doc = await readIdea(id);
+  if (!doc) throw v2Error(404, '想法不存在：' + id);
+  if (idea != null) {
+    const text = str(idea);
+    if (text.length < 6) throw v2Error(400, '想法至少 6 个字');
+    doc.idea = text;
+  }
+  if (name != null) doc.name = str(name) || doc.idea.slice(0, 14);
+  if (doc.analysis) doc.analysisStale = true;
+  return saveIdea(doc);
+}
+
+export async function saveIdeaQuestions(id, round, questions) {
+  const doc = await readIdea(id);
+  if (!doc) throw v2Error(404, '想法不存在：' + id);
+  const n = Number(round) || (doc.qa.length + 1);
+  const list = arr(questions).map((q, i) => ({ id: str(q && q.id) || 'q' + (i + 1), question: str(q && q.question), why: str(q && q.why) })).filter((q) => q.question);
+  const idx = doc.qa.findIndex((r) => r.round === n);
+  if (idx >= 0) doc.qa[idx].questions = list;
+  else doc.qa.push({ round: n, questions: list, answers: [] });
+  doc.qa.sort((a, b) => a.round - b.round);
+  doc.qa = doc.qa.slice(0, 5);
+  doc.analysisStale = Boolean(doc.analysis);
+  return saveIdea(doc);
+}
+
+export async function saveIdeaAnswers(id, round, answers) {
+  const doc = await readIdea(id);
+  if (!doc) throw v2Error(404, '想法不存在：' + id);
+  const n = Number(round) || (doc.qa.length || 1);
+  const list = arr(answers).map((a) => ({ question: str(a && a.question), answer: str(a && a.answer) })).filter((a) => a.question);
+  const idx = doc.qa.findIndex((r) => r.round === n);
+  if (idx >= 0) doc.qa[idx].answers = list;
+  else doc.qa.push({ round: n, questions: [], answers: list });
+  doc.qa.sort((a, b) => a.round - b.round);
+  doc.analysisStale = Boolean(doc.analysis);
+  return saveIdea(doc);
+}
+
 export async function saveIdeaAnalysis(id, analysis) {
   const doc = await readIdea(id);
   if (!doc) throw v2Error(404, '想法不存在：' + id);
   doc.analysis = analysis;
+  doc.analysisStale = false;
   doc.status = 'analyzed';
   return saveIdea(doc);
 }

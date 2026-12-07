@@ -93,7 +93,7 @@ async function ghFetch(path, { token, method = 'GET', body } = {}) {
       Authorization: 'Bearer ' + auth,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'loom-workbench',
+      'User-Agent': 'weft-workbench',
       'Content-Type': 'application/json',
     },
     body: body ? JSON.stringify(body) : undefined,
@@ -393,7 +393,7 @@ export async function getRepoExtras(fullName) {
   return { languages: languages && typeof languages === 'object' ? languages : {}, folders: dirs.slice(0, 12) };
 }
 
-export function repoNameFrom(name, fallback = 'loom-project') {
+export function repoNameFrom(name, fallback = 'weft-project') {
   const raw = str(name).toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/-+/g, '-')

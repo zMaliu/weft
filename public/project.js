@@ -148,8 +148,24 @@ export async function mount(root, ctx) {
     const errorHTML = S.error
       ? '<p class="inline-error page-error" role="alert">' + esc(S.error) + '</p>'
       : '';
-    root.innerHTML = '<div class="view project-view">' + jobHTML + errorHTML +
+    const localPath = S.data && S.data.project ? S.data.project.localPath : '';
+    const localPathHTML = localPath
+      ? '<div class="project-local-path mono"><span>本地目录：</span><code>' + esc(localPath) + '</code>' +
+          '<button type="button" class="btn btn--text" data-copy-local-path>复制</button></div>'
+      : '';
+    root.innerHTML = '<div class="view project-view">' + jobHTML + errorHTML + localPathHTML +
       '<section class="step-root" id="step-root"></section></div>';
+    const copyPathBtn = root.querySelector('[data-copy-local-path]');
+    if (copyPathBtn) {
+      copyPathBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(localPath);
+          showToast('路径已复制');
+        } catch {
+          showToast('复制失败，请手动选择路径', 'bad');
+        }
+      });
+    }
     const stepRoot = root.querySelector('#step-root');
     let step;
     try {

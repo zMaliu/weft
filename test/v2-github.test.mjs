@@ -51,7 +51,7 @@ test.after(async () => {
 
 test('仓库名从项目名生成合法 slug', () => {
   assert.equal(mod.repoNameFrom('Flower Shop v0.1'), 'flower-shop-v0.1');
-  assert.equal(mod.repoNameFrom('花店'), 'loom-project');
+  assert.equal(mod.repoNameFrom('花店'), 'weft-project');
   assert.equal(mod.repoNameFrom('', 'loom-abc'), 'loom-abc');
 });
 

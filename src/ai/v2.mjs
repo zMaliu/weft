@@ -1,7 +1,7 @@
 // v2 AI：面向不懂工程用户的「想法验证 → 澄清 → 画像 → 框架 → 架构 → 建议」链路，
 // 以及导入已有仓库时的结构分析（analyzeRepository）、初版代码框架生成（generateScaffold）、
 // 代码审核（reviewCode）、任务分配（assignTasks）、任务规划（planTasks）、
-// 场景说明建议（suggestScenarios）与模块审核清单建议（suggestChecklists）。
+// 场景说明建议（suggestScenarios）、模块审核清单建议（suggestChecklists）与多轮想法追问（askIdea）。
 // 与 v1（规格四关）独立维护：这里不改任何旧函数行为，只复用 client / errors / run。
 // 由 server 的 v2 API 调用；返回严格按约定 schema，失败语义与 v1 一致：
 //   校验不过 → 带具体错误重试一次 → 仍不过抛 AiError(422, detail.errors)。
@@ -15,6 +15,7 @@ import {
   buildRefineFrameworkMessages,
   buildAdviceMessages,
   buildValidateIdeaMessages,
+  buildAskIdeaMessages,
   buildArchitectureMessages,
   buildRefineArchitectureMessages,
   buildAnalyzeRepositoryMessages,
@@ -602,6 +603,32 @@ function normalizeQa(qa) {
   });
 }
 
+/** 多轮问答：[{ round, questions:[{question}], answers:[{question,answer}] }]，兼容旧 [{q,a}]。 */
+function normalizeIdeaQaRounds(qa) {
+  return arr(qa).map((entry, index) => {
+    const o = isObj(entry) ? entry : {};
+    const questions = arr(o.questions)
+      .map((q) => ({ question: str(isObj(q) ? q.question : q) }))
+      .filter((q) => q.question);
+    const answers = arr(o.answers)
+      .map((a) => ({ question: str(a && a.question), answer: str(a && a.answer) }))
+      .filter((a) => a.question);
+    if (questions.length === 0 && str(o.q)) questions.push({ question: str(o.q) });
+    if (answers.length === 0 && (str(o.q) || str(o.a))) answers.push({ question: str(o.q), answer: str(o.a) });
+    const round = num(o.round);
+    return { round: Number.isInteger(round) && round > 0 ? round : index + 1, questions, answers };
+  });
+}
+
+function requireIdeaRound(round) {
+  if (round == null || round === '') return 1;
+  const n = num(round);
+  if (!Number.isInteger(n) || n < 1 || n > 5) {
+    throw new AiError(400, 'askIdea 的 round 必须是 1~5 的整数', { code: 'AI_ROUND_INVALID', field: 'round', value: round });
+  }
+  return n;
+}
+
 // ────────────── 对外五个函数 ──────────────
 
 export async function askClarify(input = {}) {
@@ -681,9 +708,11 @@ export async function validateIdea(input = {}) {
   const src = isObj(input) ? input : {};
   const idea = requireIdea(src.idea, 'validateIdea');
   const name = str(src.name);
+  // qa 可选：传了就作为判断证据，旧调用不传保持原行为。
+  const qa = normalizeIdeaQaRounds(src.qa);
   const { value } = await generateValidated({
     stage: 'v2:validateIdea',
-    messages: buildValidateIdeaMessages({ idea, name }),
+    messages: buildValidateIdeaMessages({ idea, name, qa }),
     validate: (raw) => validateIdeaAnalysis(raw),
   });
   return { analysis: value };
@@ -1245,3 +1274,72 @@ export async function suggestChecklists(input = {}) {
   });
   return { modules: value.modules };
 }
+// ────────────── 20) 多轮想法追问 ──────────────
+
+export function normalizeAskIdeaQuestions(raw) {
+  const src = isObj(raw) ? raw : {};
+  return {
+    questions: arr(src.questions).map((item) => {
+      const o = isObj(item) ? item : {};
+      return { id: str(o.id), question: str(o.question), why: str(o.why) };
+    }),
+  };
+}
+
+export function validateAskIdeaQuestions(raw, options = {}) {
+  const node = normalizeAskIdeaQuestions(raw);
+  const round = Number(options.round) || 1;
+  const errors = [];
+
+  // 第 5 轮是最后一轮：2~3 个收尾问题；其余轮次 3~5 个。
+  if (round >= 5) countRange(errors, 'questions', node.questions, 2, 3);
+  else countRange(errors, 'questions', node.questions, 3, 5);
+
+  const previousQuestions = new Set();
+  arr(options.previous).forEach((entry) => {
+    arr(entry && entry.questions).forEach((item) => {
+      const text = typeof item === 'string' ? item : str(item && item.question);
+      if (text) previousQuestions.add(text.toLowerCase());
+    });
+    arr(entry && entry.answers).forEach((item) => {
+      const text = str(item && item.question);
+      if (text) previousQuestions.add(text.toLowerCase());
+    });
+  });
+
+  const seenIds = new Set();
+  node.questions.forEach((question, i) => {
+    const at = 'questions[' + i + ']';
+    if (!question.id) {
+      errors.push(at + '.id: 不能为空');
+    } else if (!/^q\d+$/.test(question.id)) {
+      errors.push(at + '.id: 不符合规范（' + question.id + '，小写 q + 数字，例如 q1）');
+    }
+    if (question.id) {
+      if (seenIds.has(question.id)) errors.push(at + '.id: 重复（' + question.id + '）');
+      seenIds.add(question.id);
+    }
+    if (!question.question) errors.push(at + '.question: 不能为空（一句具体问题）');
+    if (!question.why) errors.push(at + '.why: 不能为空（一句话说明为什么问）');
+    if (question.question && previousQuestions.has(question.question.toLowerCase())) {
+      errors.push(at + '.question: 不要重复之前轮次问过的问题（' + question.question + '）');
+    }
+  });
+
+  return { node, errors: dedupe(errors) };
+}
+
+export async function askIdea(input = {}) {
+  const src = isObj(input) ? input : {};
+  const idea = requireIdea(src.idea, 'askIdea');
+  const name = str(src.name);
+  const round = requireIdeaRound(src.round);
+  const previous = normalizeIdeaQaRounds(src.previous);
+  const { value } = await generateValidated({
+    stage: 'v2:askIdea',
+    messages: buildAskIdeaMessages({ idea, name, round, previous }),
+    validate: (raw) => validateAskIdeaQuestions(raw, { round, previous }),
+  });
+  return { questions: value.questions };
+}
+

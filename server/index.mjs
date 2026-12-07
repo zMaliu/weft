@@ -6,7 +6,8 @@
 import { createServer } from 'node:http';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 
 import { fileURLToPath } from 'node:url';
 import { dirname, extname, join, resolve, sep } from 'node:path';
@@ -51,6 +52,9 @@ import {
   saveFramework as saveV2Framework,
   saveGithub as saveV2Github,
   saveIdeaAnalysis as saveV2IdeaAnalysis,
+  saveIdeaAnswers as saveV2IdeaAnswers,
+  saveIdeaQuestions as saveV2IdeaQuestions,
+  updateIdea as updateV2Idea,
   saveProject as saveV2Project,
   saveTasks as saveV2Tasks,
   setStep as setV2Step,
@@ -92,7 +96,56 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
+const FS_ROOT = process.env.LOOM_FS_ROOT || homedir();
+
+function isInsideRoot(target, root) {
+  return target === root || target.startsWith(root + sep);
+}
+
+function expandPath(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  const expanded = raw === '~' ? homedir() : (raw.startsWith('~/') ? homedir() + raw.slice(1) : raw);
+  return resolve(expanded);
+}
+
+async function resolveFsRoot() {
+  try {
+    return await realpath(FS_ROOT);
+  } catch {
+    return FS_ROOT;
+  }
+}
+
+async function writeScaffoldLocal(dir, files) {
+  const root = await resolveFsRoot();
+  const real = await realpath(dir);
+  if (!isInsideRoot(real, root)) return { written: 0, note: '本地目录不在允许范围内，未写入' };
+  const entries = await readdir(real);
+  if (entries.length) return { written: 0, note: '本地目录非空，未写入' };
+  let written = 0;
+  for (const file of files) {
+    const target = resolve(real, file.path);
+    if (!isInsideRoot(target, real)) continue;
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, file.content, 'utf8');
+    written += 1;
+  }
+  return { written, note: '' };
+}
+
+async function normalizeLocalPath(value) {
+  const target = expandPath(value);
+  if (!target) return '';
+  const root = await resolveFsRoot();
+  const real = await realpath(target).catch(() => '');
+  if (!real) throw httpError(400, '本地目录不存在：' + target);
+  if (!isInsideRoot(real, root)) throw httpError(400, '只能选择 ' + root + ' 下的目录');
+  const info = await stat(real);
+  if (!info.isDirectory()) throw httpError(400, '请选择文件夹，不是文件');
+  return real;
+}
 const BODY_LIMIT = 8 * 1024 * 1024;
 const JOB_TTL = 60 * 60 * 1000;
 
@@ -390,7 +443,7 @@ async function bootstrapGithubProject(doc, { privateRepo = true } = {}) {
   if (!status.connected) return { github: null, error: null };
   try {
     const repo = await createGithubRepo({
-      name: repoNameFrom(doc.project.name, 'loom-' + doc.project.id.slice(0, 8)),
+      name: repoNameFrom(doc.project.name, 'weft-' + doc.project.id.slice(0, 8)),
       privateRepo,
       description: doc.project.idea,
     });
@@ -472,6 +525,40 @@ async function handleApi(req, res, url) {
     return sendJson(res, 202, { ok: true, event: req.headers['x-github-event'] || '' });
   }
 
+  if (path === '/api/v2/fs/list' && method === 'GET') {
+    const root = await resolveFsRoot();
+    const requested = url.searchParams.get('path') || root;
+    const target = expandPath(requested);
+    const real = await realpath(target).catch(() => '');
+    if (!real) throw httpError(404, '目录不存在：' + target);
+    if (!isInsideRoot(real, root)) throw httpError(400, '只能浏览 ' + root + ' 下的目录');
+    const info = await stat(real);
+    if (!info.isDirectory()) throw httpError(400, '不是文件夹：' + real);
+    const entries = await readdir(real, { withFileTypes: true });
+    const dirs = entries
+      .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+      .map((e) => ({ name: e.name, path: join(real, e.name) }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh'));
+    return sendJson(res, 200, {
+      ok: true,
+      root,
+      path: real,
+      parent: real === root ? null : dirname(real),
+      dirs,
+    });
+  }
+
+  if (path === '/api/v2/fs/mkdir' && method === 'POST') {
+    const body = await readBody(req);
+    const target = expandPath(body.path);
+    if (!target) throw httpError(400, '请填写目录路径');
+    const root = await resolveFsRoot();
+    await mkdir(target, { recursive: true });
+    const real = await realpath(target);
+    if (!isInsideRoot(real, root)) throw httpError(400, '只能创建 ' + root + ' 下的目录');
+    return sendJson(res, 200, { ok: true, path: real });
+  }
+
   // ── v5 想法验证区 + 设置 ─────────────────────────────────────────
   if (path === '/api/v2/ideas' && method === 'GET') {
     return sendJson(res, 200, { ideas: await listV2Ideas() });
@@ -488,12 +575,40 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { idea, analysis: idea.analysis });
   }
 
+  if (path === '/api/v2/ideas' && method === 'PATCH') {
+    const body = await readBody(req);
+    const idea = await updateV2Idea(body.idea, { idea: body.ideaText, name: body.name });
+    return sendJson(res, 200, { ok: true, idea, analysis: idea.analysis });
+  }
+
+  if (path === '/api/v2/ideas/ask' && method === 'POST') {
+    const body = await readBody(req);
+    const idea = await requireV2Idea(body.idea);
+    const ai = await requireV2Ai();
+    const job = startJob('v2:idea-ask', async () => {
+      const round = Number(body.round) || (idea.qa.length + 1);
+      if (round > 5) throw httpError(409, '最多追问 5 轮');
+      const res = await ai.askIdea({ idea: idea.idea, name: idea.name, round, previous: idea.qa });
+      const saved = await saveV2IdeaQuestions(idea.id, round, res.questions);
+      return { questions: res.questions, qa: saved.qa };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/ideas/answers' && method === 'POST') {
+    const body = await readBody(req);
+    const idea = await requireV2Idea(body.idea);
+    const round = Number(body.round) || (idea.qa.length || 1);
+    const saved = await saveV2IdeaAnswers(idea.id, round, body.answers);
+    return sendJson(res, 200, { ok: true, qa: saved.qa, analysisStale: saved.analysisStale });
+  }
+
   if (path === '/api/v2/ideas/analyze' && method === 'POST') {
     const body = await readBody(req);
     const idea = await requireV2Idea(body.idea);
     const ai = await requireV2Ai();
     const job = startJob('v2:idea', async () => {
-      const res = await ai.validateIdea({ idea: idea.idea, name: idea.name });
+      const res = await ai.validateIdea({ idea: idea.idea, name: idea.name, qa: idea.qa });
       await saveV2IdeaAnalysis(idea.id, res.analysis);
       return { analysis: res.analysis };
     });
@@ -505,7 +620,8 @@ async function handleApi(req, res, url) {
     const idea = await requireV2Idea(body.idea);
     if (!idea.analysis) throw httpError(409, '先完成想法验证，再转入主工作区');
     if (idea.projectId) throw httpError(409, '这个想法已经转入主工作区：' + idea.projectId);
-    const doc = await createV2ProjectFromIdea(idea);
+    const localPath = body.localPath ? await normalizeLocalPath(body.localPath) : '';
+    const doc = await createV2ProjectFromIdea(idea, localPath);
     await markV2IdeaTransferred(idea.id, doc.project.id);
     const boot = await bootstrapGithubProject(doc);
     return sendJson(res, 201, {
@@ -791,7 +907,7 @@ async function handleApi(req, res, url) {
       const status = await githubStatus();
       if (status.connected) {
         try {
-          const repo = await createGithubRepo({ name: repoNameFrom(doc.project.name, 'loom-' + doc.project.id.slice(0, 8)), privateRepo: true, description: doc.project.idea });
+          const repo = await createGithubRepo({ name: repoNameFrom(doc.project.name, 'weft-' + doc.project.id.slice(0, 8)), privateRepo: true, description: doc.project.idea });
           doc.github = repo;
           await saveV2Github(doc, repo);
           void ensureWebhookForDoc(doc).catch(() => {});
@@ -814,7 +930,7 @@ async function handleApi(req, res, url) {
     const doc = await requireV2Doc(body.project);
     if (doc.github) return sendJson(res, 409, { error: '这个项目已经关联仓库：' + doc.github.fullName });
     const repo = await createGithubRepo({
-      name: repoNameFrom(body.name || doc.project.name, 'loom-' + doc.project.id.slice(0, 8)),
+      name: repoNameFrom(body.name || doc.project.name, 'weft-' + doc.project.id.slice(0, 8)),
       privateRepo: body.private !== false,
       description: doc.project.idea,
     });
@@ -857,6 +973,25 @@ async function handleApi(req, res, url) {
     }
     await saveV2Project(doc);
     return sendJson(res, 200, { ok: true, created, tasks: doc.framework.tasks });
+  }
+
+  if (path === '/api/v2/project/scaffold/files' && method === 'GET') {
+    const doc = await requireV2Doc(url.searchParams.get('id'));
+    if (!doc.scaffold) throw httpError(404, '这个项目还没有生成初版框架');
+    return sendJson(res, 200, {
+      ok: true,
+      scaffold: {
+        branch: doc.scaffold.branch,
+        pr: doc.scaffold.pr,
+        prUrl: doc.scaffold.prUrl,
+        commit: doc.scaffold.commit,
+        commitUrl: doc.scaffold.commitUrl,
+        files: doc.scaffold.files,
+        testCommand: doc.scaffold.testCommand,
+        notes: doc.scaffold.notes,
+      },
+      files: doc.scaffold.fileMap || [],
+    });
   }
 
   if (path === '/api/v2/project/scaffold' && method === 'POST') {
@@ -908,7 +1043,13 @@ async function handleApi(req, res, url) {
         files: res.scaffold.files.length,
         testCommand: res.scaffold.testCommand,
         notes: res.scaffold.notes,
+        fileMap: res.scaffold.files.map((f) => ({ path: f.path, content: f.content })),
       };
+      if (latest.project.localPath) {
+        const local = await writeScaffoldLocal(latest.project.localPath, res.scaffold.files).catch((err) => ({ written: 0, note: '写入本地失败：' + err.message }));
+        latest.scaffold.localFiles = local.written;
+        latest.scaffold.localNote = local.note;
+      }
       await saveV2Project(latest);
       return { scaffold: latest.scaffold, analysis: res.scaffold.notes };
     });

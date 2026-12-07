@@ -78,7 +78,61 @@ function scaffoldFileCount(scaffold) {
   return Number.isFinite(n) ? n : 0;
 }
 
+function buildScaffoldTree(files) {
+  const root = { dirs: new Map(), files: [] };
+  for (const file of files) {
+    const parts = String(file.path || '').split('/').filter(Boolean);
+    let node = root;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const name = parts[i];
+      if (!node.dirs.has(name)) node.dirs.set(name, { dirs: new Map(), files: [] });
+      node = node.dirs.get(name);
+    }
+    node.files.push(file);
+  }
+  return root;
+}
+
+function scaffoldTreeHTML(node, depth, selectedPath) {
+  const pad = depth * 12;
+  let out = '';
+  for (const name of [...node.dirs.keys()].sort((a, b) => a.localeCompare(b))) {
+    out += '<div class="code-dir mono" style="padding-left:' + pad + 'px">' + esc(name) + '/</div>' + scaffoldTreeHTML(node.dirs.get(name), depth + 1, selectedPath);
+  }
+  for (const file of [...node.files].sort((a, b) => a.path.localeCompare(b.path))) {
+    const active = file.path === selectedPath;
+    out += '<button type="button" class="code-file mono' + (active ? ' is-active' : '') + '" data-code-file="' + esc(file.path) + '" style="padding-left:' + (pad + 4) + 'px">' + esc(file.path.split('/').pop()) + '</button>';
+  }
+  return out;
+}
+
+function scaffoldFilesHTML(data, scaffold, github) {
+  const files = Array.isArray(data._scaffoldFiles) ? data._scaffoldFiles : [];
+  if (!files.length) return '';
+  const selectedPath = data._scaffoldFileSelected || files[0].path;
+  const selected = files.find((f) => f.path === selectedPath) || files[0];
+  const tree = buildScaffoldTree(files);
+  const prNumber = Number(scaffold.pr) || 0;
+  const prHref = scaffold.prUrl || ((github.url || '') + '/pull/' + prNumber);
+  const open = data._scaffoldFilesOpen !== false;
+  const treeMarkup = scaffoldTreeHTML(tree, 0, selectedPath);
+  return '<details class="scaffold-files"' + (open ? ' open' : '') + '>' +
+    '<summary><span>初版代码</span><span class="mono">' + files.length + ' 个文件</span></summary>' +
+    '<div class="scaffold-files-meta mono">' + esc(github.fullName || '') +
+      (scaffold.branch ? ' · 分支 ' + esc(scaffold.branch) : '') +
+      (prNumber ? ' · <a href="' + esc(prHref) + '" target="_blank" rel="noopener">PR #' + prNumber + ' ↗</a>' : '') +
+    '</div>' +
+    '<div class="scaffold-files-body">' +
+      '<div class="code-tree">' + treeMarkup + '</div>' +
+      '<div class="code-pane"><div class="code-current mono">' + esc(selected.path) + '</div>' +
+        '<pre class="code-view"><code>' + esc(selected.content || '') + '</code></pre>' +
+      '</div>' +
+    '</div>' +
+  '</details>';
+}
+
 function scaffoldHTML(data, busy) {
+
   const github = data.github;
   const scaffold = data.scaffold;
   if (!github) return '';
@@ -112,10 +166,13 @@ function scaffoldHTML(data, busy) {
   }
   return '<div class="scaffold-line">' +
     '<span class="scaffold-info mono">' + detail + ' · ' + esc(scaffold.testCommand || '暂无测试命令') + '</span>' +
-    '<button type="button" class="btn btn--text" data-action="scaffold" data-force="1"' + (busy ? ' disabled' : '') + '>' +
-      (busy ? '正在生成代码框架…' : '重新生成') +
-    '</button>' +
-  '</div>';
+    '<div class="scaffold-actions">' +
+      ((status === 'pr_open' || status === 'merged') ? '<button type="button" class="btn btn--text" data-action="scaffold-files">查看初版代码</button>' : '') +
+      '<button type="button" class="btn btn--text" data-action="scaffold" data-force="1"' + (busy ? ' disabled' : '') + '>' +
+        (busy ? '正在生成代码框架…' : '重新生成') +
+      '</button>' +
+    '</div>' +
+  '</div>' + scaffoldFilesHTML(data, scaffold, github);
 }
 
 export function createArchitectureStep(ctx) {
@@ -161,6 +218,49 @@ export function createArchitectureStep(ctx) {
       root.querySelectorAll('button, input').forEach((el) => { el.disabled = true; });
     }
     const live = ctx.data().architecture;
+
+    const filesDetails = root.querySelector('.scaffold-files');
+    if (filesDetails) filesDetails.addEventListener('toggle', () => { data._scaffoldFilesOpen = filesDetails.open; });
+    root.querySelectorAll('[data-code-file]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const path = btn.getAttribute('data-code-file');
+        const files = Array.isArray(ctx.data()._scaffoldFiles) ? ctx.data()._scaffoldFiles : [];
+        const file = files.find((f) => f.path === path);
+        if (!file) return;
+        ctx.data()._scaffoldFileSelected = path;
+        root.querySelectorAll('[data-code-file]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        const current = root.querySelector('.code-current');
+        if (current) current.textContent = file.path;
+        const code = root.querySelector('.code-view code');
+        if (code) code.textContent = file.content || '';
+      });
+    });
+    const viewFiles = root.querySelector('[data-action="scaffold-files"]');
+    if (viewFiles) {
+      viewFiles.addEventListener('click', async () => {
+        if (viewFiles.disabled) return;
+        viewFiles.disabled = true;
+        viewFiles.textContent = '加载中…';
+        try {
+          const res = await api('/api/v2/project/scaffold/files?id=' + encodeURIComponent(ctx.id));
+          const files = res && Array.isArray(res.files) ? res.files : [];
+          if (!files.length) {
+            showToast('没有可查看的文件', 'bad');
+            viewFiles.disabled = false;
+            viewFiles.textContent = '查看初版代码';
+            return;
+          }
+          ctx.data()._scaffoldFiles = files;
+          ctx.data()._scaffoldFileSelected = files[0].path;
+          ctx.data()._scaffoldFilesOpen = true;
+          ctx.repaint();
+        } catch (err) {
+          viewFiles.disabled = false;
+          viewFiles.textContent = '查看初版代码';
+          ctx.showError(err);
+        }
+      });
+    }
 
     root.querySelectorAll('.frame-row').forEach((row) => {
       const group = row.getAttribute('data-group');

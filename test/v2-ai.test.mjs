@@ -20,6 +20,8 @@ import {
   planTasks,
   suggestScenarios,
   suggestChecklists,
+  askIdea,
+  validateAskIdeaQuestions,
   validateScenarioSuggestions,
   validateChecklistSuggestions,
   validateAssignments,
@@ -1812,5 +1814,176 @@ test('analyzeRepository：真实输出带 scenarios，prompt 要求从代码/REA
   } finally {
     stub.restore();
   }
+});
+
+// ────────────── 多轮想法追问 / 想法验证支持 Q&A ──────────────
+
+function fixtureIdeaQaRounds() {
+  return [
+    {
+      round: 1,
+      questions: [{ question: '这个产品给谁用？' }, { question: '他们现在怎么解决？' }],
+      answers: [
+        { question: '这个产品给谁用？', answer: '小区邻居和团长' },
+        { question: '他们现在怎么解决？', answer: '微信群接龙加表格对账' },
+      ],
+    },
+    {
+      round: 2,
+      questions: [{ question: '现在最痛的一步是什么？' }],
+      answers: [{ question: '现在最痛的一步是什么？', answer: '团长对账和催付款' }],
+    },
+  ];
+}
+
+function fixtureAskIdeaQuestions() {
+  return {
+    questions: [
+      { id: 'q1', question: '团长开一场团大概要花多少时间在接龙和对账上？', why: '判断这个痛点有多强烈' },
+      { id: 'q2', question: '邻居现在会因为什么原因放弃下单？', why: '找到流失的关键环节' },
+      { id: 'q3', question: '你希望上线后第一个月达到什么结果？', why: '定义成功的标准' },
+    ],
+  };
+}
+
+test('validateAskIdeaQuestions：合法通过；数量/空字段/id/重复旧问题都能被拒', () => {
+  const previous = fixtureIdeaQaRounds();
+  const ok = validateAskIdeaQuestions(fixtureAskIdeaQuestions(), { round: 1, previous });
+  assert.deepEqual(ok.errors, []);
+
+  const round5ok = validateAskIdeaQuestions({
+    questions: [
+      { id: 'q1', question: '最后一个问题：你愿意先找几位团长试用？', why: '确定验证范围' },
+      { id: 'q2', question: '如果两周做不出来，你打算怎么取舍？', why: '确定优先级底线' },
+    ],
+  }, { round: 5, previous });
+  assert.deepEqual(round5ok.errors, []);
+
+  const bad = {
+    questions: [
+      { id: 'q1', question: '', why: '' },
+      { id: 'q1', question: '这个产品给谁用？', why: '重复之前的问题' },
+    ],
+  };
+  const r = validateAskIdeaQuestions(bad, { round: 1, previous });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /questions: 数量/);
+  assert.match(joined, /question: 不能为空/);
+  assert.match(joined, /why: 不能为空/);
+  assert.match(joined, /id: 重复（q1）/);
+  assert.match(joined, /不要重复之前轮次问过的问题/);
+
+  const tooManyRound5 = validateAskIdeaQuestions({
+    questions: [1, 2, 3, 4].map((n) => ({ id: 'q' + n, question: '收尾问题 ' + n, why: '理由' })),
+  }, { round: 5, previous });
+  assert.ok(tooManyRound5.errors.some((e) => /questions: 数量/.test(e)));
+});
+
+test('askIdea：合法输出返回 {questions}，多轮 prompt 带上之前的问答', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureAskIdeaQuestions())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await askIdea({ idea: '做一个邻里团购小程序', name: '邻里团购', round: 3, previous: fixtureIdeaQaRounds() });
+      assert.deepEqual(Object.keys(result), ['questions']);
+      assert.equal(result.questions.length, 3);
+      assert.equal(result.questions[0].id, 'q1');
+
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /第 3 轮/);
+      assert.match(user, /这个产品给谁用？/);
+      assert.match(user, /小区邻居和团长/);
+      assert.match(user, /现在最痛的一步是什么？/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('askIdea：第 5 轮 prompt 要求收尾问题；缺 idea / round 非法 400 不发网', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureAskIdeaQuestions())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await askIdea({ idea: '想法', round: 5, previous: fixtureIdeaQaRounds() });
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /最后一轮/);
+      assert.match(user, /2~3 个收尾问题/);
+    });
+  } finally {
+    stub.restore();
+  }
+
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = () => { calls += 1; throw new Error('测试禁止网络'); };
+  try {
+    await assert.rejects(
+      () => askIdea({ idea: '   ', round: 1 }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_IDEA_REQUIRED'
+    );
+    await assert.rejects(
+      () => askIdea({ idea: '想法', round: 6 }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_ROUND_INVALID'
+    );
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('askIdea：首次重复旧问题 → 重试一次；两次不合法 → 422', async () => {
+  const broken = clone(fixtureAskIdeaQuestions());
+  broken.questions[0].question = '这个产品给谁用？';
+  const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureAskIdeaQuestions())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await askIdea({ idea: '想法', round: 2, previous: fixtureIdeaQaRounds() });
+      assert.equal(stub.calls.length, 2);
+      assert.equal(result.questions.length, 3);
+      assert.match(stub.messages(1).slice(-1)[0].content, /不要重复之前轮次问过的问题/);
+    });
+  } finally {
+    stub.restore();
+  }
+
+  const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => askIdea({ idea: '想法', round: 2, previous: fixtureIdeaQaRounds() }),
+        (err) => err instanceof AiError && err.status === 422 && err.detail.errors.some((e) => /不要重复之前轮次问过的问题/.test(e))
+      );
+    });
+    assert.equal(badStub.calls.length, 2);
+  } finally {
+    badStub.restore();
+  }
+});
+
+test('validateIdea：传 qa 时 prompt 含问答证据，不传 qa 保持旧 prompt', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureIdeaAnalysis()), JSON.stringify(fixtureIdeaAnalysis())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const withQa = await validateIdea({ idea: '做一个邻里团购小程序', name: '邻里团购', qa: fixtureIdeaQaRounds() });
+      assert.equal(withQa.analysis.verdict, 'caution');
+      const withQaUser = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(withQaUser, /想法澄清问答/);
+      assert.match(withQaUser, /小区邻居和团长/);
+      assert.match(withQaUser, /最痛的一步/);
+      assert.match(withQaUser, /团长对账和催付款/);
+      const withQaSystem = stub.messages(0).find((m) => m.role === 'system').content;
+      assert.match(withQaSystem, /必须把它当作证据/);
+
+      await validateIdea({ idea: '做一个邻里团购小程序' });
+      const plainUser = stub.messages(1).find((m) => m.role === 'user').content;
+      assert.ok(!plainUser.includes('想法澄清问答'), '不传 qa 时不应出现问答证据段');
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('askIdea / validateAskIdeaQuestions 都从 v2 模块导出可用', () => {
+  assert.equal(typeof askIdea, 'function');
+  assert.equal(typeof validateAskIdeaQuestions, 'function');
 });
 

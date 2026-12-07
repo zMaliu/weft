@@ -1,4 +1,4 @@
-// v2 AI 提示词：想法验证 / 澄清追问 / 需求画像 / 初步框架 / 框架精修 / 代码架构 / 架构精修 / 进度建议 / 仓库结构分析 / 初版代码框架 / 代码审核 / 任务分配 / 任务规划 / 场景说明建议 / 模块审核清单建议。
+// v2 AI 提示词：想法验证 / 澄清追问 / 需求画像 / 初步框架 / 框架精修 / 代码架构 / 架构精修 / 进度建议 / 仓库结构分析 / 初版代码框架 / 代码审核 / 任务分配 / 任务规划 / 场景说明建议 / 模块审核清单建议 / 多轮想法追问。
 // 与 v1 分开维护：这里面向不懂工程的用户，问题与建议必须是产品语言。
 
 const COMMON = [
@@ -219,7 +219,8 @@ const IDEA_SYSTEM = [
   '- reasons 3~5 条为什么可行/不可行；只基于用户给的信息与常识，不要编造市场数据。',
   '- nextSteps 2~4 条下一步验证动作（访谈谁、先试用什么、先做哪个原型），不要承诺技术实现。',
   '- successSignals 2~4 条「验证到就算成立」的信号。',
-  '- 不要输出代码、不要写技术选型；这里回答的是「值不值得做」，不是「怎么做」。',
+  '- 如果提供了「想法澄清问答」，必须把它当作证据：结论要引用问答里的具体信息（用户规模、现在的做法、最痛一步、成功标准等），不要只看一句想法；信息仍不足就 caution/no-go，不要猜。',
+  '- 不要输出代码、不要写技术选型；这里回答的是「值得不值得做」，不是「怎么做」。',
   '',
   '只输出下面结构的 JSON：',
   '{',
@@ -274,9 +275,34 @@ const REFINE_ARCHITECTURE_SYSTEM = [
   '- 输出完整 architecture（不是 diff），不要写具体代码。',
 ].join('\n');
 
-export function buildValidateIdeaMessages({ idea, name }) {
+function formatQaRounds(qa) {
+  const rounds = Array.isArray(qa) ? qa : [];
+  if (rounds.length === 0) return '（无）';
+  const lines = [];
+  rounds.forEach((entry, index) => {
+    const o = entry && typeof entry === 'object' ? entry : {};
+    const round = o.round != null ? o.round : index + 1;
+    const answers = Array.isArray(o.answers) ? o.answers : [];
+    const answerMap = new Map(answers.map((a) => [String((a && a.question) || '').trim(), String((a && a.answer) || '').trim()]));
+    const asked = Array.isArray(o.questions) ? o.questions.map((q) => String((q && q.question) || (typeof q === 'string' ? q : '')).trim()).filter(Boolean) : [];
+    const items = [];
+    for (const question of asked) {
+      items.push('问：' + question + ' → 答：' + (answerMap.get(question) || '（未回答）'));
+    }
+    if (items.length === 0 && o.q) items.push('问：' + String(o.q).trim() + ' → 答：' + String(o.a || '（未回答）').trim());
+    if (items.length === 0 && answers.length) {
+      for (const a of answers) items.push('问：' + String((a && a.question) || '').trim() + ' → 答：' + String((a && a.answer) || '').trim());
+    }
+    lines.push('第 ' + round + ' 轮：' + (items.length ? items.join('；') : '（无）'));
+  });
+  return lines.join('\n');
+}
+
+export function buildValidateIdeaMessages({ idea, name, qa }) {
   const parts = contextLines({ idea, name });
-  parts.push('请判断这个想法值不值得做，并给出下一步验证动作。');
+  const rounds = Array.isArray(qa) ? qa.filter((entry) => entry && typeof entry === 'object') : [];
+  if (rounds.length > 0) parts.push('想法澄清问答（用户的实际回答，必须作为判断证据；结论引用其中的具体信息）：\n' + formatQaRounds(rounds));
+  parts.push('请判断这个想法值不值得做，并给出下一步验证动作；结论要基于想法与上面所有问答，信息不足就写 caution/no-go。');
   return [
     { role: 'system', content: IDEA_SYSTEM },
     { role: 'user', content: parts.join('\n\n') },
@@ -642,6 +668,38 @@ export function buildSuggestChecklistsMessages({ modules }) {
   parts.push('请为每个模块输出 3~6 条可检查的审核清单。');
   return [
     { role: 'system', content: SUGGEST_CHECKLISTS_SYSTEM },
+    { role: 'user', content: parts.join('\n\n') },
+  ];
+}
+// ────────────── v1.1：多轮想法追问 ──────────────
+
+const ASK_IDEA_SYSTEM = [
+  COMMON,
+  '',
+  '本轮任务：像产品教练一样，用多轮具体追问，帮用户把模糊想法问清楚（最多 5 轮）。',
+  '',
+  '硬性要求：',
+  '- 第 1~4 轮每轮输出 3~5 个问题；第 5 轮是最后一轮，只给 2~3 个收尾问题。',
+  '- 问题必须一轮比一轮更具体：优先问「谁在什么场景用」「现在怎么解决」「最痛的一步」，再问成功标准、边界/权限/数据、为什么是你。',
+  '- 不要重复 previous 里已经问过的问题；不要问泛泛的问题（例如「你的目标是什么」）。',
+  '- 每个问题：id 用 q1、q2…（本轮内唯一，小写 q）；question 是一句具体问题；why 用一句话说明为什么问（不问会怎样）。',
+  '- 只问产品/业务问题，不要问技术实现。',
+  '',
+  '只输出下面结构的 JSON：',
+  '{',
+  '  "questions": [',
+  '    { "id": "q1", "question": "具体问题", "why": "为什么必须问清楚" }',
+  '  ]',
+  '}',
+].join('\n');
+
+export function buildAskIdeaMessages({ idea, name, round, previous }) {
+  const parts = contextLines({ idea, name });
+  parts.push('当前是第 ' + round + ' 轮（最多 5 轮' + (round >= 5 ? '，这是最后一轮，请给 2~3 个收尾问题' : '') + '）。');
+  parts.push('之前轮次的问题与回答（不要重复其中问过的问题）：\n' + formatQaRounds(previous));
+  parts.push('请输出本轮要问的问题；要比上一轮更具体，能真正帮用户把想法想清楚。');
+  return [
+    { role: 'system', content: ASK_IDEA_SYSTEM },
     { role: 'user', content: parts.join('\n\n') },
   ];
 }

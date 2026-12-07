@@ -1,7 +1,7 @@
 // v4 API：创建 → 澄清保存 → 框架保存/确认 → 进度保存（AI 动作单独由 v2-ai 测试覆盖）
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,6 +14,7 @@ test.before(async () => {
   process.env.LOOM_V2_DATA_DIR = join(dir, 'projects');
   process.env.LOOM_V2_IDEA_DIR = join(dir, 'ideas');
   process.env.LOOM_V2_SETTINGS = join(dir, 'settings.json');
+  process.env.LOOM_FS_ROOT = dir;
   delete process.env.GITHUB_TOKEN;
   process.env.PORT = '0';
   process.env.HOST = '127.0.0.1';
@@ -230,4 +231,43 @@ test('场景 AI 建议默认追加，不覆盖已有场景', async () => {
   });
   assert.equal(team.status, 200);
   assert.equal(team.body.team.owner, '阿周');
+});
+
+test('想法可编辑，并保存问答', async () => {
+  const created = await post('/api/v2/ideas', { idea: '一个用于想法追问测试的简单工具' });
+  const id = created.body.idea.id;
+  const editRes = await fetch(base + '/api/v2/ideas', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idea: id, ideaText: '一个用于想法追问测试的简单工具，先记录再提醒', name: '追问测试' }),
+  });
+  const edited = { status: editRes.status, body: await editRes.json() };
+  assert.equal(edited.status, 200);
+  assert.match(edited.body.idea.idea, /先记录再提醒/);
+  const answers = await post('/api/v2/ideas/answers', {
+    idea: id,
+    round: 1,
+    answers: [{ question: '谁会使用？', answer: '需要提醒的人' }],
+  });
+  assert.equal(answers.status, 200);
+  assert.equal(answers.body.qa[0].answers[0].answer, '需要提醒的人');
+  const one = await get('/api/v2/idea?id=' + id);
+  assert.equal(one.body.idea.qa.length, 1);
+});
+
+test('初版代码浏览：没有框架时返回 404', async () => {
+  const created = await post('/api/v2/projects', { idea: '一个用于代码浏览测试的小项目想法' });
+  const id = created.body.project.id;
+  const files = await get('/api/v2/project/scaffold/files?id=' + id);
+  assert.equal(files.status, 404);
+});
+
+test('本地目录选择：mkdir + list', async () => {
+  const target = join(dir, 'workspace-demo');
+  const made = await post('/api/v2/fs/mkdir', { path: target });
+  assert.equal(made.status, 200);
+  assert.equal(made.body.path, await realpath(target));
+  const listed = await get('/api/v2/fs/list?path=' + encodeURIComponent(dir));
+  assert.equal(listed.status, 200);
+  assert.ok(listed.body.dirs.some((d) => d.name === 'workspace-demo'));
 });
