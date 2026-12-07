@@ -454,6 +454,15 @@ export function normalizeRepositoryAnalysis(raw) {
       const o = isObj(d) ? d : {};
       return { question: str(o.question), choice: str(o.choice), why: str(o.why) };
     }),
+    scenarios: arr(src.scenarios).map((s) => {
+      const o = isObj(s) ? s : {};
+      return {
+        title: str(o.title),
+        description: str(o.description),
+        module: str(o.module),
+        priority: str(o.priority).toUpperCase(),
+      };
+    }),
   };
 }
 
@@ -523,6 +532,33 @@ export function validateRepositoryAnalysis(raw, options = {}) {
     if (!decision.choice) errors.push(at + '.choice: 不能为空');
     if (!decision.why) errors.push(at + '.why: 不能为空（说明取舍与边界）');
   });
+
+  // 兼容旧输出：没有 scenarios 视为空数组；一旦提供就必须是 5~15 条合法场景。
+  if (node.scenarios.length > 0) {
+    const priorities = new Set(['P0', 'P1']);
+    const moduleNames = new Set(node.modules.map((m) => m.name).filter(Boolean));
+    const seenTitles = new Set();
+    countRange(errors, 'analysis.scenarios', node.scenarios, 5, 15);
+    node.scenarios.forEach((scenario, i) => {
+      const at = 'analysis.scenarios[' + i + ']';
+      if (!scenario.title) {
+        errors.push(at + '.title: 不能为空（短句）');
+      } else {
+        const key = scenario.title.toLowerCase();
+        if (seenTitles.has(key)) errors.push(at + '.title: 重复（' + scenario.title + '）');
+        seenTitles.add(key);
+      }
+      if (!scenario.description) errors.push(at + '.description: 不能为空（写清谁在什么情况下做什么、期望结果）');
+      if (!priorities.has(scenario.priority)) {
+        errors.push(at + '.priority: 只能是 P0 或 P1（当前 ' + (scenario.priority || '空') + '）');
+      }
+      if (!scenario.module) {
+        errors.push(at + '.module: 不能为空（用模块名）');
+      } else if (moduleNames.size > 0 && !moduleNames.has(scenario.module)) {
+        errors.push(at + '.module: 未知模块 ' + scenario.module + '（必须是 analysis.modules 里的 name）');
+      }
+    });
+  }
 
   return { node, errors: dedupe(errors) };
 }
@@ -600,9 +636,10 @@ export async function generateFramework(input = {}) {
   const idea = requireIdea(src.idea, 'generateFramework');
   const summary = requireSummary(src.summary, 'generateFramework');
   const instruction = str(src.instruction);
+  const constraints = str(src.constraints);
   const { value } = await generateValidated({
     stage: 'v2:generateFramework',
-    messages: buildFrameworkMessages({ idea, summary, instruction }),
+    messages: buildFrameworkMessages({ idea, summary, instruction, constraints }),
     validate: (raw) => validateFramework(raw),
   });
   return { framework: value };
@@ -614,9 +651,10 @@ export async function refineFramework(input = {}) {
   const summary = requireSummary(src.summary, 'refineFramework');
   const framework = requireFramework(src.framework, 'refineFramework');
   const instruction = str(src.instruction);
+  const constraints = str(src.constraints);
   const { value } = await generateValidated({
     stage: 'v2:refineFramework',
-    messages: buildRefineFrameworkMessages({ idea, summary, framework, instruction }),
+    messages: buildRefineFrameworkMessages({ idea, summary, framework, instruction, constraints }),
     validate: (raw) => validateFramework(raw),
   });
   return { framework: value };
@@ -869,9 +907,10 @@ export async function generateScaffold(input = {}) {
   const summary = requireSummary(src.summary, 'generateScaffold');
   const framework = requireFramework(src.framework, 'generateScaffold');
   const architecture = requireArchitecture(src.architecture, 'generateScaffold');
+  const constraints = str(src.constraints);
   const { value } = await generateValidated({
     stage: 'v2:generateScaffold',
-    messages: buildScaffoldMessages({ idea, summary, framework, architecture }),
+    messages: buildScaffoldMessages({ idea, summary, framework, architecture, constraints }),
     validate: (raw) => validateScaffold(raw),
   });
   return { scaffold: value };

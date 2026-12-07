@@ -92,7 +92,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const BODY_LIMIT = 8 * 1024 * 1024;
 const JOB_TTL = 60 * 60 * 1000;
 
@@ -692,7 +692,7 @@ async function handleApi(req, res, url) {
     const doc = await requireV2Doc(body.project);
     const ai = await requireV2Ai();
     const job = startJob('v2:framework', async () => {
-      const res = await ai.generateFramework({ idea: doc.project.idea, summary: doc.clarify.summary, instruction: body.instruction || '' });
+      const res = await ai.generateFramework({ idea: doc.project.idea, summary: doc.clarify.summary, instruction: body.instruction || '', constraints: doc.techConstraints || '' });
       res.framework.modules = await fillReviewChecklists(ai, res.framework.modules);
       const fresh = await requireV2Doc(doc.project.id);
       await saveV2Framework(fresh, res.framework);
@@ -711,6 +711,7 @@ async function handleApi(req, res, url) {
         summary: doc.clarify.summary,
         framework: body.framework || doc.framework,
         instruction: body.instruction || '',
+        constraints: doc.techConstraints || '',
       });
       res.framework.modules = await fillReviewChecklists(ai, res.framework.modules);
       const fresh = await requireV2Doc(doc.project.id);
@@ -877,6 +878,7 @@ async function handleApi(req, res, url) {
         summary: fresh.clarify.summary,
         framework: fresh.framework,
         architecture: fresh.architecture,
+        constraints: fresh.techConstraints || '',
       });
       const base = fresh.github.defaultBranch || 'main';
       const branch = 'weft/scaffold-' + Date.now().toString(36);
@@ -913,13 +915,23 @@ async function handleApi(req, res, url) {
     return sendJson(res, 202, { ok: true, job: readJob(job.id) });
   }
 
+  if (path === '/api/v2/project/constraints' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    doc.techConstraints = String(body.techConstraints || '').slice(0, 2000);
+    await saveV2Project(doc);
+    return sendJson(res, 200, { ok: true, techConstraints: doc.techConstraints });
+  }
+
   if (path === '/api/v2/project/team' && method === 'POST') {
     const body = await readBody(req);
     const doc = await requireV2Doc(body.project);
     const members = (Array.isArray(body.members) ? body.members : [])
       .map((m) => ({ name: String(m.name || '').trim(), role: String(m.role || '').trim(), modules: (Array.isArray(m.modules) ? m.modules : []).map(String) }))
       .filter((m) => m.name);
-    doc.team = { members, description: String(body.description || '').trim(), updatedAt: new Date().toISOString() };
+    const reviewer = String(body.reviewer || '').trim();
+    if (reviewer && !members.some((m) => m.name === reviewer)) throw httpError(400, '人工复核员必须是团队成员');
+    doc.team = { members, description: String(body.description || '').trim(), reviewer, updatedAt: new Date().toISOString() };
     const next = await saveV2Project(doc);
     return sendJson(res, 200, { ok: true, team: next.team, ...v2Payload(next) });
   }
@@ -1108,7 +1120,10 @@ async function handleApi(req, res, url) {
     const review = (doc.reviews || []).find((r) => r.id === body.review);
     if (!review) throw httpError(404, '审核记录不存在');
     if (body.approved && review.verdict !== 'pass') throw httpError(409, 'AI 审核未通过，不能人工通过；请先返修');
-    review.human = { approved: Boolean(body.approved), by: String(body.by || '负责人'), at: new Date().toISOString(), note: String(body.note || '') };
+    const reviewer = (doc.team && doc.team.reviewer) || '';
+    const by = String(body.by || reviewer || '负责人');
+    if (reviewer && String(body.by || '') && String(body.by) !== reviewer) throw httpError(409, '人工复核员是团队成员说明里指定的：' + reviewer);
+    review.human = { approved: Boolean(body.approved), by, at: new Date().toISOString(), note: String(body.note || '') };
     review.status = body.approved ? 'approved' : 'ai_review';
     const next = await saveV2Project(doc);
     return sendJson(res, 200, { ok: true, review: (next.reviews || []).find((r) => r.id === review.id), ...v2Payload(next) });
@@ -1190,6 +1205,20 @@ async function handleApi(req, res, url) {
         decisions: analysis.decisions,
         status: 'draft',
       };
+      if (Array.isArray(analysis.scenarios) && analysis.scenarios.length) {
+        const scenarioNameToId = new Map(modules.map((m) => [String(m.name).toLowerCase(), m.id]));
+        fresh.scenarioDraft = {
+          at: new Date().toISOString(),
+          instruction: '来自仓库代码分析',
+          scenarios: analysis.scenarios.map((s, i) => ({
+            id: 'SC' + (i + 1),
+            title: s.title,
+            description: s.description,
+            module: scenarioNameToId.get(String(s.module).toLowerCase()) || '',
+            priority: s.priority === 'P0' ? 'P0' : 'P1',
+          })),
+        };
+      }
       await saveV2Project(fresh);
       return { analysis, framework: (await requireV2Doc(doc.project.id)).framework, architecture: (await requireV2Doc(doc.project.id)).architecture };
     });

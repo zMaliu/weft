@@ -106,6 +106,7 @@ function normalizeDoc(raw) {
     framework: normalizeFramework(raw.framework || {}),
     architecture: normalizeArchitecture(raw.architecture || {}),
     github: normalizeGithub(raw.github),
+    techConstraints: str(raw.techConstraints),
     team: {
       members: arr(raw.team && raw.team.members).map((m) => ({
         name: str(m.name),
@@ -113,6 +114,7 @@ function normalizeDoc(raw) {
         modules: arr(m.modules).map(str).filter(Boolean),
       })).filter((m) => m.name),
       description: str(raw.team && raw.team.description),
+      reviewer: str(raw.team && raw.team.reviewer),
       updatedAt: (raw.team && raw.team.updatedAt) || null,
     },
     scenarios: arr(raw.scenarios).map((s, i) => ({
@@ -308,6 +310,7 @@ export function projectPayload(doc) {
     framework: clone(doc.framework),
     architecture: clone(doc.architecture),
     github: clone(doc.github),
+    techConstraints: doc.techConstraints,
     team: clone(doc.team),
     scenarios: clone(doc.scenarios),
     scenarioDraft: clone(doc.scenarioDraft),

@@ -69,6 +69,7 @@ const FRAMEWORK_SYSTEM = [
   '硬性要求：',
   '- modules 3~8 个：id 用 M1…；name 是用户能看懂的名字；responsibility 一句话；outOfScope 至少写 1 条「这块不做什么」。',
   '- tech 1~4 个：name 是技术/平台名；why 说明为什么选它（结合时间、人力、预算）。',
+  '- 如果用户给了「技术约束」，tech 选型必须优先满足约束；无法满足时在 why 里说明取舍，并在 tech 里如实写。',
   '- interfaces 3~10 个：id 用 I1…；module 必须是 modules 里存在的 id；name 一句话；method 只能是 GET/POST/PUT/PATCH/DELETE；path 必须以 / 开头；request / response 用一句话描述字段即可。',
   '- tasks 5~15 个：id 用 T1…；module 必须是 modules 里存在的 id；title 一句话；estimate 只能是 1/2/3/5/8；status 一律写 "todo"；blocker 没有就写空字符串。',
   '- 模块、接口、任务都要贴合需求画像，不要堆用不上的东西；v0.1 之外的范围不放进来的。',
@@ -93,6 +94,7 @@ const REFINE_FRAMEWORK_SYSTEM = [
   '硬性要求：',
   '- 保留仍然有效的 id（M/I/T 系列）；只对确实要调整的部分增删改，不要全量重编号。',
   '- 仍然满足：modules 3~8、tech 1~4、interfaces 3~10、tasks 5~15；ID 唯一；interface.module / task.module 必须存在于 modules；method 只能是 GET/POST/PUT/PATCH/DELETE，path 以 / 开头；task.status 只能是 "todo"；estimate 只能是 1/2/3/5/8。',
+  '- 如果用户给了「技术约束」，tech 选型必须优先满足约束；无法满足时在 why 里说明取舍。',
   '- 人类补充要求优先级最高，逐条落实；未提到的部分保持原样。',
   '- 输出完整 framework（不是 diff）。',
 ].join('\n');
@@ -148,9 +150,10 @@ export function buildSummarizeMessages({ idea, name, qa }) {
   ];
 }
 
-export function buildFrameworkMessages({ idea, summary, instruction }) {
+export function buildFrameworkMessages({ idea, summary, instruction, constraints }) {
   const parts = contextLines({ idea });
   parts.push('需求画像：\n' + JSON.stringify(summary || {}, null, 0));
+  if (constraints) parts.push('技术约束（必须遵守，tech 选型优先满足）：\n' + constraints);
   if (instruction) parts.push('人类补充要求（最高优先级，逐条落实）：\n' + instruction);
   parts.push('请输出初步框架 JSON。');
   return [
@@ -159,10 +162,11 @@ export function buildFrameworkMessages({ idea, summary, instruction }) {
   ];
 }
 
-export function buildRefineFrameworkMessages({ idea, summary, framework, instruction }) {
+export function buildRefineFrameworkMessages({ idea, summary, framework, instruction, constraints }) {
   const parts = contextLines({ idea });
   parts.push('需求画像：\n' + JSON.stringify(summary || {}, null, 0));
   parts.push('现有框架（精修起点，保留有效 id）：\n' + JSON.stringify(framework || {}, null, 0));
+  if (constraints) parts.push('技术约束（必须遵守，tech 选型优先满足）：\n' + constraints);
   if (instruction) parts.push('人类补充要求（最高优先级，逐条落实）：\n' + instruction);
   parts.push('请输出精修后的完整框架 JSON。');
   return [
@@ -310,7 +314,7 @@ export function buildRefineArchitectureMessages({ idea, summary, framework, arch
 const REPOSITORY_SYSTEM = [
   COMMON,
   '',
-  '本轮任务：分析一个已有的代码仓库（看目录树、README、主要语言、当前项目已有内容），给出模块划分、技术栈、架构分层、目录骨架与架构决策。',
+  '本轮任务：分析一个已有的代码仓库（看目录树、README、主要语言、当前项目已有内容），给出模块划分、技术栈、架构分层、目录骨架与架构决策，并从代码/README 反推「场景说明」。',
   '',
   '硬性要求：',
   '- 全部用中文、产品语言；summary 1~2 句说清「这是什么项目、代码结构有什么特点」。',
@@ -320,6 +324,7 @@ const REPOSITORY_SYSTEM = [
   '- layers 2~6 层：入口 / 业务 / 数据 / 集成 等职责分层；每层 name、responsibility 非空，folders 填真实目录。',
   '- folders 4~15 条：path 必须从下面 tree 的路径里原样选（优先 [D] 目录），不能编造不存在的目录；purpose 一句话。',
   '- decisions 2~5 条：{ question, choice, why }，说明为什么这样划分（边界、取舍、后续怎么扩展），不要复述目录。',
+  '- scenarios 5~15 条：从代码/README 反推项目已有的场景（不要编不存在的功能）；title 短句；description 1~2 句（谁在什么情况下做什么、期望结果）；module 用上面 modules 里的模块名；priority 只能 P0/P1；覆盖核心主流程、异常/边界（未登录、空数据、失败）、权限/合规；title 不要重复。',
   '- README 为空或仓库很小时要保守：宁可少拆、少下结论，也不要把推测写成事实。',
   '- 只输出结构分析，不要生成代码、不要写文件内容。',
   '',
@@ -331,7 +336,8 @@ const REPOSITORY_SYSTEM = [
   '    "tech": [{ "name": "技术名", "why": "在项目里的作用" }],',
   '    "layers": [{ "name": "业务层", "responsibility": "职责", "folders": ["src/modules"] }],',
   '    "folders": [{ "path": "src/modules/order", "purpose": "订单业务" }],',
-  '    "decisions": [{ "question": "为什么这样分？", "choice": "按业务模块分目录", "why": "边界清晰，方便分工" }]',
+  '    "decisions": [{ "question": "为什么这样分？", "choice": "按业务模块分目录", "why": "边界清晰，方便分工" }],',
+  '    "scenarios": [{ "title": "邻居下单并支付", "description": "邻居在团购页下单并支付，订单进入待自提状态。", "module": "订单模块", "priority": "P0" }]',
   '  }',
   '}',
 ].join('\n');
@@ -394,7 +400,7 @@ export function buildAnalyzeRepositoryMessages({ repo, tree, readme, languages, 
   parts.push('目录与文件（[D]=目录，[F]=文件，共 ' + (Array.isArray(tree) ? tree.length : 0) + ' 条）：\n' + formatTree(tree));
   parts.push('README：\n' + truncateReadme(readme));
   parts.push('当前项目已有内容（尽量沿用同义模块名，不要完全推翻）：\n' + formatExisting(existing));
-  parts.push('请分析这个仓库，输出 analysis JSON。');
+  parts.push('请分析这个仓库，输出 analysis JSON（含模块、技术栈、分层、目录、决策，以及从代码/README 反推的场景说明）。');
   return [
     { role: 'system', content: REPOSITORY_SYSTEM },
     { role: 'user', content: parts.join('\n\n') },
@@ -410,6 +416,7 @@ const SCAFFOLD_SYSTEM = [
   '',
   '硬性要求：',
   '- 技术栈严格来自 framework.tech，不要自行替换：',
+  '  · 如果用户给了「技术约束」，生成的技术栈、依赖与配置必须符合约束（例如只能用 Node/TypeScript、必须 PostgreSQL 等）；与 framework.tech 冲突时以约束为准，并在 notes 里说明取舍。',
   '  · 含 Node.js / TypeScript / Express / Nest / Next / Vite → 生成 package.json、src 入口、路由或接口占位、数据模型占位、test（至少一个能跑通的测试，如 healthcheck）；testCommand 例如 "npm test"。',
   '  · 含 Python / FastAPI / Flask / Django → 生成 pyproject.toml 或 requirements.txt、入口、路由、model、tests（pytest）；testCommand 例如 "pytest -q"。',
   '  · 其他技术按该技术惯例，同样要有能运行的测试入口。',
@@ -455,11 +462,12 @@ const REVIEW_SYSTEM = [
   '}',
 ].join('\n');
 
-export function buildScaffoldMessages({ idea, summary, framework, architecture }) {
+export function buildScaffoldMessages({ idea, summary, framework, architecture, constraints }) {
   const parts = contextLines({ idea });
   parts.push('需求画像：\n' + JSON.stringify(summary || {}, null, 0));
   parts.push('初步框架（模块 / 技术栈 / 接口 / 任务）：\n' + JSON.stringify(framework || {}, null, 0));
   parts.push('代码架构（分层 / 目录 / 决策）：\n' + JSON.stringify(architecture || {}, null, 0));
+  if (constraints) parts.push('技术约束（必须遵守，生成的技术栈与配置要符合）：\n' + constraints);
   parts.push('请生成初版代码框架 JSON（目录 + 接口占位 + 数据模型占位 + 能跑的测试，业务空实现）。');
   return [
     { role: 'system', content: SCAFFOLD_SYSTEM },

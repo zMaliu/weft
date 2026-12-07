@@ -181,3 +181,27 @@ test('场景说明与任务预览：人工保存/应用', async () => {
   assert.equal(discarded.status, 200);
   assert.equal(discarded.body.taskPlanDraft, null);
 });
+
+test('团队复核员与技术约束保存', async () => {
+  const created = await post('/api/v2/projects', { idea: '一个用于复核员与技术约束测试的小项目想法' });
+  const id = created.body.project.id;
+  const bad = await post('/api/v2/project/team', {
+    project: id,
+    reviewer: '不在团队',
+    members: [{ name: '阿周', role: '后端', modules: [] }],
+  });
+  assert.equal(bad.status, 400);
+  const team = await post('/api/v2/project/team', {
+    project: id,
+    description: '复核员：阿周（后端）',
+    reviewer: '阿周',
+    members: [{ name: '阿周', role: '后端', modules: [] }],
+  });
+  assert.equal(team.status, 200);
+  assert.equal(team.body.team.reviewer, '阿周');
+  const constraints = await post('/api/v2/project/constraints', { project: id, techConstraints: '必须 Node.js + PostgreSQL' });
+  assert.equal(constraints.status, 200);
+  assert.match(constraints.body.techConstraints, /PostgreSQL/);
+  const one = await get('/api/v2/project?id=' + id);
+  assert.equal(one.body.techConstraints, '必须 Node.js + PostgreSQL');
+});

@@ -1714,3 +1714,103 @@ test('assignTasks/planTasks/校验器都从 v2 模块导出可用', () => {
   assert.equal(typeof validatePlannedTasks, 'function');
 });
 
+// ────────────── 技术约束 / 仓库场景反推 ──────────────
+
+function fixtureRepoAnalysisWithScenarios() {
+  const fixture = fixtureRepoAnalysis();
+  fixture.analysis.scenarios = [
+    { title: '邻居下单并支付', description: '邻居在团购页选好数量下单并完成支付，订单进入待自提状态。', module: '订单模块', priority: 'P0' },
+    { title: '库存不足时下单失败', description: '邻居点下单时库存刚被买完，页面提示已售罄并刷新余量。', module: '订单模块', priority: 'P1' },
+    { title: '未登录用户被引导登录', description: '没登录的邻居点下单会先被引导去登录，登录后回到团购页。', module: '用户与登录', priority: 'P1' },
+    { title: '首页没有团购时的空态', description: '附近没有进行中团购时，首页显示空态引导而不是白屏。', module: '入口与页面', priority: 'P1' },
+    { title: '只有团长能发起团购', description: '普通邻居看不到开团入口，避免越权创建团购。', module: '入口与页面', priority: 'P0' },
+  ];
+  return fixture;
+}
+
+test('generateFramework/refineFramework/generateScaffold：constraints 进入 prompt，缺省不出现', async () => {
+  const stub = stubDeepSeek([
+    JSON.stringify({ framework: fixtureFramework() }),
+    JSON.stringify({ framework: fixtureFramework() }),
+    JSON.stringify(fixtureScaffold()),
+    JSON.stringify({ framework: fixtureFramework() }),
+  ]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await generateFramework({ idea: '想法', summary: fixtureSummary(), constraints: '只能用 Node.js + SQLite，禁止云服务' });
+      const frameworkUser = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(frameworkUser, /技术约束/);
+      assert.match(frameworkUser, /只能用 Node\.js \+ SQLite/);
+
+      await refineFramework({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework(), constraints: '前端必须用原生 JS' });
+      const refineUser = stub.messages(1).find((m) => m.role === 'user').content;
+      assert.match(refineUser, /技术约束/);
+      assert.match(refineUser, /原生 JS/);
+
+      await generateScaffold({
+        idea: '想法',
+        summary: fixtureSummary(),
+        framework: fixtureFramework(),
+        architecture: fixtureArchitecture().architecture,
+        constraints: '数据库必须使用 PostgreSQL',
+      });
+      const scaffoldUser = stub.messages(2).find((m) => m.role === 'user').content;
+      assert.match(scaffoldUser, /技术约束/);
+      assert.match(scaffoldUser, /PostgreSQL/);
+
+      await generateFramework({ idea: '想法', summary: fixtureSummary() });
+      const plainUser = stub.messages(3).find((m) => m.role === 'user').content;
+      assert.ok(!plainUser.includes('技术约束'), '缺省 constraints 不应引入约束段落');
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('analyzeRepository：可反推 scenarios（5~15），合法通过；旧输出无 scenarios 仍兼容', () => {
+  const treePaths = fixtureRepoTree().map((item) => item.path);
+  const withScenarios = fixtureRepoAnalysisWithScenarios();
+
+  const ok = validateRepositoryAnalysis(withScenarios, { treePaths });
+  assert.deepEqual(ok.errors, []);
+  assert.equal(ok.node.scenarios.length, 5);
+
+  const legacy = validateRepositoryAnalysis(fixtureRepoAnalysis(), { treePaths });
+  assert.deepEqual(legacy.errors, []);
+  assert.deepEqual(legacy.node.scenarios, []);
+
+  const bad = clone(withScenarios);
+  bad.analysis.scenarios = [
+    { title: '', description: '', module: '未知模块', priority: 'P2' },
+    { title: '重复标题', description: '描述', module: '订单模块', priority: 'P0' },
+    { title: '重复标题', description: '描述', module: '订单模块', priority: 'P0' },
+  ];
+  const r = validateRepositoryAnalysis(bad, { treePaths });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /analysis\.scenarios: 数量/);
+  assert.match(joined, /title: 不能为空/);
+  assert.match(joined, /description/);
+  assert.match(joined, /priority/);
+  assert.match(joined, /未知模块/);
+  assert.match(joined, /title: 重复（重复标题）/);
+});
+
+test('analyzeRepository：真实输出带 scenarios，prompt 要求从代码/README 反推', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureRepoAnalysisWithScenarios())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await analyzeRepository({ repo: 'a/b', tree: fixtureRepoTree(), readme: '', languages: {} });
+      assert.equal(result.analysis.scenarios.length, 5);
+      assert.ok(result.analysis.scenarios.every((s) => ['P0', 'P1'].includes(s.priority)));
+
+      const system = stub.messages(0).find((m) => m.role === 'system').content;
+      assert.match(system, /scenarios/);
+      assert.match(system, /反推/);
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /反推的场景说明/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+

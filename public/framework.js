@@ -137,11 +137,16 @@ function scenarioDraftHTML(data, busy) {
   const framework = data.framework || {};
   return '<div class="scenario-draft">' +
     '<div class="scenario-draft-head"><span>场景草稿</span><span class="mono">' + draft.scenarios.length + ' 条 · 待确认</span></div>' +
-    '<div class="scenario-draft-list">' + draft.scenarios.map((item) =>
-      '<div class="scenario-draft-row">' +
-        '<span class="draft-title">' + esc(item.title || '未命名场景') + '</span>' +
-        '<span class="draft-meta mono">' + esc(moduleNameById(framework, item.module) || '未指定模块') + ' · ' + esc(item.priority || 'P1') + '</span>' +
-        (item.description ? '<p class="draft-desc">' + esc(item.description) + '</p>' : '') +
+    '<div class="scenario-draft-list">' + draft.scenarios.map((item, index) =>
+      '<div class="scenario-draft-row" data-draft-index="' + index + '">' +
+        '<input class="line-input draft-title-input" data-draft-field="title" value="' + esc(item.title || '') + '" placeholder="场景标题"' + (busy ? ' disabled' : '') + '>' +
+        '<div class="draft-inline">' +
+          '<select class="line-select" data-draft-field="module"' + (busy ? ' disabled' : '') + '>' + scenarioModuleOptions(framework, item.module) + '</select>' +
+          '<select class="line-select draft-priority" data-draft-field="priority"' + (busy ? ' disabled' : '') + '>' +
+            ['P0', 'P1'].map((p) => '<option' + (item.priority === p ? ' selected' : '') + '>' + p + '</option>').join('') +
+          '</select>' +
+        '</div>' +
+        '<textarea class="line-input review-checklist-input draft-desc-input" rows="2" data-draft-field="description" placeholder="场景说明"' + (busy ? ' disabled' : '') + '>' + esc(item.description || '') + '</textarea>' +
       '</div>').join('') + '</div>' +
     '<input class="line-input scenario-instruction" data-scenario-instruction placeholder="让 AI 调整：说明调整方向（可选）"' + (busy ? ' disabled' : '') + '>' +
     '<div class="scenario-draft-actions">' +
@@ -168,11 +173,12 @@ function scenariosSectionHTML(data, readonly, open, busy) {
 
 const ADD_LABELS = { modules: '添加模块', tech: '添加技术', interfaces: '添加接口', tasks: '添加任务' };
 
-function groupHTML(framework, group, title, open, readonly) {
+function groupHTML(framework, group, title, open, readonly, top) {
   const items = sectionItems(framework, group);
   return '<details class="frame-group"' + (open ? ' open' : '') + ' data-group="' + group + '">' +
     '<summary><span class="frame-group-title">' + title + '</span><span class="frame-group-count mono">' + items.length + '</span></summary>' +
     '<div class="frame-list">' +
+      (top || '') +
       (items.length ? items.map((item, i) => rowHTML(framework, group, item, i, readonly)).join('') : '<p class="empty-line">暂无。</p>') +
       (!readonly ? '<button type="button" class="btn btn--text add-row" data-add-row="' + group + '">＋ ' + ADD_LABELS[group] + '</button>' : '') +
     '</div>' +
@@ -191,6 +197,17 @@ function repoAnalyzeHTML(data, busy) {
   '<p class="repo-analyze-note mono">会覆盖当前模块与架构，任务保留。</p>';
 }
 
+function techConstraintsHTML(data, readonly) {
+  const value = data.techConstraints || '';
+  if (readonly) return value ? '<p class="tech-constraints-view mono">技术约束：' + esc(value) + '</p>' : '';
+  return '<div class="tech-constraints">' +
+    '<label class="edit-field"><span class="field-label mono">技术约束</span>' +
+      '<textarea class="line-input review-checklist-input" rows="3" data-tech-constraints placeholder="如：必须 Node.js + PostgreSQL；不要 MongoDB">' + esc(value) + '</textarea>' +
+    '</label>' +
+    '<div class="tech-constraints-actions"><button type="button" class="btn btn--text" data-action="save-constraints">保存技术约束</button></div>' +
+  '</div>';
+}
+
 function frameworkBody(data, busy, scenarioBusy, scenarioOpen) {
   const framework = data.framework || {};
   const readonly = framework.status === 'confirmed';
@@ -204,7 +221,7 @@ function frameworkBody(data, busy, scenarioBusy, scenarioOpen) {
       : '') +
     '<div class="frame-sections">' +
       groupHTML(framework, 'modules', '模块', true, readonly) +
-      groupHTML(framework, 'tech', '技术', false, readonly) +
+      groupHTML(framework, 'tech', '技术', false, readonly, techConstraintsHTML(data, readonly)) +
       groupHTML(framework, 'interfaces', '接口', false, readonly) +
       scenariosSectionHTML(data, readonly, scenarioOpen, scenarioBusy) +
       groupHTML(framework, 'tasks', '任务', false, readonly) +
@@ -239,7 +256,7 @@ export function createFrameworkStep(ctx) {
   const data = ctx.data();
   const framework = data.framework || {};
   const readonly = framework.status === 'confirmed';
-  let scenarioOpen = Boolean(data._scenarioOpen);
+  let scenarioOpen = data._scenarioOpen !== undefined ? Boolean(data._scenarioOpen) : Boolean(data.scenarioDraft);
 
   function html() {
     const busy = Boolean(ctx.job());
@@ -356,6 +373,8 @@ export function createFrameworkStep(ctx) {
       });
     });
 
+    const techConstraints = root.querySelector('[data-tech-constraints]');
+    if (techConstraints) techConstraints.addEventListener('input', () => { ctx.data().techConstraints = techConstraints.value; });
     const scenarioGroup = root.querySelector('[data-group="scenario-group"]');
     if (scenarioGroup) {
       scenarioGroup.addEventListener('toggle', () => { scenarioOpen = scenarioGroup.open; data._scenarioOpen = scenarioOpen; });
@@ -406,6 +425,15 @@ export function createFrameworkStep(ctx) {
       });
     }
 
+    root.querySelectorAll('[data-draft-index]').forEach((row) => {
+      const draft = ctx.data().scenarioDraft;
+      const item = draft && draft.scenarios[Number(row.getAttribute('data-draft-index'))];
+      if (!item) return;
+      row.querySelectorAll('[data-draft-field]').forEach((input) => {
+        input.addEventListener('input', () => { item[input.getAttribute('data-draft-field')] = input.value; });
+      });
+    });
+
     async function requestScenarios(instruction) {
       const result = await ctx.runJob({
         label: instruction ? 'AI 正在调整场景' : 'AI 正在建议场景',
@@ -422,6 +450,14 @@ export function createFrameworkStep(ctx) {
     }
 
     const actions = {
+      async 'save-constraints'() {
+        const area = root.querySelector('[data-tech-constraints]');
+        const value = area ? area.value : (ctx.data().techConstraints || '');
+        await api('/api/v2/project/constraints', { method: 'POST', body: { project: ctx.id, techConstraints: value } });
+        ctx.data().techConstraints = value;
+        showToast('技术约束已保存');
+        await ctx.refresh();
+      },
       async 'generate-scenarios'() { await requestScenarios(''); },
       async 'regenerate-scenarios'() {
         const input = root.querySelector('[data-scenario-instruction]');
@@ -449,6 +485,10 @@ export function createFrameworkStep(ctx) {
         if (!result) return;
         showToast('已更新模块/架构');
         await ctx.refresh();
+        if (ctx.data().scenarioDraft) {
+          ctx.data()._scenarioOpen = true;
+          ctx.repaint();
+        }
       },
       async generate() {
         const result = await ctx.runJob({
