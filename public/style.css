@@ -930,3 +930,44 @@ a { color: inherit; }
   .pr-title { flex-basis: 100%; white-space: normal; }
   .review-human-actions { justify-content: flex-start; }
 }
+
+/* v10 团队说明 / 任务规划草稿 / 场景说明 */
+.team-description { display: block; margin: 2px 0 12px; }
+.team-description .field-label { display: block; margin-bottom: 4px; }
+.team-description-input { width: 100%; min-height: 64px; resize: vertical; line-height: 1.65; font-size: 12px; }
+
+.task-plan-preview {
+  margin: 12px 0 16px; padding: 11px 0 10px;
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+}
+.task-plan-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.task-plan-meta { font-size: 8.5px; color: var(--faint); white-space: nowrap; }
+.task-plan-list { margin: 7px 0 9px; }
+.task-plan-row {
+  display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, .8fr) minmax(0, .7fr) minmax(0, 1fr) auto;
+  align-items: baseline; gap: 8px 12px; padding: 6px 0; border-top: 1px solid var(--line-soft);
+}
+.task-plan-title { font-size: 12.5px; color: var(--ink-soft); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.task-plan-instruction { width: 100%; font-size: 11px; padding: 5px 2px; }
+.task-plan-actions { display: flex; justify-content: flex-end; align-items: baseline; gap: 16px; margin-top: 7px; }
+
+.frame-empty-hint { display: flex; align-items: baseline; gap: 14px; margin: 0 0 14px; }
+.frame-empty-hint .mono { font-size: 9.5px; color: var(--muted); }
+.scenario-actions { display: flex; justify-content: flex-end; margin: 4px 0 0; }
+.scenario-draft { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
+.scenario-draft-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 5px; }
+.scenario-draft-head > span:first-child { font-family: var(--mono); font-size: 9px; letter-spacing: .06em; color: var(--muted); }
+.scenario-draft-list { margin-bottom: 8px; }
+.scenario-draft-row { padding: 7px 0; border-top: 1px solid var(--line-soft); }
+.draft-title { font-size: 12.5px; color: var(--ink-soft); }
+.draft-meta { margin-left: 10px; font-size: 8.5px; color: var(--faint); }
+.draft-desc { margin: 3px 0 0; font-size: 11px; color: var(--muted); line-height: 1.6; }
+.scenario-instruction { width: 100%; font-size: 11px; padding: 5px 2px; }
+.scenario-draft-actions { display: flex; justify-content: flex-end; align-items: baseline; gap: 16px; margin-top: 7px; }
+@media (max-width: 760px) {
+  .task-plan-row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
+  .task-plan-title { grid-column: 1 / -1; }
+  .task-plan-meta { white-space: normal; }
+  .task-plan-actions { justify-content: flex-start; }
+  .scenario-draft-actions { justify-content: flex-start; }
+}

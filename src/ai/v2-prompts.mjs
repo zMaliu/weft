@@ -1,4 +1,4 @@
-// v2 AI 提示词：想法验证 / 澄清追问 / 需求画像 / 初步框架 / 框架精修 / 代码架构 / 架构精修 / 进度建议 / 仓库结构分析 / 初版代码框架 / 代码审核 / 任务分配 / 任务规划。
+// v2 AI 提示词：想法验证 / 澄清追问 / 需求画像 / 初步框架 / 框架精修 / 代码架构 / 架构精修 / 进度建议 / 仓库结构分析 / 初版代码框架 / 代码审核 / 任务分配 / 任务规划 / 场景说明建议 / 模块审核清单建议。
 // 与 v1 分开维护：这里面向不懂工程的用户，问题与建议必须是产品语言。
 
 const COMMON = [
@@ -315,6 +315,7 @@ const REPOSITORY_SYSTEM = [
   '硬性要求：',
   '- 全部用中文、产品语言；summary 1~2 句说清「这是什么项目、代码结构有什么特点」。',
   '- modules 3~10 个：按业务/目录边界拆，不要按单个文件拆；name 尽量沿用「已有内容」里的同义模块名，不要完全推翻；responsibility 一句话；outOfScope 1~3 条「这块不做什么」；folders 从真实目录里挑。',
+  '- 每个模块给 3~6 条 reviewChecklist（初版审核清单，人工可改）：一条一个可检查的审核项，结合该模块职责与实现角色（输入校验/错误处理/接口契约/权限/数据一致性/性能边界/异常路径）。',
   '- tech 1~5 个：根据主要语言与 README 推断技术栈；name 是技术/平台名，why 一句话说明它在项目里的作用（不确定就写保守推断，不要编造）。',
   '- layers 2~6 层：入口 / 业务 / 数据 / 集成 等职责分层；每层 name、responsibility 非空，folders 填真实目录。',
   '- folders 4~15 条：path 必须从下面 tree 的路径里原样选（优先 [D] 目录），不能编造不存在的目录；purpose 一句话。',
@@ -326,7 +327,7 @@ const REPOSITORY_SYSTEM = [
   '{',
   '  "analysis": {',
   '    "summary": "1~2 句：这是什么项目、结构特点",',
-  '    "modules": [{ "name": "模块名", "responsibility": "职责", "outOfScope": ["不做什么"], "folders": ["src/modules/order"] }],',
+  '    "modules": [{ "name": "模块名", "responsibility": "职责", "outOfScope": ["不做什么"], "folders": ["src/modules/order"], "reviewChecklist": ["库存扣减有并发保护", "订单状态流转完整"] }],',
   '    "tech": [{ "name": "技术名", "why": "在项目里的作用" }],',
   '    "layers": [{ "name": "业务层", "responsibility": "职责", "folders": ["src/modules"] }],',
   '    "folders": [{ "path": "src/modules/order", "purpose": "订单业务" }],',
@@ -567,6 +568,72 @@ export function buildPlanTasksMessages({ modules, team, existingTasks, instructi
   parts.push('请输出任务规划 JSON（3~25 条，含模块、负责人、点数与分支建议）。');
   return [
     { role: 'system', content: PLAN_TASKS_SYSTEM },
+    { role: 'user', content: parts.join('\n\n') },
+  ];
+}
+// ────────────── v1.1：场景说明建议 / 模块审核清单建议 ──────────────
+
+const SUGGEST_SCENARIOS_SYSTEM = [
+  COMMON,
+  '',
+  '本轮任务：为项目补充「场景说明」。这是 AI 建议，人会先预览再决定应用或修改。',
+  '',
+  '硬性要求：',
+  '- scenarios 5~15 条：{ title（短句，用户能看懂）, description（1~2 句：谁在什么情况下做什么、期望结果是什么）, module（模块名，必须是 modules 里的 name 或 id）, priority（P0 或 P1） }。',
+  '- 内容要覆盖三类：核心主流程；异常/边界（未登录、空数据、操作失败、重复操作）；权限/合规。',
+  '- 不要写技术实现：不要出现接口名、数据库、字段、幂等、状态码等工程细节，用产品语言。',
+  '- 不要重复 existing 里已经有的场景 title；existing 只用来查重。',
+  '- priority：主流程与合规风险用 P0，其余边界场景用 P1。',
+  '',
+  '只输出下面结构的 JSON：',
+  '{',
+  '  "scenarios": [',
+  '    { "title": "邻居下单失败时的提示", "description": "邻居在库存不足时点下单，页面说明已被买完并刷新余量。", "module": "订单模块", "priority": "P1" }',
+  '  ]',
+  '}',
+].join('\n');
+
+const SUGGEST_CHECKLISTS_SYSTEM = [
+  COMMON,
+  '',
+  '本轮任务：为每个模块生成初版「审核清单」。这是 AI 建议，人工可以再改。',
+  '',
+  '硬性要求：',
+  '- 输出 modules 要覆盖全部输入模块：name 与输入完全一致、不新增、不遗漏；顺序不限。',
+  '- 每个模块 reviewChecklist 给 3~6 条：一条一个可检查的审核项（能明确判断满足/不满足），结合该模块的 responsibility 与 aiRole。',
+  '- 角度参考：输入校验、错误处理、接口契约、权限、数据一致性、性能边界、异常路径；按模块职责挑最相关的，不要每条都写通用套话。',
+  '- 同一个模块内清单项不要重复；不要写「代码质量要好」这类无法检查的话。',
+  '',
+  '只输出下面结构的 JSON：',
+  '{',
+  '  "modules": [',
+  '    { "name": "订单模块", "reviewChecklist": ["下单时库存不足会明确报错", "并发下单不会超卖", "支付回调重复通知不重复改单"] }',
+  '  ]',
+  '}',
+].join('\n');
+
+export function buildSuggestScenariosMessages({ idea, summary, modules, existing }) {
+  const parts = contextLines({ idea });
+  parts.push('需求画像：\n' + JSON.stringify(summary || {}, null, 0));
+  parts.push('模块清单（场景的 module 只能从这里选）：\n' + JSON.stringify(modules || [], null, 0));
+  if (Array.isArray(existing) && existing.length) {
+    parts.push('已有场景（不要重复这些 title）：\n' + JSON.stringify(existing, null, 0));
+  } else {
+    parts.push('已有场景：（无）');
+  }
+  parts.push('请输出场景说明建议 JSON（5~15 条，含主流程 / 异常边界 / 权限合规）。');
+  return [
+    { role: 'system', content: SUGGEST_SCENARIOS_SYSTEM },
+    { role: 'user', content: parts.join('\n\n') },
+  ];
+}
+
+export function buildSuggestChecklistsMessages({ modules }) {
+  const parts = [];
+  parts.push('待生成审核清单的模块（每个模块都要出现在输出里）：\n' + JSON.stringify(modules || [], null, 0));
+  parts.push('请为每个模块输出 3~6 条可检查的审核清单。');
+  return [
+    { role: 'system', content: SUGGEST_CHECKLISTS_SYSTEM },
     { role: 'user', content: parts.join('\n\n') },
   ];
 }

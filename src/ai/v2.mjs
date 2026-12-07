@@ -1,6 +1,7 @@
 // v2 AI：面向不懂工程用户的「想法验证 → 澄清 → 画像 → 框架 → 架构 → 建议」链路，
 // 以及导入已有仓库时的结构分析（analyzeRepository）、初版代码框架生成（generateScaffold）、
-// 代码审核（reviewCode）、任务分配（assignTasks）与任务规划（planTasks）。
+// 代码审核（reviewCode）、任务分配（assignTasks）、任务规划（planTasks）、
+// 场景说明建议（suggestScenarios）与模块审核清单建议（suggestChecklists）。
 // 与 v1（规格四关）独立维护：这里不改任何旧函数行为，只复用 client / errors / run。
 // 由 server 的 v2 API 调用；返回严格按约定 schema，失败语义与 v1 一致：
 //   校验不过 → 带具体错误重试一次 → 仍不过抛 AiError(422, detail.errors)。
@@ -21,6 +22,8 @@ import {
   buildReviewMessages,
   buildAssignTasksMessages,
   buildPlanTasksMessages,
+  buildSuggestScenariosMessages,
+  buildSuggestChecklistsMessages,
 } from './v2-prompts.mjs';
 
 export const V2_METHODS = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -428,6 +431,7 @@ export function normalizeRepositoryAnalysis(raw) {
         responsibility: str(o.responsibility),
         outOfScope: arr(o.outOfScope).map(str).filter(Boolean),
         folders: pathList(o.folders),
+        reviewChecklist: arr(o.reviewChecklist).map(str).filter(Boolean),
       };
     }),
     tech: arr(src.tech).map((t) => {
@@ -474,6 +478,16 @@ export function validateRepositoryAnalysis(raw, options = {}) {
     const at = 'analysis.modules[' + i + ']';
     if (!module.name) errors.push(at + '.name: 不能为空');
     if (!module.responsibility) errors.push(at + '.responsibility: 不能为空');
+    // 兼容旧输出：没有 reviewChecklist 视为空数组；一旦提供就必须是 3~6 条不重复的可检查项。
+    if (module.reviewChecklist.length > 0) {
+      const seenItems = new Set();
+      countRange(errors, at + '.reviewChecklist', module.reviewChecklist, 3, 6);
+      module.reviewChecklist.forEach((item, j) => {
+        const key = item.toLowerCase();
+        if (seenItems.has(key)) errors.push(at + '.reviewChecklist[' + j + ']: 重复（' + item + '）');
+        seenItems.add(key);
+      });
+    }
   });
 
   node.tech.forEach((item, i) => {
@@ -1055,4 +1069,140 @@ export async function planTasks(input = {}) {
     validate: (raw) => validatePlannedTasks(raw, { modules, memberNames }),
   });
   return { tasks: value.tasks };
+}
+// ────────────── 18) 场景说明建议 ──────────────
+
+const SCENARIO_PRIORITIES = new Set(['P0', 'P1']);
+
+export function normalizeScenarioSuggestions(raw) {
+  const src = isObj(raw) ? raw : {};
+  return {
+    scenarios: arr(src.scenarios).map((item) => {
+      const o = isObj(item) ? item : {};
+      return {
+        title: str(o.title),
+        description: str(o.description),
+        module: str(o.module),
+        priority: str(o.priority).toUpperCase(),
+      };
+    }),
+  };
+}
+
+export function validateScenarioSuggestions(raw, options = {}) {
+  const node = normalizeScenarioSuggestions(raw);
+  const modules = arr(options.modules);
+  const moduleNames = new Set(modules.map((m) => str(m && m.name)).filter(Boolean));
+  const moduleIds = new Set(modules.map((m) => str(m && m.id)).filter(Boolean));
+  const existingTitles = new Set(
+    arr(options.existing)
+      .map((item) => (typeof item === 'string' ? item : str(item && item.title)))
+      .map((title) => title.toLowerCase())
+      .filter(Boolean)
+  );
+  const errors = [];
+
+  countRange(errors, 'scenarios', node.scenarios, 5, 15);
+  const seenTitles = new Set();
+  node.scenarios.forEach((scenario, i) => {
+    const at = 'scenarios[' + i + ']';
+    if (!scenario.title) {
+      errors.push(at + '.title: 不能为空（短句）');
+    } else {
+      const key = scenario.title.toLowerCase();
+      if (seenTitles.has(key)) errors.push(at + '.title: 重复（' + scenario.title + '）');
+      seenTitles.add(key);
+      if (existingTitles.has(key)) errors.push(at + '.title: 与已有场景重复（' + scenario.title + '）');
+    }
+    if (!scenario.description) errors.push(at + '.description: 不能为空（写清谁在什么情况下做什么、期望结果）');
+    if (!SCENARIO_PRIORITIES.has(scenario.priority)) {
+      errors.push(at + '.priority: 只能是 P0 或 P1（当前 ' + (scenario.priority || '空') + '）');
+    }
+    if (!scenario.module) {
+      errors.push(at + '.module: 不能为空（用模块名）');
+    } else if (moduleNames.size + moduleIds.size > 0 && !moduleNames.has(scenario.module) && !moduleIds.has(scenario.module)) {
+      errors.push(at + '.module: 未知模块 ' + scenario.module + '（必须是 modules 里的 name 或 id）');
+    }
+  });
+
+  return { node, errors: dedupe(errors) };
+}
+
+export async function suggestScenarios(input = {}) {
+  const src = isObj(input) ? input : {};
+  const idea = requireIdea(src.idea, 'suggestScenarios');
+  const summary = requireSummary(src.summary, 'suggestScenarios');
+  const modules = arr(src.modules);
+  if (modules.length === 0) {
+    throw new AiError(400, 'suggestScenarios 需要非空的 modules', { code: 'AI_MODULES_REQUIRED', field: 'modules' });
+  }
+  const existing = arr(src.existing);
+  const { value } = await generateValidated({
+    stage: 'v2:suggestScenarios',
+    messages: buildSuggestScenariosMessages({ idea, summary, modules, existing }),
+    validate: (raw) => validateScenarioSuggestions(raw, { modules, existing }),
+  });
+  return { scenarios: value.scenarios };
+}
+
+// ────────────── 19) 模块审核清单建议 ──────────────
+
+export function normalizeChecklistSuggestions(raw) {
+  const src = isObj(raw) ? raw : {};
+  return {
+    modules: arr(src.modules).map((item) => {
+      const o = isObj(item) ? item : {};
+      return {
+        name: str(o.name),
+        reviewChecklist: arr(o.reviewChecklist).map(str).filter(Boolean),
+      };
+    }),
+  };
+}
+
+export function validateChecklistSuggestions(raw, options = {}) {
+  const node = normalizeChecklistSuggestions(raw);
+  const inputNames = arr(options.modules).map((m) => str(m && m.name)).filter(Boolean);
+  const inputNameSet = new Set(inputNames);
+  const errors = [];
+
+  const seenNames = new Set();
+  node.modules.forEach((module, i) => {
+    const at = 'modules[' + i + ']';
+    if (!module.name) {
+      errors.push(at + '.name: 不能为空');
+      return;
+    }
+    if (seenNames.has(module.name)) errors.push(at + '.name: 重复（' + module.name + '）');
+    seenNames.add(module.name);
+    if (inputNameSet.size > 0 && !inputNameSet.has(module.name)) {
+      errors.push(at + '.name: 不在输入模块列表中（' + module.name + '）');
+    }
+    countRange(errors, at + '.reviewChecklist', module.reviewChecklist, 3, 6);
+    const seenItems = new Set();
+    module.reviewChecklist.forEach((item, j) => {
+      const key = item.toLowerCase();
+      if (seenItems.has(key)) errors.push(at + '.reviewChecklist[' + j + ']: 重复（' + item + '）');
+      seenItems.add(key);
+    });
+  });
+
+  const missing = inputNames.filter((name) => !seenNames.has(name));
+  if (missing.length) errors.push('modules: 以下模块没有生成审核清单：' + missing.join(', '));
+
+  return { node, errors: dedupe(errors) };
+}
+
+export async function suggestChecklists(input = {}) {
+  const src = isObj(input) ? input : {};
+  const modules = arr(src.modules);
+  if (modules.length === 0) {
+    throw new AiError(400, 'suggestChecklists 需要非空的 modules', { code: 'AI_MODULES_REQUIRED', field: 'modules' });
+  }
+  const { value } = await generateValidated({
+    stage: 'v2:suggestChecklists',
+    messages: buildSuggestChecklistsMessages({ modules }),
+    validate: (raw) => validateChecklistSuggestions(raw, { modules }),
+  });
+  return { modules: value.modules };
 }

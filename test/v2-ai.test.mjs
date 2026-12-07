@@ -18,6 +18,10 @@ import {
   reviewCode,
   assignTasks,
   planTasks,
+  suggestScenarios,
+  suggestChecklists,
+  validateScenarioSuggestions,
+  validateChecklistSuggestions,
   validateAssignments,
   validatePlannedTasks,
   validateScaffold,
@@ -1213,6 +1217,247 @@ function fixtureTeam() {
     ],
   };
 }
+
+// ────────────── 场景说明建议 / 模块审核清单建议 ──────────────
+
+function fixtureScenarioSuggestions() {
+  return {
+    scenarios: [
+      { title: '邻居成功下单并支付', description: '邻居在团购页选好数量下单并完成支付，订单进入待自提状态。', module: '订单模块', priority: 'P0' },
+      { title: '库存不足时下单失败', description: '邻居点下单时库存刚被买完，页面提示已售罄并刷新剩余数量。', module: '订单模块', priority: 'P1' },
+      { title: '未登录用户点下单', description: '没登录的邻居点下单会被引导去登录，登录成功后回到原来的团购页。', module: '用户与登录', priority: 'P1' },
+      { title: '团长取消团购后的通知', description: '团长取消团购时，已付款的邻居收到说明，订单进入待处理状态。', module: '订单模块', priority: 'P0' },
+      { title: '首页没有团购时的空态', description: '附近没有进行中的团购时，首页显示空态引导，而不是报错或白屏。', module: '入口与页面', priority: 'P1' },
+    ],
+  };
+}
+
+function fixtureChecklistSuggestions() {
+  return {
+    modules: [
+      { name: '订单模块', reviewChecklist: ['库存不足会明确报错', '并发下单不会超卖', '支付回调重复通知不重复改单'] },
+      { name: '用户与登录', reviewChecklist: ['未登录访问会引导登录', '登录态过期会静默续期', '手机号授权被拒有兜底'] },
+      { name: '入口与页面', reviewChecklist: ['空数据有引导', '售罄与截单文案不同', '网络失败可以重试'] },
+    ],
+  };
+}
+
+function fixtureRepoAnalysisWithChecklists() {
+  const fixture = fixtureRepoAnalysis();
+  for (const module of fixture.analysis.modules) {
+    module.reviewChecklist = [
+      '关键输入有校验，非法输入会明确报错',
+      '失败路径有兜底，不会静默丢数据',
+      '对外接口的错误码与契约一致',
+    ];
+  }
+  return fixture;
+}
+
+test('validateScenarioSuggestions：合法通过；数量/未知模块/priority/空字段/重复 title 都能被拒', () => {
+  const modules = fixtureModules();
+  const ok = validateScenarioSuggestions(fixtureScenarioSuggestions(), { modules, existing: [] });
+  assert.deepEqual(ok.errors, []);
+
+  const bad = clone(fixtureScenarioSuggestions().scenarios);
+  bad[0].title = '';
+  bad[1].description = '';
+  bad[1].priority = 'P2';
+  bad[2].module = '不存在的模块';
+  bad[3].title = '库存不足时下单失败';
+  bad[4].title = '历史已经有的场景';
+  const r = validateScenarioSuggestions({ scenarios: bad }, { modules, existing: [{ title: '历史已经有的场景' }] });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /title: 不能为空/);
+  assert.match(joined, /description/);
+  assert.match(joined, /priority/);
+  assert.match(joined, /未知模块/);
+  assert.match(joined, /title: 重复（库存不足时下单失败）/);
+  assert.match(joined, /与已有场景重复/);
+
+  const few = validateScenarioSuggestions({ scenarios: bad.slice(0, 4) }, { modules, existing: [] });
+  assert.ok(few.errors.some((e) => /scenarios: 数量/.test(e)));
+});
+
+test('suggestScenarios：合法输出返回 {scenarios}，prompt 带上画像/模块/已有场景', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureScenarioSuggestions())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await suggestScenarios({
+        idea: '做一个邻里团购小程序',
+        summary: fixtureSummary(),
+        modules: fixtureModules(),
+        existing: [{ title: '历史已经有的场景' }],
+      });
+      assert.deepEqual(Object.keys(result), ['scenarios']);
+      assert.equal(result.scenarios.length, 5);
+      assert.equal(result.scenarios[0].priority, 'P0');
+
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /需求画像/);
+      assert.match(user, /订单模块/);
+      assert.match(user, /历史已经有的场景/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('suggestScenarios：缺 modules 400，不发请求；首次 priority 非法→重试，两次非法→422', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = () => { calls += 1; throw new Error('测试禁止网络'); };
+  try {
+    await assert.rejects(
+      () => suggestScenarios({ idea: '想法', summary: fixtureSummary(), modules: [] }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_MODULES_REQUIRED'
+    );
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  const broken = clone(fixtureScenarioSuggestions());
+  broken.scenarios[0].priority = 'P2';
+  const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureScenarioSuggestions())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await suggestScenarios({ idea: '想法', summary: fixtureSummary(), modules: fixtureModules() });
+      assert.equal(stub.calls.length, 2);
+      assert.equal(result.scenarios.length, 5);
+      assert.match(stub.messages(1).slice(-1)[0].content, /priority/);
+    });
+  } finally {
+    stub.restore();
+  }
+
+  const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => suggestScenarios({ idea: '想法', summary: fixtureSummary(), modules: fixtureModules() }),
+        (err) => err instanceof AiError && err.status === 422 && err.detail.errors.some((e) => /priority/.test(e))
+      );
+    });
+    assert.equal(badStub.calls.length, 2);
+  } finally {
+    badStub.restore();
+  }
+});
+
+test('validateChecklistSuggestions：合法通过；缺模块/未知模块/条数/重复清单项都能被拒', () => {
+  const modules = fixtureModules();
+  const ok = validateChecklistSuggestions(fixtureChecklistSuggestions(), { modules });
+  assert.deepEqual(ok.errors, []);
+
+  const bad = clone(fixtureChecklistSuggestions().modules);
+  bad[0].reviewChecklist = bad[0].reviewChecklist.slice(0, 2);
+  bad[1].reviewChecklist = ['重复项', '重复项', '另一个项'];
+  bad.splice(2);
+  const r = validateChecklistSuggestions({ modules: bad }, { modules });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /reviewChecklist: 数量/);
+  assert.match(joined, /重复（重复项）/);
+  assert.match(joined, /没有生成审核清单：入口与页面/);
+
+  const unknown = clone(fixtureChecklistSuggestions().modules);
+  unknown.push({ name: '未知模块', reviewChecklist: ['a', 'b', 'c'] });
+  const r2 = validateChecklistSuggestions({ modules: unknown }, { modules });
+  assert.ok(r2.errors.some((e) => /不在输入模块列表中/.test(e)));
+});
+
+test('suggestChecklists：合法输出返回 {modules}，prompt 带上模块职责与角色', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureChecklistSuggestions())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await suggestChecklists({ modules: fixtureModules() });
+      assert.deepEqual(Object.keys(result), ['modules']);
+      assert.equal(result.modules.length, 3);
+      assert.ok(result.modules.every((m) => m.reviewChecklist.length >= 3));
+
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /订单模块/);
+      assert.match(user, /后端实现/);
+      assert.match(user, /下单与订单状态/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('suggestChecklists：缺 modules 400；首次缺模块→重试，两次非法→422', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = () => { calls += 1; throw new Error('测试禁止网络'); };
+  try {
+    await assert.rejects(
+      () => suggestChecklists({ modules: [] }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_MODULES_REQUIRED'
+    );
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  const broken = clone(fixtureChecklistSuggestions());
+  broken.modules = broken.modules.slice(0, 2);
+  const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureChecklistSuggestions())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await suggestChecklists({ modules: fixtureModules() });
+      assert.equal(stub.calls.length, 2);
+      assert.equal(result.modules.length, 3);
+      assert.match(stub.messages(1).slice(-1)[0].content, /没有生成审核清单/);
+    });
+  } finally {
+    stub.restore();
+  }
+
+  const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => suggestChecklists({ modules: fixtureModules() }),
+        (err) => err instanceof AiError && err.status === 422 && err.detail.errors.some((e) => /没有生成审核清单/.test(e))
+      );
+    });
+    assert.equal(badStub.calls.length, 2);
+  } finally {
+    badStub.restore();
+  }
+});
+
+test('analyzeRepository：模块可带 reviewChecklist（3~6 条），prompt 要求生成', async () => {
+  const treePaths = fixtureRepoTree().map((item) => item.path);
+  const ok = validateRepositoryAnalysis(fixtureRepoAnalysisWithChecklists(), { treePaths });
+  assert.deepEqual(ok.errors, []);
+
+  const bad = fixtureRepoAnalysisWithChecklists();
+  bad.analysis.modules[0].reviewChecklist = ['只有一条'];
+  bad.analysis.modules[1].reviewChecklist = ['重复项', '重复项', '另一条'];
+  const r = validateRepositoryAnalysis(bad, { treePaths });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /reviewChecklist: 数量/);
+  assert.match(joined, /reviewChecklist\[1\]: 重复/);
+
+  const stub = stubDeepSeek([JSON.stringify(fixtureRepoAnalysisWithChecklists())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await analyzeRepository({ repo: 'a/b', tree: fixtureRepoTree(), readme: '', languages: {} });
+      assert.equal(result.analysis.modules[0].reviewChecklist.length, 3);
+      const system = stub.messages(0).find((m) => m.role === 'system').content;
+      assert.match(system, /reviewChecklist/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('suggestScenarios/suggestChecklists 与校验器都从 v2 模块导出可用', () => {
+  for (const fn of [suggestScenarios, suggestChecklists, validateScenarioSuggestions, validateChecklistSuggestions]) {
+    assert.equal(typeof fn, 'function');
+  }
+});
 
 function fixtureAssignTasksInput() {
   return {

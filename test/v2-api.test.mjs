@@ -150,3 +150,34 @@ test('团队面板：保存成员并回读', async () => {
   const one = await get('/api/v2/project?id=' + id);
   assert.equal(one.body.team.members[0].name, '小林');
 });
+
+test('场景说明与任务预览：人工保存/应用', async () => {
+  const created = await post('/api/v2/projects', { idea: '一个用于场景与任务预览测试的小项目想法' });
+  const id = created.body.project.id;
+  const team = await post('/api/v2/project/team', {
+    project: id,
+    description: '负责人：阿周（后端），成员：小林（前端）',
+    members: [{ name: '阿周', role: '后端', modules: [] }],
+  });
+  assert.equal(team.status, 200);
+  assert.match(team.body.team.description, /阿周/);
+
+  const scenarios = await post('/api/v2/project/scenarios/save', {
+    project: id,
+    scenarios: [{ title: '登录注册', description: '用户注册并登录', priority: 'P0' }, { title: '发评论', description: '登录后发表评论', priority: 'P1' }],
+  });
+  assert.equal(scenarios.status, 200);
+  assert.equal(scenarios.body.scenarios.length, 2);
+
+  const applied = await post('/api/v2/project/plan-tasks/apply', {
+    project: id,
+    tasks: [{ title: '登录接口', module: 'M1', assignee: '阿周', branch: 'feat/login', estimate: 3 }],
+  });
+  assert.equal(applied.status, 200);
+  assert.equal(applied.body.framework.tasks.length, 1);
+  assert.equal(applied.body.framework.tasks[0].branch, 'feat/login');
+
+  const discarded = await post('/api/v2/project/plan-tasks/discard', { project: id });
+  assert.equal(discarded.status, 200);
+  assert.equal(discarded.body.taskPlanDraft, null);
+});

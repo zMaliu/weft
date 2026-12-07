@@ -52,6 +52,34 @@ function taskRow(task, github) {
   '</div>';
 }
 
+function moduleName(data, id) {
+  const found = ((data.framework && data.framework.modules) || []).find((m) => m.id === id);
+  return found ? found.name : (id || '未指定模块');
+}
+
+function taskPlanPreviewHTML(data, busy) {
+  const draft = data.taskPlanDraft;
+  if (!draft || !Array.isArray(draft.tasks) || !draft.tasks.length) return '';
+  return '<section class="task-plan-preview">' +
+    '<div class="task-plan-head"><span class="field-label mono">任务规划预览</span>' +
+      '<span class="task-plan-meta mono">' + draft.tasks.length + ' 个任务 · 待确认</span></div>' +
+    '<div class="task-plan-list">' + draft.tasks.map((task) =>
+      '<div class="task-plan-row">' +
+        '<span class="task-plan-title">' + esc(task.title || '未命名任务') + '</span>' +
+        '<span class="task-plan-meta mono">' + esc(moduleName(data, task.module)) + '</span>' +
+        '<span class="task-plan-meta mono">' + esc(task.assignee || '未分配') + '</span>' +
+        '<span class="task-plan-meta mono">' + esc(task.branch || '无分支') + '</span>' +
+        '<span class="task-plan-meta mono">' + (Number(task.estimate) || 0) + ' 点</span>' +
+      '</div>').join('') + '</div>' +
+    '<input class="line-input task-plan-instruction" data-plan-instruction placeholder="让 AI 调整：说明调整方向（可选）"' + (busy ? ' disabled' : '') + '>' +
+    '<div class="task-plan-actions">' +
+      '<button type="button" class="btn btn--text" data-action="apply-plan"' + (busy ? ' disabled' : '') + '>应用</button>' +
+      '<button type="button" class="btn btn--text" data-action="discard-plan"' + (busy ? ' disabled' : '') + '>丢弃</button>' +
+      '<button type="button" class="btn btn--text" data-action="regenerate-plan"' + (busy ? ' disabled' : '') + '>让 AI 调整</button>' +
+    '</div>' +
+  '</section>';
+}
+
 function splitModules(value) {
   return String(value || '').split(/[，,]/).map((v) => v.trim()).filter(Boolean);
 }
@@ -62,6 +90,9 @@ function teamHTML(data, open) {
     '<summary><span class="field-label mono">团队</span>' +
       '<span class="team-count mono">' + members.length + ' 人</span></summary>' +
     '<div class="team-body">' +
+      '<label class="team-description"><span class="field-label mono">团队成员说明</span>' +
+        '<textarea class="line-input team-description-input" rows="3" data-team-description placeholder="写下所有成员与职能，AI 分工/任务规划会参考">' + esc(data.team && data.team.description || '') + '</textarea>' +
+      '</label>' +
       (members.length
         ? '<div class="team-list">' + members.map((member, index) =>
             '<div class="team-row" data-team-index="' + index + '">' +
@@ -340,6 +371,7 @@ export function createProgressStep(ctx) {
   const advice = data.progress && data.progress.advice;
   if (!data.team) data.team = { members: [], updatedAt: null };
   if (!Array.isArray(data.team.members)) data.team.members = [];
+  if (typeof data.team.description !== 'string') data.team.description = '';
   const team = data.team;
   let teamOpen = Boolean(data._teamOpen);
   const dirtyTaskIds = new Set();
@@ -376,6 +408,7 @@ export function createProgressStep(ctx) {
       numbersHTML(data) +
       teamHTML(data, teamOpen) +
       taskHead +
+      taskPlanPreviewHTML(data, Boolean(ctx.job() && String(ctx.job().label || '').indexOf('规划') >= 0)) +
       tasksHTML +
       cardHTML() +
       reviewHTML(data, Boolean(ctx.job() && String(ctx.job().label || '').indexOf('审核') >= 0)) +
@@ -650,6 +683,8 @@ export function createProgressStep(ctx) {
     if (teamPanel) {
       teamPanel.addEventListener('toggle', () => { teamOpen = teamPanel.open; data._teamOpen = teamOpen; });
     }
+    const teamDescription = root.querySelector('[data-team-description]');
+    if (teamDescription) teamDescription.addEventListener('input', () => { team.description = teamDescription.value; });
     root.querySelectorAll('.team-row').forEach((row) => {
       const index = Number(row.getAttribute('data-team-index'));
       const member = team.members[index];
@@ -687,9 +722,10 @@ export function createProgressStep(ctx) {
         saveTeamBtn.disabled = true;
         try {
           const members = team.members.map((m) => ({ name: String(m.name || '').trim(), role: String(m.role || '').trim(), modules: m.modules || [] })).filter((m) => m.name);
-          await api('/api/v2/project/team', { method: 'POST', body: { project: ctx.id, members } });
+          const description = String(team.description || '').trim();
+          await api('/api/v2/project/team', { method: 'POST', body: { project: ctx.id, members, description } });
           showToast('团队已保存');
-          ctx.data().team = { members, updatedAt: new Date().toISOString() };
+          ctx.data().team = { members, description, updatedAt: new Date().toISOString() };
           await ctx.refresh();
         } catch (err) {
           saveTeamBtn.disabled = false;
@@ -720,9 +756,57 @@ export function createProgressStep(ctx) {
           start: () => api('/api/v2/project/plan-tasks', { method: 'POST', body: { project: ctx.id } }),
         });
         if (!result) return;
-        await ctx.refresh();
-        const n = Array.isArray(result.tasks) ? result.tasks.length : (ctx.data().framework.tasks || []).length;
-        showToast('已规划 ' + n + ' 个任务');
+        ctx.data().taskPlanDraft = result.draft || result;
+        ctx.repaint();
+      });
+    }
+    const regeneratePlan = root.querySelector('[data-action="regenerate-plan"]');
+    if (regeneratePlan) {
+      regeneratePlan.addEventListener('click', async () => {
+        if (regeneratePlan.disabled) return;
+        const input = root.querySelector('[data-plan-instruction]');
+        const instruction = input ? input.value.trim() : '';
+        const result = await ctx.runJob({
+          label: 'AI 正在调整任务规划',
+          start: () => api('/api/v2/project/plan-tasks', { method: 'POST', body: { project: ctx.id, instruction } }),
+        });
+        if (!result) return;
+        ctx.data().taskPlanDraft = result.draft || result;
+        ctx.repaint();
+      });
+    }
+    const applyPlan = root.querySelector('[data-action="apply-plan"]');
+    if (applyPlan) {
+      applyPlan.addEventListener('click', async () => {
+        if (applyPlan.disabled) return;
+        const draft = ctx.data().taskPlanDraft;
+        if (!draft || !Array.isArray(draft.tasks)) return;
+        applyPlan.disabled = true;
+        try {
+          await api('/api/v2/project/plan-tasks/apply', { method: 'POST', body: { project: ctx.id, tasks: draft.tasks } });
+          showToast('已应用 ' + draft.tasks.length + ' 个任务');
+          ctx.data().taskPlanDraft = null;
+          await ctx.refresh();
+        } catch (err) {
+          applyPlan.disabled = false;
+          ctx.showError(err);
+        }
+      });
+    }
+    const discardPlan = root.querySelector('[data-action="discard-plan"]');
+    if (discardPlan) {
+      discardPlan.addEventListener('click', async () => {
+        if (discardPlan.disabled) return;
+        discardPlan.disabled = true;
+        try {
+          await api('/api/v2/project/plan-tasks/discard', { method: 'POST', body: { project: ctx.id } });
+          showToast('已丢弃任务规划草稿');
+          ctx.data().taskPlanDraft = null;
+          await ctx.refresh();
+        } catch (err) {
+          discardPlan.disabled = false;
+          ctx.showError(err);
+        }
       });
     }
 

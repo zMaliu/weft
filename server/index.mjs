@@ -92,7 +92,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const BODY_LIMIT = 8 * 1024 * 1024;
 const JOB_TTL = 60 * 60 * 1000;
 
@@ -408,6 +408,51 @@ async function bootstrapGithubProject(doc, { privateRepo = true } = {}) {
   }
 }
 
+async function fillReviewChecklists(ai, modules) {
+  const list = Array.isArray(modules) ? modules : [];
+  if (!list.length) return list;
+  if (list.every((m) => Array.isArray(m.reviewChecklist) && m.reviewChecklist.length)) return list;
+  if (typeof ai.suggestChecklists !== 'function') return list;
+  try {
+    const res = await ai.suggestChecklists({ modules: list });
+    const byName = new Map((res.modules || []).map((m) => [String(m.name).toLowerCase(), m.reviewChecklist || []]));
+    return list.map((m) => {
+      const generated = byName.get(String(m.name).toLowerCase());
+      return generated && generated.length ? { ...m, reviewChecklist: generated } : m;
+    });
+  } catch {
+    return list;
+  }
+}
+
+function normalizePlannedTasks(fresh, rawTasks) {
+  const oldById = new Map((fresh.framework.tasks || []).map((t) => [t.id, t]));
+  const oldByTitle = new Map((fresh.framework.tasks || []).map((t) => [String(t.title).toLowerCase(), t]));
+  const modules = fresh.framework.modules || [];
+  const byName = new Map(modules.map((m) => [String(m.name).toLowerCase(), m.id]));
+  const byId = new Set(modules.map((m) => m.id));
+  const usedIds = new Set();
+  return (Array.isArray(rawTasks) ? rawTasks : []).map((task, index) => {
+    const old = (task.id && oldById.get(task.id)) || oldByTitle.get(String(task.title).toLowerCase());
+    let id = task.id || old?.id || 'T' + (index + 1);
+    while (usedIds.has(id)) id = id + '-' + (index + 1);
+    usedIds.add(id);
+    const moduleId = byId.has(task.module) ? task.module : (byName.get(String(task.module).toLowerCase()) || (modules[0] && modules[0].id) || '');
+    return {
+      id,
+      module: moduleId,
+      title: String(task.title || ''),
+      estimate: [1, 2, 3, 5, 8].includes(Number(task.estimate)) ? Number(task.estimate) : 3,
+      status: old?.status || 'todo',
+      blocker: old?.blocker || '',
+      note: task.note || old?.note || '',
+      issue: old?.issue || Number(task.issue) || 0,
+      assignee: task.assignee || old?.assignee || '',
+      branch: task.branch || old?.branch || '',
+    };
+  }).filter((t) => t.title);
+}
+
 async function handleApi(req, res, url) {
   const path = url.pathname;
   const method = req.method;
@@ -648,6 +693,7 @@ async function handleApi(req, res, url) {
     const ai = await requireV2Ai();
     const job = startJob('v2:framework', async () => {
       const res = await ai.generateFramework({ idea: doc.project.idea, summary: doc.clarify.summary, instruction: body.instruction || '' });
+      res.framework.modules = await fillReviewChecklists(ai, res.framework.modules);
       const fresh = await requireV2Doc(doc.project.id);
       await saveV2Framework(fresh, res.framework);
       return { framework: (await requireV2Doc(doc.project.id)).framework };
@@ -666,6 +712,7 @@ async function handleApi(req, res, url) {
         framework: body.framework || doc.framework,
         instruction: body.instruction || '',
       });
+      res.framework.modules = await fillReviewChecklists(ai, res.framework.modules);
       const fresh = await requireV2Doc(doc.project.id);
       await saveV2Framework(fresh, res.framework);
       return { framework: (await requireV2Doc(doc.project.id)).framework };
@@ -872,7 +919,7 @@ async function handleApi(req, res, url) {
     const members = (Array.isArray(body.members) ? body.members : [])
       .map((m) => ({ name: String(m.name || '').trim(), role: String(m.role || '').trim(), modules: (Array.isArray(m.modules) ? m.modules : []).map(String) }))
       .filter((m) => m.name);
-    doc.team = { members, updatedAt: new Date().toISOString() };
+    doc.team = { members, description: String(body.description || '').trim(), updatedAt: new Date().toISOString() };
     const next = await saveV2Project(doc);
     return sendJson(res, 200, { ok: true, team: next.team, ...v2Payload(next) });
   }
@@ -914,32 +961,87 @@ async function handleApi(req, res, url) {
         existingTasks: fresh.framework.tasks,
         instruction: body.instruction || '',
       });
-      const oldById = new Map((fresh.framework.tasks || []).map((t) => [t.id, t]));
-      const oldByTitle = new Map((fresh.framework.tasks || []).map((t) => [String(t.title).toLowerCase(), t]));
-      const modules = fresh.framework.modules || [];
-      const byName = new Map(modules.map((m) => [String(m.name).toLowerCase(), m.id]));
-      const byId = new Set(modules.map((m) => m.id));
-      const tasks = res.tasks.map((task, index) => {
-        const old = (task.id && oldById.get(task.id)) || oldByTitle.get(String(task.title).toLowerCase());
-        const moduleId = byId.has(task.module) ? task.module : (byName.get(String(task.module).toLowerCase()) || (modules[0] && modules[0].id) || '');
-        return {
-          id: task.id || old?.id || 'T' + (index + 1),
-          module: moduleId,
-          title: task.title,
-          estimate: task.estimate,
-          status: old?.status || 'todo',
-          blocker: old?.blocker || '',
-          note: old?.note || task.note || '',
-          issue: old?.issue || 0,
-          assignee: task.assignee || old?.assignee || '',
-          branch: task.branch || old?.branch || '',
-        };
-      });
-      fresh.framework.tasks = tasks;
+      const draftTasks = normalizePlannedTasks(fresh, res.tasks);
+      fresh.framework.modules = await fillReviewChecklists(ai, fresh.framework.modules);
+      fresh.taskPlanDraft = { at: new Date().toISOString(), instruction: body.instruction || '', tasks: draftTasks };
       await saveV2Project(fresh);
-      return { tasks };
+      return { draft: fresh.taskPlanDraft };
     });
     return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/project/plan-tasks/apply' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const raw = Array.isArray(body.tasks) ? body.tasks : (doc.taskPlanDraft && doc.taskPlanDraft.tasks);
+    if (!raw || !raw.length) throw httpError(400, '没有可应用的任务草稿');
+    doc.framework.tasks = normalizePlannedTasks(doc, raw);
+    doc.taskPlanDraft = null;
+    await saveV2Project(doc);
+    return sendJson(res, 200, { ok: true, ...v2Payload(await requireV2Doc(doc.project.id)) });
+  }
+
+  if (path === '/api/v2/project/plan-tasks/discard' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    doc.taskPlanDraft = null;
+    await saveV2Project(doc);
+    return sendJson(res, 200, { ok: true, ...v2Payload(await requireV2Doc(doc.project.id)) });
+  }
+
+  if (path === '/api/v2/project/scenarios/generate' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const ai = await requireV2Ai();
+    const job = startJob('v2:scenarios', async () => {
+      const fresh = await requireV2Doc(doc.project.id);
+      const res = await ai.suggestScenarios({
+        idea: fresh.project.idea,
+        summary: fresh.clarify.summary,
+        modules: fresh.framework.modules,
+        existing: fresh.scenarios,
+      });
+      const byName = new Map((fresh.framework.modules || []).map((m) => [String(m.name).toLowerCase(), m.id]));
+      const byId = new Set((fresh.framework.modules || []).map((m) => m.id));
+      const scenarios = (res.scenarios || []).map((s, i) => ({
+        id: s.id || 'SC' + (i + 1),
+        title: s.title,
+        description: s.description,
+        module: byId.has(s.module) ? s.module : (byName.get(String(s.module).toLowerCase()) || ''),
+        priority: s.priority === 'P0' ? 'P0' : 'P1',
+      }));
+      fresh.scenarioDraft = { at: new Date().toISOString(), instruction: body.instruction || '', scenarios };
+      await saveV2Project(fresh);
+      return { draft: fresh.scenarioDraft };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/project/scenarios/apply' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const raw = Array.isArray(body.scenarios) ? body.scenarios : (doc.scenarioDraft && doc.scenarioDraft.scenarios);
+    if (!raw || !raw.length) throw httpError(400, '没有可应用的场景草稿');
+    doc.scenarios = raw.map((s, i) => ({ id: s.id || 'SC' + (i + 1), title: String(s.title || ''), description: String(s.description || ''), module: String(s.module || ''), priority: s.priority === 'P0' ? 'P0' : 'P1' })).filter((s) => s.title);
+    doc.scenarioDraft = null;
+    await saveV2Project(doc);
+    return sendJson(res, 200, { ok: true, ...v2Payload(await requireV2Doc(doc.project.id)) });
+  }
+
+  if (path === '/api/v2/project/scenarios/discard' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    doc.scenarioDraft = null;
+    await saveV2Project(doc);
+    return sendJson(res, 200, { ok: true, ...v2Payload(await requireV2Doc(doc.project.id)) });
+  }
+
+  if (path === '/api/v2/project/scenarios/save' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    doc.scenarios = (Array.isArray(body.scenarios) ? body.scenarios : []).map((s, i) => ({ id: s.id || 'SC' + (i + 1), title: String(s.title || ''), description: String(s.description || ''), module: String(s.module || ''), priority: s.priority === 'P0' ? 'P0' : 'P1' })).filter((s) => s.title);
+    await saveV2Project(doc);
+    return sendJson(res, 200, { ok: true, ...v2Payload(await requireV2Doc(doc.project.id)) });
   }
 
   if (path === '/api/v2/project/review' && method === 'POST') {
@@ -1071,7 +1173,7 @@ async function handleApi(req, res, url) {
         const match = modules.find((m) => String(m.name).toLowerCase() === String(old.name).toLowerCase());
         if (match) oldIdToNew.set(old.id, match.id);
       }
-      fresh.framework.modules = modules;
+      fresh.framework.modules = await fillReviewChecklists(ai, modules);
       fresh.framework.tech = analysis.tech;
       fresh.framework.interfaces = (fresh.framework.interfaces || []).map((it) => ({
         ...it,
