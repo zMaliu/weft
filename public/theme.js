@@ -35,7 +35,7 @@
   function save(theme) {
     try { localStorage.setItem(KEY, theme); } catch (error) {}
     var secure = location.protocol === 'https:' ? '; Secure' : '';
-    var domain = /(^|\.)mlserver\.us\.ci$/.test(location.hostname) ? '; Domain=.mlserver.us.ci' : '';
+    var domain = '';
     document.cookie = COOKIE + '=' + theme + '; Path=/; Max-Age=31536000; SameSite=Lax' + secure + domain;
   }
   apply(saved() || system());
