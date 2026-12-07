@@ -45,10 +45,10 @@ test('澄清：保存回答、生成摘要、确认后进入框架', async () =>
 test('框架：保存时会补齐 ID、限制任务状态、修正非法引用', async () => {
   const doc = await store.createProject({ idea: '做一个团队周报填写与汇总工具' });
   const saved = await store.saveFramework(doc, {
-    modules: [{ id: 'M1', name: '填写', responsibility: '成员填写' }, { name: '汇总' }],
+    modules: [{ id: 'M1', name: '填写', responsibility: '成员填写', reviewChecklist: ['必填校验', '错误处理'] }, { name: '汇总' }],
     tech: [{ name: 'Node', why: '简单' }],
     interfaces: [{ name: '提交周报', module: '不存在', method: 'post', path: 'reports' }],
-    tasks: [{ title: '写周报页', module: 'M2', status: 'weird', estimate: 99 }],
+    tasks: [{ title: '写周报页', module: 'M2', status: 'weird', estimate: 99, branch: 'feat/weekly-form' }],
   });
   assert.equal(saved.framework.modules.length, 2);
   assert.equal(saved.framework.modules[1].id, 'M2');
@@ -57,6 +57,8 @@ test('框架：保存时会补齐 ID、限制任务状态、修正非法引用',
   assert.equal(saved.framework.interfaces[0].module, 'M1');
   assert.equal(saved.framework.tasks[0].status, 'todo');
   assert.equal(saved.framework.tasks[0].estimate, 3);
+  assert.deepEqual(saved.framework.modules[0].reviewChecklist, ['必填校验', '错误处理']);
+  assert.equal(saved.framework.tasks[0].branch, 'feat/weekly-form');
   assert.equal(saved.framework.status, 'draft');
 });
 

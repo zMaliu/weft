@@ -82,9 +82,10 @@ function scaffoldHTML(data, busy) {
   const github = data.github;
   const scaffold = data.scaffold;
   if (!github) return '';
+  const status = scaffold ? scaffold.status : '';
   const originKind = data.project && data.project.origin ? data.project.origin.kind : '';
-  const empty = scaffold ? scaffold.status === 'empty' : originKind !== 'github';
-  if (!empty && (!scaffold || scaffold.status !== 'generated')) return '';
+  const empty = scaffold ? status === 'empty' : originKind !== 'github';
+  if (!empty && !['generated', 'pr_open', 'merged'].includes(status)) return '';
   if (empty) {
     return '<div class="scaffold-line">' +
       '<span class="scaffold-info mono">空仓库 · 还没有初版代码框架</span>' +
@@ -96,12 +97,21 @@ function scaffoldHTML(data, busy) {
   const files = scaffoldFileCount(scaffold);
   const commit = String(scaffold.commit || '');
   const short = commit ? commit.slice(0, 7) : '';
-  const commitHref = scaffold.commitUrl || ((github.url || '') + '/commit/' + commit);
-  const commitHTML = commit
-    ? '<a href="' + esc(commitHref) + '" target="_blank" rel="noopener">' + esc(short) + ' ↗</a>'
-    : '—';
+  const prNumber = Number(scaffold.pr) || 0;
+  const prHref = scaffold.prUrl || ((github.url || '') + '/pull/' + prNumber);
+  let detail = '初版框架已生成 · ' + files + ' 个文件';
+  if (status === 'merged') detail = '初版框架已合并 · ' + files + ' 个文件';
+  if (prNumber) {
+    detail += ' · PR <a href="' + esc(prHref) + '" target="_blank" rel="noopener">#' + prNumber + ' ↗</a>';
+  }
+  if (scaffold.branch) detail += ' · 分支 ' + esc(scaffold.branch);
+  if (status === 'merged') detail += ' · 已合并';
+  if (!prNumber && commit) {
+    const commitHref = scaffold.commitUrl || ((github.url || '') + '/commit/' + commit);
+    detail += ' · <a href="' + esc(commitHref) + '" target="_blank" rel="noopener">' + esc(short) + ' ↗</a>';
+  }
   return '<div class="scaffold-line">' +
-    '<span class="scaffold-info mono">初版框架已生成 · ' + files + ' 个文件 · ' + commitHTML + ' · ' + esc(scaffold.testCommand || '暂无测试命令') + '</span>' +
+    '<span class="scaffold-info mono">' + detail + ' · ' + esc(scaffold.testCommand || '暂无测试命令') + '</span>' +
     '<button type="button" class="btn btn--text" data-action="scaffold" data-force="1"' + (busy ? ' disabled' : '') + '>' +
       (busy ? '正在生成代码框架…' : '重新生成') +
     '</button>' +
@@ -257,7 +267,10 @@ export function createArchitectureStep(ctx) {
       if (!result) return;
       await ctx.refresh();
       const latest = (ctx.data() && ctx.data().scaffold) || (result.scaffold || result) || {};
-      showToast('已生成 ' + scaffoldFileCount(latest) + ' 个文件并推送到 main');
+      const count = scaffoldFileCount(latest);
+      if (latest.status === 'pr_open' && Number(latest.pr)) showToast('已生成 ' + count + ' 个文件并推送 PR #' + Number(latest.pr));
+      else if (latest.status === 'merged') showToast('已生成并合并 ' + count + ' 个文件');
+      else showToast('已生成 ' + count + ' 个文件并推送到 main');
     }
 
     const actions = { scaffold, generate, refine, confirm };

@@ -41,6 +41,7 @@ function editForm(framework, group, item, index) {
       '<label class="edit-field"><span class="field-label mono">职责</span><input class="line-input" data-f="responsibility" value="' + esc(item.responsibility || '') + '"></label>' +
       '<label class="edit-field"><span class="field-label mono">不做什么</span><input class="line-input" data-f="outOfScope" value="' + esc((item.outOfScope || []).join('，')) + '" placeholder="逗号分隔"></label>' +
       '<label class="edit-field"><span class="field-label mono">AI 职责</span><input class="line-input" data-f="aiRole" value="' + esc(item.aiRole || '') + '" placeholder="如 前端/后端/数据/审核"></label>' +
+      '<label class="edit-field"><span class="field-label mono">审核清单</span><textarea class="line-input review-checklist-input" rows="3" data-f="reviewChecklist" placeholder="每行一条">' + esc((item.reviewChecklist || []).join('\n')) + '</textarea></label>' +
       '<div class="edit-actions"><button type="button" class="btn btn--text" data-save-row>完成</button></div>' +
     '</div>';
   }
@@ -72,7 +73,8 @@ function rowHTML(framework, group, item, index, readonly) {
     '<div class="frame-row-view">' +
       '<span class="frame-name">' + esc(rowTitle(framework, group, item)) + '</span>' +
       '<span class="frame-desc">' + esc(rowDesc(framework, group, item)) + '</span>' +
-      (group === 'modules' && item.aiRole ? '<span class="mini-tag mono">' + esc(item.aiRole) + '</span>' : '') +
+      (group === 'modules' && item.aiRole ? '<span class="mini-tag mono module-meta">' + esc(item.aiRole) + '</span>' : '') +
+      (group === 'modules' && (item.reviewChecklist || []).length ? '<span class="mini-tag mono module-meta">清单 ' + item.reviewChecklist.length + '</span>' : '') +
       (editable ? '<button type="button" class="btn btn--text" data-edit>编辑</button>' : '') +
       (editable && group === 'modules' ? '<button type="button" class="btn btn--text btn--danger" data-delete-module>删除</button>' : '') +
     '</div>' +
@@ -158,6 +160,20 @@ export function createFrameworkStep(ctx) {
     const frameworkNow = ctx.data().framework;
     if (name) name.textContent = rowTitle(frameworkNow, group, item);
     if (desc) desc.textContent = rowDesc(frameworkNow, group, item);
+    if (group !== 'modules') return;
+    row.querySelectorAll('.module-meta').forEach((el) => el.remove());
+    if (!desc) return;
+    const tags = [];
+    if (item.aiRole) tags.push(item.aiRole);
+    if ((item.reviewChecklist || []).length) tags.push('清单 ' + item.reviewChecklist.length);
+    let anchor = desc;
+    for (const text of tags) {
+      const tag = document.createElement('span');
+      tag.className = 'mini-tag mono module-meta';
+      tag.textContent = text;
+      anchor.parentNode.insertBefore(tag, anchor.nextSibling);
+      anchor = tag;
+    }
   }
 
   function bind(root) {
@@ -186,6 +202,7 @@ export function createFrameworkStep(ctx) {
           form.querySelectorAll('[data-f]').forEach((input) => {
             const field = input.getAttribute('data-f');
             if (field === 'outOfScope') item.outOfScope = splitList(input.value);
+            else if (field === 'reviewChecklist') item.reviewChecklist = input.value.split('\n').map((v) => v.trim()).filter(Boolean);
             else item[field] = input.value.trim();
           });
           form.setAttribute('hidden', '');
@@ -202,7 +219,7 @@ export function createFrameworkStep(ctx) {
         let n = modules.length + 1;
         const ids = new Set(modules.map((m) => m.id));
         while (ids.has('M' + n)) n += 1;
-        modules.push({ id: 'M' + n, name: '新模块', responsibility: '', outOfScope: [], aiRole: '' });
+        modules.push({ id: 'M' + n, name: '新模块', responsibility: '', outOfScope: [], aiRole: '', reviewChecklist: [] });
         liveFramework.modules = modules;
         ctx.repaint();
       });

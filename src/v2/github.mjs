@@ -205,6 +205,63 @@ export async function commitFiles(fullName, files, message, branch = 'main') {
   return { sha: commit.sha, url: commit.html_url || '' };
 }
 
+export async function getPullRequest(fullName, number) {
+  const token = await githubToken();
+  if (!token) throw githubError(400, '还没有连接 GitHub');
+  const pr = await ghFetch('/repos/' + fullName + '/pulls/' + number, { token });
+  return {
+    number: pr.number,
+    title: pr.title || '',
+    state: pr.state || 'open',
+    url: pr.html_url || '',
+    user: String((pr.user && pr.user.login) || ''),
+    base: String((pr.base && pr.base.ref) || ''),
+    head: String((pr.head && pr.head.ref) || ''),
+    mergeable: pr.mergeable,
+    merged: Boolean(pr.merged),
+  };
+}
+
+export async function createPullRequest(fullName, { title, body = '', head, base }) {
+  const token = await githubToken();
+  if (!token) throw githubError(400, '还没有连接 GitHub');
+  const pr = await ghFetch('/repos/' + fullName + '/pulls', {
+    token,
+    method: 'POST',
+    body: { title: str(title).slice(0, 200), body: str(body).slice(0, 5000), head, base },
+  });
+  return { number: pr.number, url: pr.html_url || '', state: pr.state || 'open' };
+}
+
+export async function mergePullRequest(fullName, number, method = 'squash') {
+  const token = await githubToken();
+  if (!token) throw githubError(400, '还没有连接 GitHub');
+  const result = await ghFetch('/repos/' + fullName + '/pulls/' + number + '/merge', {
+    token,
+    method: 'PUT',
+    body: { merge_method: ['merge', 'squash', 'rebase'].includes(method) ? method : 'squash' },
+  });
+  return { merged: Boolean(result.merged), sha: result.sha || '', message: result.message || '' };
+}
+
+export async function getBranchSha(fullName, branch) {
+  const token = await githubToken();
+  if (!token) throw githubError(400, '还没有连接 GitHub');
+  const ref = await ghFetch('/repos/' + fullName + '/git/ref/heads/' + encodeURIComponent(branch), { token });
+  return ref.object.sha;
+}
+
+export async function createBranchRef(fullName, branch, sha) {
+  const token = await githubToken();
+  if (!token) throw githubError(400, '还没有连接 GitHub');
+  await ghFetch('/repos/' + fullName + '/git/refs', {
+    token,
+    method: 'POST',
+    body: { ref: 'refs/heads/' + branch, sha },
+  });
+  return { branch };
+}
+
 export async function compareBranches(fullName, base, head) {
   const token = await githubToken();
   if (!token) throw githubError(400, '还没有连接 GitHub');
@@ -407,6 +464,8 @@ async function fetchPulls(fullName) {
     state: p.state || 'open',
     url: p.html_url || '',
     user: String((p.user && p.user.login) || ''),
+    head: String((p.head && p.head.ref) || ''),
+    base: String((p.base && p.base.ref) || ''),
   }));
 }
 

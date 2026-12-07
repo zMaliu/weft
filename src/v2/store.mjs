@@ -106,10 +106,20 @@ function normalizeDoc(raw) {
     framework: normalizeFramework(raw.framework || {}),
     architecture: normalizeArchitecture(raw.architecture || {}),
     github: normalizeGithub(raw.github),
-    scaffold: raw.scaffold && raw.scaffold.status === 'generated' ? {
-      status: 'generated',
+    team: {
+      members: arr(raw.team && raw.team.members).map((m) => ({
+        name: str(m.name),
+        role: str(m.role),
+        modules: arr(m.modules).map(str).filter(Boolean),
+      })).filter((m) => m.name),
+      updatedAt: (raw.team && raw.team.updatedAt) || null,
+    },
+    scaffold: raw.scaffold && ['pr_open', 'merged'].includes(raw.scaffold.status) ? {
+      status: raw.scaffold.status,
       at: raw.scaffold.at || nowIso(),
       branch: str(raw.scaffold.branch) || 'main',
+      pr: Number(raw.scaffold.pr) || 0,
+      prUrl: str(raw.scaffold.prUrl),
       commit: str(raw.scaffold.commit),
       commitUrl: str(raw.scaffold.commitUrl),
       files: Number(raw.scaffold.files) || 0,
@@ -126,6 +136,12 @@ function normalizeDoc(raw) {
       findings: arr(r.findings),
       stats: r.stats || null,
       commit: str(r.commit) || null,
+      pr: Number(r.pr) || 0,
+      prUrl: str(r.prUrl),
+      status: ['ai_review', 'human_review', 'approved', 'merged'].includes(r.status) ? r.status : 'ai_review',
+      human: r.human && typeof r.human === 'object' ? r.human : null,
+      mergedAt: r.mergedAt || null,
+      mergeCommit: str(r.mergeCommit) || null,
     })),
     progress: {
       decisions: arr(raw.progress?.decisions).map((d) => ({ at: d.at || nowIso(), text: str(d.text) })).filter((d) => d.text),
@@ -153,6 +169,7 @@ function normalizeFramework(raw) {
     responsibility: str(m.responsibility),
     outOfScope: arr(m.outOfScope).map(str).filter(Boolean),
     aiRole: str(m.aiRole),
+    reviewChecklist: arr(m.reviewChecklist).map(str).filter(Boolean),
   }));
   const moduleIds = new Set(modules.map((m) => m.id));
   const tech = arr(raw.tech).map((t) => ({ name: str(t.name) || '未命名技术', why: str(t.why) }));
@@ -176,6 +193,7 @@ function normalizeFramework(raw) {
     note: str(t.note),
     issue: Number(t.issue) || 0,
     assignee: str(t.assignee),
+    branch: str(t.branch),
   }));
   return {
     modules,
@@ -252,6 +270,8 @@ function normalizeGithub(raw) {
       state: str(p.state) || 'open',
       url: str(p.url),
       user: str(p.user),
+      head: str(p.head),
+      base: str(p.base),
     })),
   };
 }
@@ -264,6 +284,7 @@ export function projectPayload(doc) {
     framework: clone(doc.framework),
     architecture: clone(doc.architecture),
     github: clone(doc.github),
+    team: clone(doc.team),
     scaffold: clone(doc.scaffold),
     reviews: clone(doc.reviews),
     progress: clone(doc.progress),

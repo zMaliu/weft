@@ -69,6 +69,11 @@ import {
   createRepo as createGithubRepo,
   commitFiles as commitGithubFiles,
   compareBranches as compareGithubBranches,
+  createBranchRef as createGithubBranch,
+  createPullRequest as createGithubPullRequest,
+  getBranchSha as getGithubBranchSha,
+  getPullRequest as getGithubPullRequest,
+  mergePullRequest as mergeGithubPullRequest,
   getReadme as getGithubReadme,
   getRepoExtras as getGithubRepoExtras,
   getRepoTree as getGithubRepoTree,
@@ -87,7 +92,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const BODY_LIMIT = 8 * 1024 * 1024;
 const JOB_TTL = 60 * 60 * 1000;
 
@@ -826,17 +831,29 @@ async function handleApi(req, res, url) {
         framework: fresh.framework,
         architecture: fresh.architecture,
       });
+      const base = fresh.github.defaultBranch || 'main';
+      const branch = 'weft/scaffold-' + Date.now().toString(36);
+      const baseSha = await getGithubBranchSha(fresh.github.fullName, base);
+      await createGithubBranch(fresh.github.fullName, branch, baseSha);
       const commit = await commitGithubFiles(
         fresh.github.fullName,
         res.scaffold.files,
         'chore: initial scaffold from Weft',
-        'main'
+        branch
       );
+      const pr = await createGithubPullRequest(fresh.github.fullName, {
+        title: 'chore: initial scaffold from Weft',
+        body: '由 Weft 根据框架与架构生成的初版代码骨架。\n\n- 文件数：' + res.scaffold.files.length + '\n- 测试命令：' + res.scaffold.testCommand + '\n\n' + res.scaffold.notes,
+        head: branch,
+        base,
+      });
       const latest = await requireV2Doc(doc.project.id);
       latest.scaffold = {
-        status: 'generated',
+        status: 'pr_open',
         at: new Date().toISOString(),
-        branch: 'main',
+        branch,
+        pr: pr.number,
+        prUrl: pr.url,
         commit: String(commit.sha || '').slice(0, 7),
         commitUrl: commit.url || ('https://github.com/' + fresh.github.fullName + '/commit/' + commit.sha),
         files: res.scaffold.files.length,
@@ -849,14 +866,99 @@ async function handleApi(req, res, url) {
     return sendJson(res, 202, { ok: true, job: readJob(job.id) });
   }
 
+  if (path === '/api/v2/project/team' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const members = (Array.isArray(body.members) ? body.members : [])
+      .map((m) => ({ name: String(m.name || '').trim(), role: String(m.role || '').trim(), modules: (Array.isArray(m.modules) ? m.modules : []).map(String) }))
+      .filter((m) => m.name);
+    doc.team = { members, updatedAt: new Date().toISOString() };
+    const next = await saveV2Project(doc);
+    return sendJson(res, 200, { ok: true, team: next.team, ...v2Payload(next) });
+  }
+
+  if (path === '/api/v2/project/assign-tasks' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    if (!doc.team || !doc.team.members.length) throw httpError(400, '先在团队面板里添加成员');
+    if (!doc.framework.tasks.length) throw httpError(400, '还没有任务可以分配');
+    const ai = await requireV2Ai();
+    const job = startJob('v2:assign-tasks', async () => {
+      const fresh = await requireV2Doc(doc.project.id);
+      const res = await ai.assignTasks({
+        modules: fresh.framework.modules,
+        team: fresh.team,
+        tasks: fresh.framework.tasks,
+      });
+      const byId = new Map(fresh.framework.tasks.map((t) => [t.id, t]));
+      for (const item of res.assignments || []) {
+        const task = byId.get(item.taskId);
+        if (task) task.assignee = item.assignee;
+      }
+      await saveV2Project(fresh);
+      return { assignments: res.assignments, tasks: (await requireV2Doc(doc.project.id)).framework.tasks };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/project/plan-tasks' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    if (!doc.team || !doc.team.members.length) throw httpError(400, '先在团队面板里添加成员');
+    const ai = await requireV2Ai();
+    const job = startJob('v2:plan-tasks', async () => {
+      const fresh = await requireV2Doc(doc.project.id);
+      const res = await ai.planTasks({
+        modules: fresh.framework.modules,
+        team: fresh.team,
+        existingTasks: fresh.framework.tasks,
+        instruction: body.instruction || '',
+      });
+      const oldById = new Map((fresh.framework.tasks || []).map((t) => [t.id, t]));
+      const oldByTitle = new Map((fresh.framework.tasks || []).map((t) => [String(t.title).toLowerCase(), t]));
+      const modules = fresh.framework.modules || [];
+      const byName = new Map(modules.map((m) => [String(m.name).toLowerCase(), m.id]));
+      const byId = new Set(modules.map((m) => m.id));
+      const tasks = res.tasks.map((task, index) => {
+        const old = (task.id && oldById.get(task.id)) || oldByTitle.get(String(task.title).toLowerCase());
+        const moduleId = byId.has(task.module) ? task.module : (byName.get(String(task.module).toLowerCase()) || (modules[0] && modules[0].id) || '');
+        return {
+          id: task.id || old?.id || 'T' + (index + 1),
+          module: moduleId,
+          title: task.title,
+          estimate: task.estimate,
+          status: old?.status || 'todo',
+          blocker: old?.blocker || '',
+          note: old?.note || task.note || '',
+          issue: old?.issue || 0,
+          assignee: task.assignee || old?.assignee || '',
+          branch: task.branch || old?.branch || '',
+        };
+      });
+      fresh.framework.tasks = tasks;
+      await saveV2Project(fresh);
+      return { tasks };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
   if (path === '/api/v2/project/review' && method === 'POST') {
     const body = await readBody(req);
     const doc = await requireV2Doc(body.project);
     if (!doc.github) throw httpError(400, '这个项目还没有关联 GitHub 仓库');
-    const base = body.base || doc.github.defaultBranch || 'main';
-    const branch = body.branch || (doc.github.branches || []).map((b) => b.name).find((n) => n !== base);
-    if (!branch) throw httpError(400, '没有可审核的 feature 分支');
-    if (branch === base) throw httpError(400, '请选择与默认分支不同的分支');
+    let base = body.base || doc.github.defaultBranch || 'main';
+    let branch = body.branch || '';
+    let prNumber = Number(body.pr) || 0;
+    let prInfo = null;
+    if (prNumber) {
+      prInfo = await getGithubPullRequest(doc.github.fullName, prNumber);
+      branch = prInfo.head;
+      base = prInfo.base || base;
+    } else {
+      branch = branch || (doc.github.branches || []).map((b) => b.name).find((n) => n !== base);
+      if (!branch) throw httpError(400, '没有可审核的 feature 分支');
+      if (branch === base) throw httpError(400, '请选择与默认分支不同的分支');
+    }
     const ai = await requireV2Ai();
     const job = startJob('v2:review', async () => {
       const fresh = await requireV2Doc(doc.project.id);
@@ -884,12 +986,48 @@ async function handleApi(req, res, url) {
         findings: (res.review.findings || []).slice(0, 20),
         stats: { files: compare.files.length, additions: compare.files.reduce((n, f) => n + f.additions, 0), deletions: compare.files.reduce((n, f) => n + f.deletions, 0) },
         commit: compare.commits.length ? compare.commits[compare.commits.length - 1].sha : null,
+        pr: prNumber,
+        prUrl: prInfo ? prInfo.url : '',
+        status: 'ai_review',
+        human: null,
+        mergedAt: null,
+        mergeCommit: '',
       };
       latest.reviews = [review, ...(latest.reviews || [])].slice(0, 20);
       await saveV2Project(latest);
       return { review };
     });
     return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/project/review/human' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const review = (doc.reviews || []).find((r) => r.id === body.review);
+    if (!review) throw httpError(404, '审核记录不存在');
+    if (body.approved && review.verdict !== 'pass') throw httpError(409, 'AI 审核未通过，不能人工通过；请先返修');
+    review.human = { approved: Boolean(body.approved), by: String(body.by || '负责人'), at: new Date().toISOString(), note: String(body.note || '') };
+    review.status = body.approved ? 'approved' : 'ai_review';
+    const next = await saveV2Project(doc);
+    return sendJson(res, 200, { ok: true, review: (next.reviews || []).find((r) => r.id === review.id), ...v2Payload(next) });
+  }
+
+  if (path === '/api/v2/project/review/merge' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const review = (doc.reviews || []).find((r) => r.id === body.review);
+    if (!review) throw httpError(404, '审核记录不存在');
+    if (!review.pr) throw httpError(400, '这条审核没有关联 PR');
+    if (review.verdict !== 'pass') throw httpError(409, 'AI 审核未通过，不能合并');
+    if (!review.human || !review.human.approved) throw httpError(409, '还没人工复核通过，不能合并');
+    if (!doc.github) throw httpError(400, '没有关联仓库');
+    const result = await mergeGithubPullRequest(doc.github.fullName, review.pr);
+    if (!result.merged) throw httpError(409, result.message || 'GitHub 合并失败');
+    review.status = 'merged';
+    review.mergedAt = new Date().toISOString();
+    review.mergeCommit = result.sha;
+    const next = await saveV2Project(doc);
+    return sendJson(res, 200, { ok: true, merged: result, ...v2Payload(next) });
   }
 
   if (path === '/api/v2/project/analyze-repo' && method === 'POST') {

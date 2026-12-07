@@ -16,6 +16,10 @@ import {
   analyzeRepository,
   generateScaffold,
   reviewCode,
+  assignTasks,
+  planTasks,
+  validateAssignments,
+  validatePlannedTasks,
   validateScaffold,
   validateReview,
   SCAFFOLD_LIMITS,
@@ -1188,5 +1192,280 @@ test('新函数守卫：缺 architecture / 空 diff 都是 400，不发请求', 
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+// ────────────── 任务分配 / 任务规划 ──────────────
+
+function fixtureModules() {
+  return [
+    { id: 'M1', name: '订单模块', responsibility: '下单与订单状态', aiRole: '后端实现', reviewChecklist: ['库存校验', '支付回调幂等'] },
+    { id: 'M2', name: '用户与登录', responsibility: '登录与会话', aiRole: '后端实现', reviewChecklist: ['鉴权与过期处理'] },
+    { id: 'M3', name: '入口与页面', responsibility: '页面与路由', aiRole: '前端实现', reviewChecklist: ['空态与错误提示'] },
+  ];
+}
+
+function fixtureTeam() {
+  return {
+    members: [
+      { name: '阿周', role: '后端', modules: ['订单模块', '用户与登录'] },
+      { name: '小林', role: '前端', modules: ['入口与页面'] },
+      { name: '阿蓝', role: '全栈', modules: ['订单模块'] },
+    ],
+  };
+}
+
+function fixtureAssignTasksInput() {
+  return {
+    modules: fixtureModules(),
+    team: fixtureTeam(),
+    tasks: [
+      { id: 'T1', title: '实现创建订单', module: '订单模块', assignee: '', status: 'todo', branch: 'feat/order-create' },
+      { id: 'T2', title: '实现微信登录', module: '用户与登录', assignee: '', status: 'todo', branch: 'feat/user-login' },
+      { id: 'T3', title: '做首页空态', module: '入口与页面', assignee: '', status: 'todo', branch: 'feat/home-empty' },
+    ],
+  };
+}
+
+function fixtureAssignments() {
+  return {
+    assignments: [
+      { taskId: 'T1', assignee: '阿周', reason: '订单模块负责人，当前任务数最少' },
+      { taskId: 'T2', assignee: '阿周', reason: '用户与登录在后端职责内' },
+      { taskId: 'T3', assignee: '小林', reason: '前端页面由他负责' },
+    ],
+  };
+}
+
+function fixturePlannedTasks() {
+  return {
+    tasks: [
+      { id: 'T1', title: '实现创建订单接口', module: '订单模块', assignee: '阿周', estimate: 5, branch: 'feat/order-create', note: '先做库存校验再做支付' },
+      { id: 'T2', title: '实现微信登录', module: '用户与登录', assignee: '阿周', estimate: 3, branch: 'feat/user-login', note: '' },
+      { id: 'T3', title: '做首页空态', module: '入口与页面', assignee: '小林', estimate: 2, branch: 'feat/home-empty', note: '需要设计稿' },
+    ],
+  };
+}
+
+test('validateAssignments：合法通过；未知/重复 taskId、非成员、缺 reason、漏任务都能被拒', () => {
+  const taskIds = ['T1', 'T2', 'T3'];
+  const memberNames = fixtureTeam().members.map((m) => m.name);
+  const ok = validateAssignments(fixtureAssignments(), { taskIds, memberNames });
+  assert.deepEqual(ok.errors, []);
+
+  const bad = {
+    assignments: [
+      { taskId: 'T1', assignee: '阿周', reason: '' },
+      { taskId: 'T1', assignee: '不存在的人', reason: '理由' },
+      { taskId: 'T99', assignee: '小林', reason: '理由' },
+    ],
+  };
+  const r = validateAssignments(bad, { taskIds, memberNames });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /reason/);
+  assert.match(joined, /重复（T1）/);
+  assert.match(joined, /不存在的任务 T99/);
+  assert.match(joined, /不是团队成员/);
+  assert.match(joined, /没有分配负责人：T2, T3/);
+});
+
+test('assignTasks：合法输出返回 {assignments}，prompt 带上模块清单/团队/任务', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureAssignments())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const input = fixtureAssignTasksInput();
+      const result = await assignTasks(input);
+      assert.deepEqual(Object.keys(result), ['assignments']);
+      assert.equal(result.assignments.length, 3);
+      assert.equal(result.assignments[0].assignee, '阿周');
+
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /订单模块/);
+      assert.match(user, /库存校验/);
+      assert.match(user, /阿周/);
+      assert.match(user, /T1/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('assignTasks：缺任务/缺成员 400，不发请求', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = () => { calls += 1; throw new Error('测试禁止网络'); };
+  try {
+    await assert.rejects(
+      () => assignTasks({ modules: fixtureModules(), team: fixtureTeam(), tasks: [] }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_TASKS_REQUIRED'
+    );
+    await assert.rejects(
+      () => assignTasks({ modules: fixtureModules(), team: { members: [] }, tasks: fixtureAssignTasksInput().tasks }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_TEAM_REQUIRED'
+    );
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('assignTasks：首次非团队/漏任务 → 重试一次；两次不合法 → 422', async () => {
+  const broken = clone(fixtureAssignments());
+  broken.assignments[0].assignee = '编造的人';
+  const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureAssignments())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await assignTasks(fixtureAssignTasksInput());
+      assert.equal(stub.calls.length, 2);
+      assert.equal(result.assignments.length, 3);
+      assert.match(stub.messages(1).slice(-1)[0].content, /不是团队成员/);
+    });
+  } finally {
+    stub.restore();
+  }
+
+  const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => assignTasks(fixtureAssignTasksInput()),
+        (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
+          err.detail.errors.some((e) => /不是团队成员/.test(e))
+      );
+    });
+    assert.equal(badStub.calls.length, 2);
+  } finally {
+    badStub.restore();
+  }
+});
+
+test('validatePlannedTasks：合法通过；数量/未知模块/非成员/estimate/branch/重复都能被拒', () => {
+  const modules = fixtureModules();
+  const memberNames = fixtureTeam().members.map((m) => m.name);
+  const ok = validatePlannedTasks(fixturePlannedTasks(), { modules, memberNames });
+  assert.deepEqual(ok.errors, []);
+
+  const bad = clone(fixturePlannedTasks().tasks);
+  bad[0].title = '';
+  bad[1].module = '不存在的模块';
+  bad[1].title = '实现创建订单接口';
+  bad[1].assignee = '编造的人';
+  bad[1].estimate = 4;
+  bad[1].branch = 'Feat/User Login';
+  bad[2].id = 'T1';
+  bad[2].title = '实现创建订单接口';
+  const r = validatePlannedTasks({ tasks: bad }, { modules, memberNames });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /title: 不能为空/);
+  assert.match(joined, /未知模块/);
+  assert.match(joined, /不是团队成员/);
+  assert.match(joined, /estimate/);
+  assert.match(joined, /branch/);
+  assert.match(joined, /id: 重复（T1）/);
+  assert.match(joined, /title: 重复任务/);
+
+  const few = validatePlannedTasks({ tasks: bad.slice(0, 2) }, { modules, memberNames });
+  assert.ok(few.errors.some((e) => /tasks: 数量/.test(e)));
+});
+
+test('planTasks：合法输出返回 {tasks}，prompt 带上现有任务与补充要求', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixturePlannedTasks())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await planTasks({
+        modules: fixtureModules(),
+        team: fixtureTeam(),
+        existingTasks: [{ id: 'T1', title: '实现创建订单接口', module: '订单模块' }],
+        instruction: '先做订单主流程',
+      });
+      assert.deepEqual(Object.keys(result), ['tasks']);
+      assert.equal(result.tasks.length, 3);
+      assert.equal(result.tasks[0].branch, 'feat/order-create');
+
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /已有任务/);
+      assert.match(user, /实现创建订单接口/);
+      assert.match(user, /先做订单主流程/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('planTasks：首次分支非法 → 重试一次；两次不合法 → 422；缺 modules 400', async () => {
+  const broken = clone(fixturePlannedTasks());
+  broken.tasks[0].branch = 'Feat Order Create';
+  const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixturePlannedTasks())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await planTasks({ modules: fixtureModules(), team: fixtureTeam() });
+      assert.equal(stub.calls.length, 2);
+      assert.equal(result.tasks.length, 3);
+      assert.match(stub.messages(1).slice(-1)[0].content, /branch/);
+    });
+  } finally {
+    stub.restore();
+  }
+
+  const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => planTasks({ modules: fixtureModules(), team: fixtureTeam() }),
+        (err) => err instanceof AiError && err.status === 422 && err.detail.errors.some((e) => /branch/.test(e))
+      );
+    });
+    assert.equal(badStub.calls.length, 2);
+  } finally {
+    badStub.restore();
+  }
+
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = () => { calls += 1; throw new Error('测试禁止网络'); };
+  try {
+    await assert.rejects(
+      () => planTasks({ modules: [], team: fixtureTeam() }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_MODULES_REQUIRED'
+    );
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('reviewCode：prompt 带上模块 aiRole 与 reviewChecklist（逐条核对）', async () => {
+  const framework = { modules: fixtureModules() };
+  const stub = stubDeepSeek([JSON.stringify(fixtureReview())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await reviewCode({
+        repo: 'a/b',
+        branch: 'feat/orders',
+        base: 'main',
+        diff: 'diff --git a/src/orders.js b/src/orders.js',
+        framework,
+        architecture: {},
+      });
+      const system = stub.messages(0).find((m) => m.role === 'system').content;
+      assert.match(system, /aiRole/);
+      assert.match(system, /reviewChecklist/);
+      assert.match(system, /未满足/);
+
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /模块审核清单/);
+      assert.match(user, /库存校验/);
+      assert.match(user, /支付回调幂等/);
+      assert.match(user, /后端实现/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('assignTasks/planTasks/校验器都从 v2 模块导出可用', () => {
+  assert.equal(typeof assignTasks, 'function');
+  assert.equal(typeof planTasks, 'function');
+  assert.equal(typeof validateAssignments, 'function');
+  assert.equal(typeof validatePlannedTasks, 'function');
 });
 

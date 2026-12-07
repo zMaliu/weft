@@ -1,4 +1,4 @@
-// v2 AI 提示词：想法验证 / 澄清追问 / 需求画像 / 初步框架 / 框架精修 / 代码架构 / 架构精修 / 进度建议 / 仓库结构分析 / 初版代码框架 / 代码审核。
+// v2 AI 提示词：想法验证 / 澄清追问 / 需求画像 / 初步框架 / 框架精修 / 代码架构 / 架构精修 / 进度建议 / 仓库结构分析 / 初版代码框架 / 代码审核 / 任务分配 / 任务规划。
 // 与 v1 分开维护：这里面向不懂工程的用户，问题与建议必须是产品语言。
 
 const COMMON = [
@@ -440,6 +440,7 @@ const REVIEW_SYSTEM = [
   '- verdict 只能是 "pass"（没有需要返修的问题）或 "needs_work"（存在问题）。',
   '- findings 0~20 条：severity 只能是 blocker / major / minor / info；按项目模块业务域归类，module 尽量写 framework.modules 里的模块名（不确定可省略）；file 必填（用 diff 里的文件路径）；line 可选。',
   '- 每条写清：problem（哪里错/有什么风险）、why（会造成什么后果）、suggestion（具体怎么返修，可执行）。',
+  '- 必须按 framework.modules 里每个模块的 aiRole（AI/团队在该模块的角色）与 reviewChecklist（模块审核清单）逐条审核；findings 的 module 对应模块名，problem 里尽量写「未满足：<清单项>」。',
   '- 重点看：正确性、边界与异常、错误处理、接口契约一致性、数据模型一致性；不要纠结格式/风格/命名偏好。',
   '- 没有问题就 verdict="pass"、findings=[]；有问题标 "needs_work"。summary 用 1~2 句总评。',
   '',
@@ -471,16 +472,101 @@ function reviewDiffText(diff) {
   return text.length > 24000 ? text.slice(0, 24000) + '\n（diff 已截断）' : text;
 }
 
+function formatReviewChecklists(framework) {
+  const modules = Array.isArray(framework && framework.modules) ? framework.modules : [];
+  const lines = [];
+  for (const module of modules.slice(0, 20)) {
+    if (!module || typeof module !== 'object') continue;
+    const name = typeof module.name === 'string' ? module.name.trim() : '';
+    if (!name) continue;
+    const role = typeof module.aiRole === 'string' && module.aiRole.trim() ? module.aiRole.trim() : '';
+    const checklist = Array.isArray(module.reviewChecklist) ? module.reviewChecklist.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim()) : [];
+    const checklistText = checklist.length ? checklist.map((item, i) => (i + 1) + ') ' + item).join('；') : '（未提供审核清单）';
+    lines.push('- ' + name + (role ? '（' + role + '）' : '') + '：' + checklistText);
+  }
+  return lines.length ? lines.join('\n') : '（框架里没有提供模块审核清单）';
+}
+
 export function buildReviewMessages({ repo, branch, base, diff, framework, architecture }) {
   const parts = [];
   parts.push('仓库：' + (typeof repo === 'string' && repo.trim() ? repo.trim() : '（未提供）'));
   parts.push('分支：' + (typeof branch === 'string' && branch.trim() ? branch.trim() : '（未提供）') + '；基线：' + (typeof base === 'string' && base.trim() ? base.trim() : '（未提供）'));
   parts.push('项目框架（模块业务域）：\n' + JSON.stringify(framework || {}, null, 0));
   parts.push('代码架构（分层 / 目录）：\n' + JSON.stringify(architecture || {}, null, 0));
+  parts.push('模块审核清单（按 aiRole + reviewChecklist 逐条核对；findings 的 problem 写「未满足：<清单项>」）：\n' + formatReviewChecklists(framework));
   parts.push('待审核 diff：\n' + reviewDiffText(diff));
   parts.push('请审核这份代码，只指出问题与返修建议，不要改代码。');
   return [
     { role: 'system', content: REVIEW_SYSTEM },
+    { role: 'user', content: parts.join('\n\n') },
+  ];
+}
+// ────────────── v1.1：任务分配 / 任务规划 ──────────────
+
+const ASSIGN_TASKS_SYSTEM = [
+  COMMON,
+  '',
+  '本轮任务：把项目任务分配给团队成员。你只记录成员姓名，不创建新成员、不改任务内容。',
+  '',
+  '硬性要求：',
+  '- assignments 必须覆盖 tasks 里的每一条任务：taskId 与输入一一对应、不重复、不能编造 taskId。',
+  '- assignee 必须是 team.members 里已经存在的姓名（原样写，不要写角色名或昵称）；找不到合适的人就选最接近的，但绝不能编造成员。',
+  '- 匹配优先级：任务所属模块与成员 modules 的交集 > 成员 role/擅长 > 均衡工作量；不要把所有任务都塞给同一个人。',
+  '- reason 用一句话说明为什么派给他（结合模块、角色、当前任务数）。',
+  '',
+  '只输出下面结构的 JSON：',
+  '{',
+  '  "assignments": [',
+  '    { "taskId": "T1", "assignee": "成员姓名", "reason": "一句话理由" }',
+  '  ]',
+  '}',
+].join('\n');
+
+const PLAN_TASKS_SYSTEM = [
+  COMMON,
+  '',
+  '本轮任务：把项目拆成可独立交付的任务，分给团队成员，并给分支建议名。',
+  '',
+  '硬性要求：',
+  '- tasks 3~25 条；id 可选，如果给就必须唯一（建议 T1、T2…）；title 一句话说清做什么；module 用模块名（与 modules.name 一致，服务端会映射 id）。',
+  '- assignee 可以是空字符串（待分配）或 team.members 里存在的姓名；不要编造成员。',
+  '- estimate 只能是 1/2/3/5/8；branch 是建议分支名：只用小写字母、数字、. _ - /，不含空格，带模块语义，例如 feat/order-create、fix/user-login；note 一句话写完成标准或前置依赖。',
+  '- 如果给了 existingTasks：保留仍然合理的任务（尽量同 id/title），补全缺的、重排优先级，不要生成重复任务。',
+  '- 任务要能独立交付、可验证；同一模块的任务不要超过 5 条；尽量均衡工作量。',
+  '',
+  '只输出下面结构的 JSON：',
+  '{',
+  '  "tasks": [',
+  '    { "id": "T1", "title": "实现开团接口", "module": "团购与下单", "assignee": "成员姓名", "estimate": 3, "branch": "feat/group-create", "note": "完成标准或前置依赖" }',
+  '  ]',
+  '}',
+].join('\n');
+
+export function buildAssignTasksMessages({ modules, team, tasks }) {
+  const parts = [];
+  parts.push('模块（含职责、AI 角色、审核清单）：\n' + JSON.stringify(modules || [], null, 0));
+  parts.push('团队成员（只能从这些姓名里选）：\n' + JSON.stringify(team || { members: [] }, null, 0));
+  parts.push('待分配任务：\n' + JSON.stringify(tasks || [], null, 0));
+  parts.push('请为每一条任务分配负责人，输出 assignments JSON。');
+  return [
+    { role: 'system', content: ASSIGN_TASKS_SYSTEM },
+    { role: 'user', content: parts.join('\n\n') },
+  ];
+}
+
+export function buildPlanTasksMessages({ modules, team, existingTasks, instruction }) {
+  const parts = [];
+  parts.push('模块（任务只能挂在这些模块下）：\n' + JSON.stringify(modules || [], null, 0));
+  parts.push('团队成员（assignee 只能从这里选）：\n' + JSON.stringify(team || { members: [] }, null, 0));
+  if (Array.isArray(existingTasks) && existingTasks.length) {
+    parts.push('已有任务（保留仍合理的，不要重复生成）：\n' + JSON.stringify(existingTasks, null, 0));
+  } else {
+    parts.push('已有任务：（无，首次规划）');
+  }
+  if (instruction) parts.push('人类补充要求（最高优先级，逐条落实）：\n' + instruction);
+  parts.push('请输出任务规划 JSON（3~25 条，含模块、负责人、点数与分支建议）。');
+  return [
+    { role: 'system', content: PLAN_TASKS_SYSTEM },
     { role: 'user', content: parts.join('\n\n') },
   ];
 }

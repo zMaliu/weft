@@ -137,3 +137,16 @@ test('v5 代码分析：没有关联 GitHub 的项目返回 400', async () => {
   const res = await post('/api/v2/project/analyze-repo', { project: created.body.project.id });
   assert.equal(res.status, 400);
 });
+
+test('团队面板：保存成员并回读', async () => {
+  const created = await post('/api/v2/projects', { idea: '一个用于团队面板测试的小项目想法' });
+  const id = created.body.project.id;
+  const saved = await post('/api/v2/project/team', {
+    project: id,
+    members: [{ name: '小林', role: '后端', modules: ['订单'] }, { name: '阿青', role: '前端', modules: ['页面'] }],
+  });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.team.members.length, 2);
+  const one = await get('/api/v2/project?id=' + id);
+  assert.equal(one.body.team.members[0].name, '小林');
+});

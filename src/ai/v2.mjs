@@ -1,5 +1,6 @@
 // v2 AI：面向不懂工程用户的「想法验证 → 澄清 → 画像 → 框架 → 架构 → 建议」链路，
-// 以及导入已有仓库时的结构分析（analyzeRepository）、初版代码框架生成（generateScaffold）与代码审核（reviewCode）。
+// 以及导入已有仓库时的结构分析（analyzeRepository）、初版代码框架生成（generateScaffold）、
+// 代码审核（reviewCode）、任务分配（assignTasks）与任务规划（planTasks）。
 // 与 v1（规格四关）独立维护：这里不改任何旧函数行为，只复用 client / errors / run。
 // 由 server 的 v2 API 调用；返回严格按约定 schema，失败语义与 v1 一致：
 //   校验不过 → 带具体错误重试一次 → 仍不过抛 AiError(422, detail.errors)。
@@ -18,6 +19,8 @@ import {
   buildAnalyzeRepositoryMessages,
   buildScaffoldMessages,
   buildReviewMessages,
+  buildAssignTasksMessages,
+  buildPlanTasksMessages,
 } from './v2-prompts.mjs';
 
 export const V2_METHODS = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -880,4 +883,176 @@ export async function reviewCode(input = {}) {
     validate: (raw) => validateReview(raw),
   });
   return { review: value };
+}
+// ────────────── 15) 任务分配 ──────────────
+
+export function normalizeAssignments(raw) {
+  const src = isObj(raw) ? raw : {};
+  return {
+    assignments: arr(src.assignments).map((item) => {
+      const o = isObj(item) ? item : {};
+      return { taskId: str(o.taskId), assignee: str(o.assignee), reason: str(o.reason) };
+    }),
+  };
+}
+
+export function validateAssignments(raw, options = {}) {
+  const node = normalizeAssignments(raw);
+  const taskIds = options.taskIds instanceof Set ? options.taskIds : new Set(arr(options.taskIds).map(str).filter(Boolean));
+  const memberNames = options.memberNames instanceof Set ? options.memberNames : new Set(arr(options.memberNames).map(str).filter(Boolean));
+  const errors = [];
+
+  if (node.assignments.length === 0) errors.push('assignments: 不能为空（每条任务都要有负责人）');
+  const seenTasks = new Set();
+  node.assignments.forEach((item, i) => {
+    const at = 'assignments[' + i + ']';
+    if (!item.taskId) {
+      errors.push(at + '.taskId: 不能为空');
+    } else if (taskIds.size > 0 && !taskIds.has(item.taskId)) {
+      errors.push(at + '.taskId: 指向不存在的任务 ' + item.taskId);
+    }
+    if (item.taskId) {
+      if (seenTasks.has(item.taskId)) errors.push(at + '.taskId: 重复（' + item.taskId + '）');
+      seenTasks.add(item.taskId);
+    }
+    if (!item.assignee) {
+      errors.push(at + '.assignee: 不能为空');
+    } else if (memberNames.size > 0 && !memberNames.has(item.assignee)) {
+      errors.push(at + '.assignee: 不是团队成员（' + item.assignee + '）');
+    }
+    if (!item.reason) errors.push(at + '.reason: 不能为空（一句话说明为什么派给他）');
+  });
+
+  if (taskIds.size > 0) {
+    const missing = [...taskIds].filter((id) => !seenTasks.has(id));
+    if (missing.length) errors.push('assignments: 以下任务没有分配负责人：' + missing.join(', '));
+  }
+
+  return { node, errors: dedupe(errors) };
+}
+
+// ────────────── 16) 任务规划 ──────────────
+
+const BRANCH_PATTERN = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)*$/;
+
+export function normalizePlannedTasks(raw) {
+  const body = isObj(raw) && Array.isArray(raw.tasks) ? raw : raw;
+  const src = isObj(body) ? body : {};
+  return {
+    tasks: arr(src.tasks).map((item) => {
+      const o = isObj(item) ? item : {};
+      return {
+        id: str(o.id),
+        title: str(o.title),
+        module: str(o.module),
+        assignee: str(o.assignee),
+        estimate: num(o.estimate),
+        branch: str(o.branch),
+        note: str(o.note),
+      };
+    }),
+  };
+}
+
+export function validatePlannedTasks(raw, options = {}) {
+  const node = normalizePlannedTasks(raw);
+  const modules = arr(options.modules);
+  const moduleNames = new Set(modules.map((m) => str(m && m.name)).filter(Boolean));
+  const moduleIds = new Set(modules.map((m) => str(m && m.id)).filter(Boolean));
+  const memberNames = options.memberNames instanceof Set ? options.memberNames : new Set(arr(options.memberNames).map(str).filter(Boolean));
+  const errors = [];
+
+  countRange(errors, 'tasks', node.tasks, 3, 25);
+
+  const seenIds = new Set();
+  const seenTitles = new Set();
+  node.tasks.forEach((task, i) => {
+    const at = 'tasks[' + i + ']';
+    if (task.id) {
+      if (seenIds.has(task.id)) errors.push(at + '.id: 重复（' + task.id + '）');
+      seenIds.add(task.id);
+    }
+    if (!task.title) {
+      errors.push(at + '.title: 不能为空');
+    } else {
+      const key = task.title.toLowerCase();
+      if (seenTitles.has(key)) errors.push(at + '.title: 重复任务（' + task.title + '）');
+      seenTitles.add(key);
+    }
+    if (!task.module) {
+      errors.push(at + '.module: 不能为空（用模块名）');
+    } else if (moduleNames.size + moduleIds.size > 0 && !moduleNames.has(task.module) && !moduleIds.has(task.module)) {
+      errors.push(at + '.module: 未知模块 ' + task.module + '（必须是 modules 里的 name 或 id）');
+    }
+    if (task.assignee && memberNames.size > 0 && !memberNames.has(task.assignee)) {
+      errors.push(at + '.assignee: 不是团队成员（' + task.assignee + '）');
+    }
+    if (!ESTIMATE_SET.has(task.estimate)) {
+      errors.push(at + '.estimate: 只能是 1/2/3/5/8（当前 ' + String(task.estimate) + '）');
+    }
+    if (!task.branch) {
+      errors.push(at + '.branch: 不能为空（给分支建议名，如 feat/order-create）');
+    } else if (!BRANCH_PATTERN.test(task.branch) || task.branch.includes('..') || task.branch.includes('//')) {
+      errors.push(at + '.branch: 只能是小写字母/数字/._-/，不含空格（当前 ' + task.branch + '）');
+    }
+  });
+
+  return { node, errors: dedupe(errors) };
+}
+
+// ────────────── 17) 对外函数：任务分配 / 任务规划 ──────────────
+
+function teamMemberNames(team) {
+  return arr(team && team.members).map((member) => str(member && member.name)).filter(Boolean);
+}
+
+export async function assignTasks(input = {}) {
+  const src = isObj(input) ? input : {};
+  const modules = arr(src.modules);
+  const team = isObj(src.team) ? src.team : { members: [] };
+  const tasks = arr(src.tasks);
+  if (tasks.length === 0) {
+    throw new AiError(400, 'assignTasks 需要非空的 tasks', { code: 'AI_TASKS_REQUIRED', field: 'tasks' });
+  }
+  const taskIds = tasks.map((task) => str(task && task.id)).filter(Boolean);
+  if (taskIds.length !== tasks.length) {
+    throw new AiError(400, 'assignTasks 的每条 task 都必须有 id', {
+      code: 'AI_TASKS_REQUIRED',
+      field: 'tasks',
+      detail: '存在缺少 id 的任务',
+    });
+  }
+  const memberNames = teamMemberNames(team);
+  if (memberNames.length === 0) {
+    throw new AiError(400, 'assignTasks 需要 team.members（至少 1 名成员）', {
+      code: 'AI_TEAM_REQUIRED',
+      field: 'team',
+    });
+  }
+
+  const { value } = await generateValidated({
+    stage: 'v2:assignTasks',
+    messages: buildAssignTasksMessages({ modules, team, tasks }),
+    validate: (raw) => validateAssignments(raw, { taskIds, memberNames }),
+  });
+  return { assignments: value.assignments };
+}
+
+export async function planTasks(input = {}) {
+  const src = isObj(input) ? input : {};
+  const modules = arr(src.modules);
+  if (modules.length === 0) {
+    throw new AiError(400, 'planTasks 需要非空的 modules', { code: 'AI_MODULES_REQUIRED', field: 'modules' });
+  }
+  const team = isObj(src.team) ? src.team : { members: [] };
+  const existingTasks = arr(src.existingTasks);
+  const instruction = str(src.instruction);
+  const memberNames = teamMemberNames(team);
+
+  const { value } = await generateValidated({
+    stage: 'v2:planTasks',
+    messages: buildPlanTasksMessages({ modules, team, existingTasks, instruction }),
+    validate: (raw) => validatePlannedTasks(raw, { modules, memberNames }),
+  });
+  return { tasks: value.tasks };
 }

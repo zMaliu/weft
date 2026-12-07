@@ -42,6 +42,7 @@ function taskRow(task, github) {
         issueLinkHTML(github, task) +
       '</span>' +
       '<input class="line-input task-assignee" data-task-assignee placeholder="负责人" value="' + esc(task.assignee || '') + '">' +
+      '<input class="line-input task-branch" data-task-branch placeholder="feat/order-create" value="' + esc(task.branch || '') + '">' +
       '<select class="status-select" data-task-status aria-label="状态">' +
         STATUS.map((s) => '<option value="' + s.key + '"' + (s.key === status ? ' selected' : '') + '>' + s.label + '</option>').join('') +
       '</select>' +
@@ -49,6 +50,34 @@ function taskRow(task, github) {
     '<input class="line-input blocker-input" data-task-blocker placeholder="阻塞原因" value="' + esc(task.blocker || '') + '"' +
       (blocked ? '' : ' hidden') + '>' +
   '</div>';
+}
+
+function splitModules(value) {
+  return String(value || '').split(/[，,]/).map((v) => v.trim()).filter(Boolean);
+}
+
+function teamHTML(data, open) {
+  const members = data.team && Array.isArray(data.team.members) ? data.team.members : [];
+  return '<details class="team-panel"' + (open ? ' open' : '') + '>' +
+    '<summary><span class="field-label mono">团队</span>' +
+      '<span class="team-count mono">' + members.length + ' 人</span></summary>' +
+    '<div class="team-body">' +
+      (members.length
+        ? '<div class="team-list">' + members.map((member, index) =>
+            '<div class="team-row" data-team-index="' + index + '">' +
+              '<input class="line-input team-name" data-team-name placeholder="姓名" value="' + esc(member.name || '') + '">' +
+              '<input class="line-input team-role" data-team-role placeholder="角色 / 擅长模块" value="' + esc(member.role || '') + '">' +
+              '<input class="line-input team-modules" data-team-modules placeholder="负责模块（可选）" value="' + esc((member.modules || []).join('，')) + '">' +
+              '<button type="button" class="btn btn--text btn--danger" data-delete-member>删除</button>' +
+            '</div>').join('') + '</div>'
+        : '<p class="empty-line">还没有成员。</p>') +
+      '<button type="button" class="btn btn--text add-row" data-add-member>＋ 添加成员</button>' +
+      '<div class="team-actions">' +
+        '<button type="button" class="btn btn--text" data-action="save-team">保存团队</button>' +
+        '<button type="button" class="btn btn--text" data-action="assign-tasks">AI 分工</button>' +
+      '</div>' +
+    '</div>' +
+  '</details>';
 }
 
 function numbersHTML(data) {
@@ -182,18 +211,6 @@ function githubHTML(github, sync, connected, tasks, paused) {
   '</section>';
 }
 
-function featureBranches(github) {
-  const list = Array.isArray(github && github.branches) ? github.branches : [];
-  const base = github && github.defaultBranch;
-  return list.filter((b) => b && b.name && b.name !== base);
-}
-
-function defaultReviewBranch(github) {
-  const list = featureBranches(github);
-  const withDate = list.find((b) => b.date);
-  return withDate ? withDate.name : (list[0] ? list[0].name : '');
-}
-
 function reviewVerdict(value) {
   const text = String(value || '').toLowerCase();
   if (['pass', 'passed', 'ok', 'approved', '通过'].includes(text)) return { label: '通过', tone: 'pass' };
@@ -221,65 +238,99 @@ function findingHTML(finding, extra) {
   '</div>';
 }
 
-function latestReviewHTML(review) {
-  if (!review) return '<p class="review-empty">还没有审核记录。</p>';
-  const verdict = reviewVerdict(review.verdict);
+function reviewStatus(status) {
+  if (status === 'approved') return { label: '人工已通过', tone: 'approved' };
+  if (status === 'human_review') return { label: '待人工复核', tone: 'pending' };
+  if (status === 'merged') return { label: '已合并', tone: 'merged' };
+  return { label: 'AI 已审核', tone: 'ai' };
+}
+
+function latestReviewForPr(reviews, pr) {
+  return reviews.filter((r) => Number(r.pr) === Number(pr.number) || (!r.pr && pr.head && r.branch === pr.head))
+    .sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))[0] || null;
+}
+
+function findingsHTML(review) {
   const findings = Array.isArray(review.findings) ? review.findings : [];
+  if (!findings.length) return '<p class="review-empty">没有发现问题。</p>';
   const visible = findings.slice(0, 5);
   const extra = findings.slice(5);
-  return '<div class="review-latest">' +
-    '<div class="review-latest-head">' +
-      '<span class="review-verdict is-' + verdict.tone + '">' + esc(verdict.label) + '</span>' +
-      '<span class="review-meta mono">' + esc(review.branch || '') +
-        (review.at ? ' · ' + esc(fmtWhen(review.at)) : '') + '</span>' +
+  return '<div class="finding-list">' +
+    visible.map((f) => findingHTML(f, false)).join('') +
+    extra.map((f) => findingHTML(f, true)).join('') +
+  '</div>' +
+  (extra.length ? '<button type="button" class="btn btn--text" data-action="more-findings">更多 ' + extra.length + ' 条</button>' : '');
+}
+
+function humanReviewHTML(review) {
+  if (!review) return '';
+  const verdict = reviewVerdict(review.verdict);
+  const aiPass = verdict.tone === 'pass';
+  const merged = review.status === 'merged';
+  const approved = merged || review.status === 'approved' || Boolean(review.human && review.human.approved);
+  const reviewId = esc(review.id);
+  let actions = '';
+  if (merged) {
+    actions = '<span class="review-note">已合并' + (review.mergedAt ? ' · ' + esc(fmtWhen(review.mergedAt)) : '') + '</span>';
+  } else if (approved) {
+    actions = '<span class="review-note">人工复核已通过' + (review.human && review.human.at ? ' · ' + esc(fmtWhen(review.human.at)) : '') + '</span>' +
+      '<button type="button" class="btn btn--text" data-action="merge-review" data-review="' + reviewId + '">合并到 main</button>';
+  } else {
+    actions = '<button type="button" class="btn btn--text" data-action="approve-review" data-review="' + reviewId + '"' + (aiPass ? '' : ' disabled title="AI 审核未通过"') + '>复核通过</button>' +
+      '<button type="button" class="btn btn--text" data-action="reject-review" data-review="' + reviewId + '">退回</button>';
+  }
+  const hint = !merged && !aiPass
+    ? '<p class="review-hint">AI 审核未通过，需先返修并重新审核后才能人工复核通过。</p>'
+    : '';
+  return '<div class="review-human-actions">' + actions + '</div>' +
+    (review.human && review.human.note ? '<p class="review-human-note">复核备注：' + esc(review.human.note) + '</p>' : '') +
+    hint;
+}
+
+function prReviewHTML(pr, review, related, busy) {
+  const verdict = review ? reviewVerdict(review.verdict) : null;
+  const status = review ? reviewStatus(review.status) : null;
+  return '<article class="pr-card" data-pr="' + Number(pr.number) + '">' +
+    '<div class="pr-head">' +
+      '<a class="pr-title" href="' + esc(pr.url || '#') + '" target="_blank" rel="noopener">#' + Number(pr.number) + ' ' + esc(pr.title || '未命名 PR') + ' <span aria-hidden="true">↗</span></a>' +
+      '<span class="pr-branch mono">' + esc(pr.head || '—') + ' → ' + esc(pr.base || '—') + '</span>' +
+      '<button type="button" class="btn btn--text" data-action="review-pr" data-pr="' + Number(pr.number) + '"' + (busy ? ' disabled' : '') + '>' +
+        (busy ? '审核中…' : 'AI 审核') +
+      '</button>' +
     '</div>' +
-    (review.summary ? '<p class="review-summary">' + esc(review.summary) + '</p>' : '') +
-    (findings.length
-      ? '<div class="finding-list">' + visible.map((f) => findingHTML(f, false)).join('') + extra.map((f) => findingHTML(f, true)).join('') + '</div>' +
-        (extra.length ? '<button type="button" class="btn btn--text" data-action="more-findings">更多 ' + extra.length + ' 条</button>' : '')
-      : '<p class="review-empty">没有发现问题。</p>') +
-  '</div>';
+    (related.length ? '<p class="pr-tasks mono">关联任务：' + related.map(esc).join('、') + '</p>' : '') +
+    (review
+      ? '<div class="pr-review">' +
+          '<div class="review-latest-head">' +
+            '<span class="review-verdict is-' + verdict.tone + '">' + esc(verdict.label) + '</span>' +
+            '<span class="review-status is-' + status.tone + '">' + esc(status.label) + '</span>' +
+            '<span class="review-meta mono">' + (review.at ? esc(fmtWhen(review.at)) : '') + '</span>' +
+          '</div>' +
+          (review.summary ? '<p class="review-summary">' + esc(review.summary) + '</p>' : '') +
+          findingsHTML(review) +
+          humanReviewHTML(review) +
+        '</div>'
+      : '<p class="review-empty">还没有 AI 审核。</p>') +
+  '</article>';
 }
 
-function reviewHistoryHTML(reviews) {
-  if (!Array.isArray(reviews) || reviews.length < 1) return '';
-  return '<details class="review-history">' +
-    '<summary><span>历史审核</span><span class="mono">' + reviews.length + '</span></summary>' +
-    '<ul class="review-history-list">' + reviews.map((review) => {
-      const verdict = reviewVerdict(review.verdict);
-      return '<li><span class="mono">' + esc(fmtWhen(review.at) || '—') + '</span>' +
-        '<span class="mono">' + esc(review.branch || '—') + '</span>' +
-        '<span class="review-verdict is-' + verdict.tone + '">' + esc(verdict.label) + '</span></li>';
-    }).join('') + '</ul>' +
-  '</details>';
-}
-
-function reviewHTML(data, busy, selectedBranch) {
+function reviewHTML(data, busy) {
   const github = data.github;
   if (!github) return '';
-  const base = github.defaultBranch || 'main';
-  const branches = featureBranches(github);
-  const reviews = (Array.isArray(data.reviews) ? data.reviews : []).slice().sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
-  const latest = reviews[0] || null;
-  const selected = branches.some((b) => b.name === selectedBranch) ? selectedBranch : defaultReviewBranch(github);
-  const controls = branches.length
-    ? '<div class="review-controls">' +
-        '<label class="review-branch"><span class="field-label mono">对比分支</span>' +
-          '<select class="line-select" id="review-branch"' + (busy ? ' disabled' : '') + '>' +
-            branches.map((b) => '<option value="' + esc(b.name) + '"' + (b.name === selected ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('') +
-          '</select>' +
-        '</label>' +
-        '<button type="button" class="btn btn--text" data-action="review"' + (busy ? ' disabled' : '') + '>' +
-          (busy ? '审核中…' : '审核代码差异') +
-        '</button>' +
-      '</div>'
-    : '<p class="review-empty">没有可审核的 feature 分支</p>';
+  const pulls = (Array.isArray(github.pulls) ? github.pulls : []).filter((p) => p && p.state === 'open');
+  const reviews = Array.isArray(data.reviews) ? data.reviews : [];
+  const tasks = tasksOf(data);
+  const items = pulls.map((pr) => {
+    const related = tasks.filter((task) => task.branch && pr.head && task.branch === pr.head).map((task) => task.title);
+    const review = latestReviewForPr(reviews, pr);
+    return prReviewHTML(pr, review, related, busy);
+  }).join('');
   return '<section class="review-block">' +
     '<div class="review-head"><span class="field-label mono">代码审核</span>' +
-      '<span class="review-base mono">基线 ' + esc(base) + '</span></div>' +
-    controls +
-    latestReviewHTML(latest) +
-    reviewHistoryHTML(reviews) +
+      '<span class="review-base mono">' + pulls.length + ' 个打开 PR</span></div>' +
+    (pulls.length
+      ? '<div class="pr-list">' + items + '</div>'
+      : '<p class="review-empty">成员推送 feature 分支后在这里提 PR。</p>') +
   '</section>';
 }
 
@@ -287,7 +338,10 @@ export function createProgressStep(ctx) {
   const data = ctx.data();
   const tasks = tasksOf(data);
   const advice = data.progress && data.progress.advice;
-  let selectedReviewBranch = defaultReviewBranch(data.github);
+  if (!data.team) data.team = { members: [], updatedAt: null };
+  if (!Array.isArray(data.team.members)) data.team.members = [];
+  const team = data.team;
+  let teamOpen = Boolean(data._teamOpen);
   const dirtyTaskIds = new Set();
   let github = data.github || null;
   let sync = null;
@@ -314,11 +368,17 @@ export function createProgressStep(ctx) {
         '</div>' +
         adviceHTML(advice)
       : '<p class="empty-line">框架里还没有任务。</p>';
+    const taskHead = '<div class="task-head">' +
+      '<span class="task-section-title">任务</span>' +
+      '<button type="button" class="btn btn--text" data-action="plan-tasks"' + (ctx.job() ? ' disabled' : '') + '>AI 任务规划</button>' +
+    '</div>';
     return '<section class="pane progress-pane">' +
       numbersHTML(data) +
+      teamHTML(data, teamOpen) +
+      taskHead +
       tasksHTML +
       cardHTML() +
-      reviewHTML(data, Boolean(ctx.job() && String(ctx.job().label || '').indexOf('审核') >= 0), selectedReviewBranch) +
+      reviewHTML(data, Boolean(ctx.job() && String(ctx.job().label || '').indexOf('审核') >= 0)) +
       '<p class="task-auto-note" id="task-auto-note" hidden>任务状态已自动更新</p>' +
       (tasks.length
         ? '<div class="pane-footer">' +
@@ -550,6 +610,7 @@ export function createProgressStep(ctx) {
       const select = row.querySelector('[data-task-status]');
       const blocker = row.querySelector('[data-task-blocker]');
       const assignee = row.querySelector('[data-task-assignee]');
+      const branch = row.querySelector('[data-task-branch]');
       if (select && task) {
         select.addEventListener('change', () => {
           task.status = STATUS.some((s) => s.key === select.value) ? select.value : 'todo';
@@ -577,7 +638,93 @@ export function createProgressStep(ctx) {
           markDirty(task.id);
         });
       }
+      if (branch && task) {
+        branch.addEventListener('input', () => {
+          task.branch = branch.value;
+          markDirty(task.id);
+        });
+      }
     });
+
+    const teamPanel = root.querySelector('.team-panel');
+    if (teamPanel) {
+      teamPanel.addEventListener('toggle', () => { teamOpen = teamPanel.open; data._teamOpen = teamOpen; });
+    }
+    root.querySelectorAll('.team-row').forEach((row) => {
+      const index = Number(row.getAttribute('data-team-index'));
+      const member = team.members[index];
+      if (!member) return;
+      const nameInput = row.querySelector('[data-team-name]');
+      const roleInput = row.querySelector('[data-team-role]');
+      const modulesInput = row.querySelector('[data-team-modules]');
+      if (nameInput) nameInput.addEventListener('input', () => { member.name = nameInput.value; });
+      if (roleInput) roleInput.addEventListener('input', () => { member.role = roleInput.value; });
+      if (modulesInput) modulesInput.addEventListener('input', () => { member.modules = splitModules(modulesInput.value); });
+    });
+    const addMember = root.querySelector('[data-add-member]');
+    if (addMember) {
+      addMember.addEventListener('click', () => {
+        team.members.push({ name: '', role: '', modules: [] });
+        teamOpen = true;
+        data._teamOpen = true;
+        ctx.repaint();
+      });
+    }
+    root.querySelectorAll('[data-delete-member]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const row = btn.closest('.team-row');
+        if (!row) return;
+        team.members.splice(Number(row.getAttribute('data-team-index')), 1);
+        teamOpen = true;
+        data._teamOpen = true;
+        ctx.repaint();
+      });
+    });
+    const saveTeamBtn = root.querySelector('[data-action="save-team"]');
+    if (saveTeamBtn) {
+      saveTeamBtn.addEventListener('click', async () => {
+        if (saveTeamBtn.disabled) return;
+        saveTeamBtn.disabled = true;
+        try {
+          const members = team.members.map((m) => ({ name: String(m.name || '').trim(), role: String(m.role || '').trim(), modules: m.modules || [] })).filter((m) => m.name);
+          await api('/api/v2/project/team', { method: 'POST', body: { project: ctx.id, members } });
+          showToast('团队已保存');
+          ctx.data().team = { members, updatedAt: new Date().toISOString() };
+          await ctx.refresh();
+        } catch (err) {
+          saveTeamBtn.disabled = false;
+          ctx.showError(err);
+        }
+      });
+    }
+    const assignBtn = root.querySelector('[data-action="assign-tasks"]');
+    if (assignBtn) {
+      assignBtn.addEventListener('click', async () => {
+        if (assignBtn.disabled) return;
+        const result = await ctx.runJob({
+          label: 'AI 正在分配任务',
+          start: () => api('/api/v2/project/assign-tasks', { method: 'POST', body: { project: ctx.id } }),
+        });
+        if (!result) return;
+        await ctx.refresh();
+        const n = Array.isArray(result.assignments) ? result.assignments.length : (ctx.data().framework.tasks || []).filter((t) => t.assignee).length;
+        showToast('已分配 ' + n + ' 个任务');
+      });
+    }
+    const planBtn = root.querySelector('[data-action="plan-tasks"]');
+    if (planBtn) {
+      planBtn.addEventListener('click', async () => {
+        if (planBtn.disabled) return;
+        const result = await ctx.runJob({
+          label: 'AI 正在规划任务',
+          start: () => api('/api/v2/project/plan-tasks', { method: 'POST', body: { project: ctx.id } }),
+        });
+        if (!result) return;
+        await ctx.refresh();
+        const n = Array.isArray(result.tasks) ? result.tasks.length : (ctx.data().framework.tasks || []).length;
+        showToast('已规划 ' + n + ' 个任务');
+      });
+    }
 
     async function saveTasks() {
       return api('/api/v2/progress/save', {
@@ -608,36 +755,62 @@ export function createProgressStep(ctx) {
     bindGithubActions(root);
     updateDirtyUI();
 
-    const reviewSelect = root.querySelector('#review-branch');
-    if (reviewSelect) {
-      reviewSelect.addEventListener('change', () => { selectedReviewBranch = reviewSelect.value; });
-    }
-    const reviewBtn = root.querySelector('[data-action="review"]');
-    if (reviewBtn) {
-      reviewBtn.addEventListener('click', async () => {
-        if (reviewBtn.disabled) return;
-        const branch = reviewSelect ? reviewSelect.value : selectedReviewBranch;
-        if (!branch) return;
+    root.querySelectorAll('[data-action="review-pr"]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (btn.disabled) return;
+        const pr = Number(btn.getAttribute('data-pr'));
+        if (!pr) return;
         const result = await ctx.runJob({
-          label: '正在审核代码差异',
-          start: () => api('/api/v2/project/review', {
-            method: 'POST',
-            body: { project: ctx.id, branch, base: (ctx.data().github && ctx.data().github.defaultBranch) || 'main' },
-          }),
+          label: '正在 AI 审核 PR #' + pr,
+          start: () => api('/api/v2/project/review', { method: 'POST', body: { project: ctx.id, pr } }),
         });
         if (!result) return;
         await ctx.refresh();
       });
-    }
-    const moreFindings = root.querySelector('[data-action="more-findings"]');
-    if (moreFindings) {
-      moreFindings.addEventListener('click', () => {
-        const extras = [...root.querySelectorAll('.finding-extra')];
+    });
+    root.querySelectorAll('[data-action="approve-review"], [data-action="reject-review"]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (btn.disabled) return;
+        const approved = btn.getAttribute('data-action') === 'approve-review';
+        const reviewId = btn.getAttribute('data-review');
+        if (!reviewId) return;
+        btn.disabled = true;
+        try {
+          await api('/api/v2/project/review/human', { method: 'POST', body: { project: ctx.id, review: reviewId, approved } });
+          showToast(approved ? '人工复核已通过' : '已退回返修');
+          await ctx.refresh();
+        } catch (err) {
+          btn.disabled = false;
+          ctx.showError(err);
+        }
+      });
+    });
+    root.querySelectorAll('[data-action="merge-review"]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (btn.disabled) return;
+        const reviewId = btn.getAttribute('data-review');
+        if (!reviewId) return;
+        btn.disabled = true;
+        try {
+          await api('/api/v2/project/review/merge', { method: 'POST', body: { project: ctx.id, review: reviewId } });
+          showToast('已合并到 main');
+          await ctx.refresh();
+        } catch (err) {
+          btn.disabled = false;
+          ctx.showError(err);
+        }
+      });
+    });
+    root.querySelectorAll('[data-action="more-findings"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const card = btn.closest('.pr-card');
+        if (!card) return;
+        const extras = [...card.querySelectorAll('.finding-extra')];
         const isHidden = extras.length && extras[0].hasAttribute('hidden');
         extras.forEach((el) => { if (isHidden) el.removeAttribute('hidden'); else el.setAttribute('hidden', ''); });
-        moreFindings.textContent = isHidden ? '收起' : ('更多 ' + extras.length + ' 条');
+        btn.textContent = isHidden ? '收起' : ('更多 ' + extras.length + ' 条');
       });
-    }
+    });
 
     if (github) {
       const onVisibility = () => {
