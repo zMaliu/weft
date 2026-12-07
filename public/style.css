@@ -1001,3 +1001,12 @@ a { color: inherit; }
   .scenario-draft-row { grid-template-columns: minmax(0, 1fr); }
   .draft-inline { grid-column: 1; }
 }
+
+/* v12 负责人 / 权限说明 */
+.team-selects { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 0 0 8px; }
+.team-leads { margin: 0 0 4px; font-size: 9px; color: var(--ink-soft); letter-spacing: .02em; }
+.team-permission-note { margin: 0 0 10px; font-size: 8.5px; color: var(--faint); line-height: 1.6; }
+@media (max-width: 760px) {
+  .team-selects { gap: 6px 16px; }
+  .team-reviewer .line-select { width: 132px; }
+}

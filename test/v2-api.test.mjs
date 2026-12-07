@@ -205,3 +205,29 @@ test('团队复核员与技术约束保存', async () => {
   const one = await get('/api/v2/project?id=' + id);
   assert.equal(one.body.techConstraints, '必须 Node.js + PostgreSQL');
 });
+
+test('场景 AI 建议默认追加，不覆盖已有场景', async () => {
+  const created = await post('/api/v2/projects', { idea: '一个用于场景追加测试的小项目想法' });
+  const id = created.body.project.id;
+  await post('/api/v2/project/scenarios/save', {
+    project: id,
+    scenarios: [{ title: '登录注册', description: '已有场景', priority: 'P0' }],
+  });
+  const applied = await post('/api/v2/project/scenarios/apply', {
+    project: id,
+    scenarios: [
+      { title: '登录注册', description: '重复标题应跳过', priority: 'P0' },
+      { title: '发评论', description: '新增场景', priority: 'P1' },
+    ],
+  });
+  assert.equal(applied.status, 200);
+  assert.deepEqual(applied.body.scenarios.map((s) => s.title), ['登录注册', '发评论']);
+  const team = await post('/api/v2/project/team', {
+    project: id,
+    owner: '阿周',
+    reviewer: '阿周',
+    members: [{ name: '阿周', role: '负责人', modules: [] }],
+  });
+  assert.equal(team.status, 200);
+  assert.equal(team.body.team.owner, '阿周');
+});

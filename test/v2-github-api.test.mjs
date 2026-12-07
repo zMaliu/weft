@@ -43,6 +43,15 @@ const gh = createServer((req, res) => {
   if (String(req.url).match(/^\/repos\/tester\/([^/?]+)\/compare\//)) {
     return send(200, { status: 'ahead', ahead_by: 1, behind_by: 0, files: [{ filename: 'src/a.js', status: 'modified', additions: 3, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' }], commits: [{ sha: 'abc1234', commit: { message: 'feat: x', author: { name: 'tester', date: '2026-01-02T00:00:00Z' } } }] });
   }
+  if (String(req.url).match(/^\/repos\/tester\/([^/?]+)\/pulls\/\d+\/merge$/)) {
+    let raw = '';
+    req.on('data', (d) => { raw += d; });
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : {};
+      send(200, { merged: true, sha: 'merge123', message: 'merged ' + (body.merge_method || '') });
+    });
+    return;
+  }
   const hooks = String(req.url).match(/^\/repos\/tester\/([^/?]+)\/hooks/);
   if (hooks) {
     if (req.method === 'GET') return send(200, webhookRegistered ? [{ id: 99, config: { url: 'https://example.test/api/github/webhook' } }] : []);
@@ -287,4 +296,7 @@ test('提交文件与分支对比（Git Data / compare）', async () => {
   assert.equal(compare.aheadBy, 1);
   assert.equal(compare.files[0].filename, 'src/a.js');
   assert.equal(compare.commits[0].message, 'feat: x');
+  const merged = await gh.mergePullRequest('tester/demo', 12, 'merge');
+  assert.equal(merged.merged, true);
+  assert.match(merged.message, /merge/);
 });

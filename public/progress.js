@@ -103,12 +103,22 @@ function teamHTML(data, open) {
       '<label class="team-description"><span class="field-label mono">团队成员说明</span>' +
         '<textarea class="line-input team-description-input" rows="3" data-team-description placeholder="写下所有成员与职能，AI 分工/任务规划会参考">' + esc(data.team && data.team.description || '') + '</textarea>' +
       '</label>' +
-      '<label class="team-reviewer"><span class="field-label mono">人工复核员</span>' +
-        '<select class="line-select" data-team-reviewer>' +
-          '<option value=""' + (!(data.team && data.team.reviewer) ? ' selected' : '') + '>未指定</option>' +
-          members.map((m) => '<option value="' + esc(m.name) + '"' + (data.team && data.team.reviewer === m.name ? ' selected' : '') + '>' + esc(m.name) + '</option>').join('') +
-        '</select>' +
-      '</label>' +
+      '<div class="team-selects">' +
+        '<label class="team-reviewer"><span class="field-label mono">项目负责人</span>' +
+          '<select class="line-select" data-team-owner>' +
+            '<option value=""' + (!(data.team && data.team.owner) ? ' selected' : '') + '>未指定</option>' +
+            members.map((m) => '<option value="' + esc(m.name) + '"' + (data.team && data.team.owner === m.name ? ' selected' : '') + '>' + esc(m.name) + '</option>').join('') +
+          '</select>' +
+        '</label>' +
+        '<label class="team-reviewer"><span class="field-label mono">人工复核员</span>' +
+          '<select class="line-select" data-team-reviewer>' +
+            '<option value=""' + (!(data.team && data.team.reviewer) ? ' selected' : '') + '>未指定</option>' +
+            members.map((m) => '<option value="' + esc(m.name) + '"' + (data.team && data.team.reviewer === m.name ? ' selected' : '') + '>' + esc(m.name) + '</option>').join('') +
+          '</select>' +
+        '</label>' +
+      '</div>' +
+      '<p class="team-leads mono">负责人：' + esc((data.team && data.team.owner) || '未指定') + ' · 复核员：' + esc((data.team && data.team.reviewer) || '未指定') + '</p>' +
+      '<p class="team-permission-note mono">只有项目负责人使用 Weft 管理 AI 与框架；普通成员只通过 GitHub PR 参与。</p>' +
       (members.length
         ? '<div class="team-list">' + members.map((member, index) =>
             '<div class="team-row" data-team-index="' + index + '">' +
@@ -323,7 +333,7 @@ function humanReviewHTML(review, reviewer) {
     actions = '<span class="review-note">人工复核已通过' +
       (review.human && review.human.by ? ' · ' + esc(review.human.by) : '') +
       (review.human && review.human.at ? ' · ' + esc(fmtWhen(review.human.at)) : '') + '</span>' +
-      '<button type="button" class="btn btn--text" data-action="merge-review" data-review="' + reviewId + '">合并到 main</button>';
+      '<button type="button" class="btn btn--text" data-action="merge-review" data-review="' + reviewId + '" title="使用 merge commit 合并">合并到 ' + esc(review.base || 'main') + '（merge commit）</button>';
   } else {
     actions = '<button type="button" class="btn btn--text" data-action="approve-review" data-review="' + reviewId + '"' + (aiPass ? '' : ' disabled title="AI 审核未通过"') + '>复核通过</button>' +
       '<button type="button" class="btn btn--text" data-action="reject-review" data-review="' + reviewId + '">退回</button>';
@@ -394,7 +404,9 @@ export function createProgressStep(ctx) {
   if (!Array.isArray(data.team.members)) data.team.members = [];
   if (typeof data.team.description !== 'string') data.team.description = '';
   if (typeof data.team.reviewer !== 'string') data.team.reviewer = '';
+  if (typeof data.team.owner !== 'string') data.team.owner = '';
   if (data.team.reviewer && !data.team.members.some((m) => m.name === data.team.reviewer)) data.team.reviewer = '';
+  if (data.team.owner && !data.team.members.some((m) => m.name === data.team.owner)) data.team.owner = '';
   const team = data.team;
   let teamOpen = Boolean(data._teamOpen);
   const dirtyTaskIds = new Set();
@@ -708,6 +720,8 @@ export function createProgressStep(ctx) {
     }
     const teamDescription = root.querySelector('[data-team-description]');
     if (teamDescription) teamDescription.addEventListener('input', () => { team.description = teamDescription.value; });
+    const teamOwner = root.querySelector('[data-team-owner]');
+    if (teamOwner) teamOwner.addEventListener('change', () => { team.owner = teamOwner.value; });
     const teamReviewer = root.querySelector('[data-team-reviewer]');
     if (teamReviewer) teamReviewer.addEventListener('change', () => { team.reviewer = teamReviewer.value; });
     root.querySelectorAll('.team-row').forEach((row) => {
@@ -738,6 +752,7 @@ export function createProgressStep(ctx) {
         const removed = team.members[index];
         team.members.splice(index, 1);
         if (removed && removed.name === team.reviewer) team.reviewer = '';
+        if (removed && removed.name === team.owner) team.owner = '';
         teamOpen = true;
         data._teamOpen = true;
         ctx.repaint();
@@ -752,10 +767,12 @@ export function createProgressStep(ctx) {
           const members = team.members.map((m) => ({ name: String(m.name || '').trim(), role: String(m.role || '').trim(), modules: m.modules || [] })).filter((m) => m.name);
           const description = String(team.description || '').trim();
           const reviewer = String(team.reviewer || '').trim();
-          await api('/api/v2/project/team', { method: 'POST', body: { project: ctx.id, members, description, reviewer } });
+          const owner = String(team.owner || '').trim();
+          const res = await api('/api/v2/project/team', { method: 'POST', body: { project: ctx.id, members, description, reviewer, owner } });
           showToast('团队已保存');
-          ctx.data().team = { members, description, reviewer, updatedAt: new Date().toISOString() };
-          await ctx.refresh();
+          ctx.data().team = (res && res.team) || { members, description, reviewer, owner, updatedAt: new Date().toISOString() };
+          data._teamOpen = true;
+          ctx.repaint();
         } catch (err) {
           saveTeamBtn.disabled = false;
           ctx.showError(err);

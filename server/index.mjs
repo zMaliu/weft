@@ -92,7 +92,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 const BODY_LIMIT = 8 * 1024 * 1024;
 const JOB_TTL = 60 * 60 * 1000;
 
@@ -930,8 +930,10 @@ async function handleApi(req, res, url) {
       .map((m) => ({ name: String(m.name || '').trim(), role: String(m.role || '').trim(), modules: (Array.isArray(m.modules) ? m.modules : []).map(String) }))
       .filter((m) => m.name);
     const reviewer = String(body.reviewer || '').trim();
+    const owner = String(body.owner || '').trim();
     if (reviewer && !members.some((m) => m.name === reviewer)) throw httpError(400, '人工复核员必须是团队成员');
-    doc.team = { members, description: String(body.description || '').trim(), reviewer, updatedAt: new Date().toISOString() };
+    if (owner && !members.some((m) => m.name === owner)) throw httpError(400, '项目负责人必须是团队成员');
+    doc.team = { members, description: String(body.description || '').trim(), reviewer, owner, updatedAt: new Date().toISOString() };
     const next = await saveV2Project(doc);
     return sendJson(res, 200, { ok: true, team: next.team, ...v2Payload(next) });
   }
@@ -1034,7 +1036,15 @@ async function handleApi(req, res, url) {
     const doc = await requireV2Doc(body.project);
     const raw = Array.isArray(body.scenarios) ? body.scenarios : (doc.scenarioDraft && doc.scenarioDraft.scenarios);
     if (!raw || !raw.length) throw httpError(400, '没有可应用的场景草稿');
-    doc.scenarios = raw.map((s, i) => ({ id: s.id || 'SC' + (i + 1), title: String(s.title || ''), description: String(s.description || ''), module: String(s.module || ''), priority: s.priority === 'P0' ? 'P0' : 'P1' })).filter((s) => s.title);
+    const normalized = raw.map((s, i) => ({ id: s.id || 'SC' + (i + 1), title: String(s.title || ''), description: String(s.description || ''), module: String(s.module || ''), priority: s.priority === 'P0' ? 'P0' : 'P1' })).filter((s) => s.title);
+    if (body.mode === 'replace') {
+      doc.scenarios = normalized;
+    } else {
+      const existing = doc.scenarios || [];
+      const titles = new Set(existing.map((s) => String(s.title).trim().toLowerCase()));
+      const appended = normalized.filter((s) => !titles.has(String(s.title).trim().toLowerCase())).map((s, i) => ({ ...s, id: 'SC' + (existing.length + i + 1) }));
+      doc.scenarios = existing.concat(appended);
+    }
     doc.scenarioDraft = null;
     await saveV2Project(doc);
     return sendJson(res, 200, { ok: true, ...v2Payload(await requireV2Doc(doc.project.id)) });
@@ -1138,7 +1148,7 @@ async function handleApi(req, res, url) {
     if (review.verdict !== 'pass') throw httpError(409, 'AI 审核未通过，不能合并');
     if (!review.human || !review.human.approved) throw httpError(409, '还没人工复核通过，不能合并');
     if (!doc.github) throw httpError(400, '没有关联仓库');
-    const result = await mergeGithubPullRequest(doc.github.fullName, review.pr);
+    const result = await mergeGithubPullRequest(doc.github.fullName, review.pr, 'merge');
     if (!result.merged) throw httpError(409, result.message || 'GitHub 合并失败');
     review.status = 'merged';
     review.mergedAt = new Date().toISOString();

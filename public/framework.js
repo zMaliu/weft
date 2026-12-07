@@ -150,7 +150,7 @@ function scenarioDraftHTML(data, busy) {
       '</div>').join('') + '</div>' +
     '<input class="line-input scenario-instruction" data-scenario-instruction placeholder="让 AI 调整：说明调整方向（可选）"' + (busy ? ' disabled' : '') + '>' +
     '<div class="scenario-draft-actions">' +
-      '<button type="button" class="btn btn--text" data-action="apply-scenarios"' + (busy ? ' disabled' : '') + '>应用</button>' +
+      '<button type="button" class="btn btn--text" data-action="apply-scenarios" title="默认追加，不覆盖已有场景"' + (busy ? ' disabled' : '') + '>追加应用</button>' +
       '<button type="button" class="btn btn--text" data-action="discard-scenarios"' + (busy ? ' disabled' : '') + '>丢弃</button>' +
       '<button type="button" class="btn btn--text" data-action="regenerate-scenarios"' + (busy ? ' disabled' : '') + '>让 AI 调整</button>' +
     '</div>' +
@@ -466,8 +466,17 @@ export function createFrameworkStep(ctx) {
       async 'apply-scenarios'() {
         const draft = ctx.data().scenarioDraft;
         if (!draft || !Array.isArray(draft.scenarios) || !draft.scenarios.length) return;
-        await api('/api/v2/project/scenarios/apply', { method: 'POST', body: { project: ctx.id, scenarios: draft.scenarios } });
-        showToast('已应用 ' + draft.scenarios.length + ' 个场景');
+        const before = (ctx.data().scenarios || []).length;
+        const res = await api('/api/v2/project/scenarios/apply', { method: 'POST', body: { project: ctx.id, scenarios: draft.scenarios } });
+        let after = res && Array.isArray(res.scenarios) ? res.scenarios.length : null;
+        if (after === null) {
+          try {
+            const fresh = await api('/api/v2/project?id=' + encodeURIComponent(ctx.id));
+            after = Array.isArray(fresh.scenarios) ? fresh.scenarios.length : null;
+          } catch { after = null; }
+        }
+        const added = after === null ? Math.max(0, draft.scenarios.length) : Math.max(0, after - before);
+        showToast(added > 0 ? '已追加 ' + added + ' 条场景' : '没有新增场景');
         ctx.data().scenarioDraft = null;
         await ctx.refresh();
       },

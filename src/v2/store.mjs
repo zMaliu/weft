@@ -115,6 +115,7 @@ function normalizeDoc(raw) {
       })).filter((m) => m.name),
       description: str(raw.team && raw.team.description),
       reviewer: str(raw.team && raw.team.reviewer),
+      owner: str(raw.team && raw.team.owner),
       updatedAt: (raw.team && raw.team.updatedAt) || null,
     },
     scenarios: arr(raw.scenarios).map((s, i) => ({
