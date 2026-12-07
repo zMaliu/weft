@@ -44,7 +44,7 @@ function workspaceHeader(active, withSettings) {
     '<span class="header-spacer"></span>' +
     (withSettings ? '<a class="header-link settings-link" href="#/settings">设置</a>' : '') +
     '<button class="theme-toggle" data-theme-toggle aria-label="切换深色模式" title="切换深色模式"></button>' +
-    '<a class="header-link mlserver-home" href="/">Home</a>' +
+    '<a class="header-link home-link" href="/">Home</a>' +
   '</div>';
 }
 
@@ -54,7 +54,7 @@ function simpleHeader(backHref, title) {
     '<span class="header-project">' + title + '</span>' +
     '<span class="header-spacer"></span>' +
     '<button class="theme-toggle" data-theme-toggle aria-label="切换深色模式" title="切换深色模式"></button>' +
-    '<a class="header-link mlserver-home" href="/">Home</a>' +
+    '<a class="header-link home-link" href="/">Home</a>' +
   '</div>';
 }
 

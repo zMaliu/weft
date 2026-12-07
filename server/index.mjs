@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 本地控制台服务：零依赖，只监听回环地址。
-// 与 MLserver 网关的关系：网关按 Host 转发到这里，本服务不做登录（鉴权交给网关）。
+// 本服务默认只监听回环地址，鉴权应交给部署环境中的反向代理。
 // 数据出口只有一个：buildReport。网页看到的判据与 CLI 看到的必然是同一份。
 
 import { createServer } from 'node:http';
