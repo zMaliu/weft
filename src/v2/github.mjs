@@ -177,6 +177,58 @@ export async function listIssues(fullName) {
     }));
 }
 
+export async function commitFiles(fullName, files, message, branch = 'main') {
+  const token = await githubToken();
+  if (!token) throw githubError(400, '还没有连接 GitHub');
+  if (!Array.isArray(files) || files.length === 0) throw githubError(400, '没有要提交的文件');
+  const ref = await ghFetch('/repos/' + fullName + '/git/ref/heads/' + encodeURIComponent(branch), { token });
+  const baseSha = ref.object.sha;
+  const baseCommit = await ghFetch('/repos/' + fullName + '/git/commits/' + baseSha, { token });
+  const tree = await ghFetch('/repos/' + fullName + '/git/trees', {
+    token,
+    method: 'POST',
+    body: {
+      base_tree: baseCommit.tree.sha,
+      tree: files.map((f) => ({ path: f.path, mode: '100644', type: 'blob', content: f.content })),
+    },
+  });
+  const commit = await ghFetch('/repos/' + fullName + '/git/commits', {
+    token,
+    method: 'POST',
+    body: { message, tree: tree.sha, parents: [baseSha] },
+  });
+  await ghFetch('/repos/' + fullName + '/git/refs/heads/' + encodeURIComponent(branch), {
+    token,
+    method: 'PATCH',
+    body: { sha: commit.sha, force: false },
+  });
+  return { sha: commit.sha, url: commit.html_url || '' };
+}
+
+export async function compareBranches(fullName, base, head) {
+  const token = await githubToken();
+  if (!token) throw githubError(400, '还没有连接 GitHub');
+  const data = await ghFetch('/repos/' + fullName + '/compare/' + encodeURIComponent(base) + '...' + encodeURIComponent(head), { token });
+  return {
+    status: data.status || '',
+    aheadBy: Number(data.ahead_by) || 0,
+    behindBy: Number(data.behind_by) || 0,
+    commits: (Array.isArray(data.commits) ? data.commits : []).slice(-20).map((c) => ({
+      sha: String(c.sha || '').slice(0, 7),
+      message: String((c.commit && c.commit.message) || '').split('\n')[0],
+      author: String((c.commit && c.commit.author && c.commit.author.name) || ''),
+      date: String((c.commit && c.commit.author && c.commit.author.date) || ''),
+    })),
+    files: (Array.isArray(data.files) ? data.files : []).slice(0, 30).map((f) => ({
+      filename: f.filename,
+      status: f.status,
+      additions: Number(f.additions) || 0,
+      deletions: Number(f.deletions) || 0,
+      patch: String(f.patch || '').slice(0, 4000),
+    })),
+  };
+}
+
 export async function getRepoTree(fullName, branch = 'main') {
   const token = await githubToken();
   if (!token) throw githubError(400, '还没有连接 GitHub');

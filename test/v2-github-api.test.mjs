@@ -35,6 +35,14 @@ const gh = createServer((req, res) => {
     if (req.method === 'GET') return send(200, { sha: 'abc123', content: 'old' });
     return send(200, { content: { html_url: 'https://github.com/tester/' + contentReq[1] + '/blob/main/' + contentReq[2] } });
   }
+  if (String(req.url).match(/^\/repos\/tester\/([^/?]+)\/git\/ref\/heads\//)) return send(200, { object: { sha: 'base123' } });
+  if (String(req.url).match(/^\/repos\/tester\/([^/?]+)\/git\/commits\//)) return send(200, { sha: 'base123', tree: { sha: 'basetree' } });
+  if (String(req.url).match(/^\/repos\/tester\/([^/?]+)\/git\/trees/)) return send(201, { sha: 'newtree' });
+  if (req.url.match(/^\/repos\/tester\/([^/?]+)\/git\/commits$/) && req.method === 'POST') return send(201, { sha: 'newcommit1234', html_url: 'https://github.com/tester/demo/commit/newcommit1234' });
+  if (String(req.url).match(/^\/repos\/tester\/([^/?]+)\/git\/refs\/heads\//)) return send(200, { object: { sha: 'newcommit1234' } });
+  if (String(req.url).match(/^\/repos\/tester\/([^/?]+)\/compare\//)) {
+    return send(200, { status: 'ahead', ahead_by: 1, behind_by: 0, files: [{ filename: 'src/a.js', status: 'modified', additions: 3, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' }], commits: [{ sha: 'abc1234', commit: { message: 'feat: x', author: { name: 'tester', date: '2026-01-02T00:00:00Z' } } }] });
+  }
   const hooks = String(req.url).match(/^\/repos\/tester\/([^/?]+)\/hooks/);
   if (hooks) {
     if (req.method === 'GET') return send(200, webhookRegistered ? [{ id: 99, config: { url: 'https://example.test/api/github/webhook' } }] : []);
@@ -267,4 +275,16 @@ test('新建项目：自动在 GitHub 建仓并推送 README', async () => {
   const project = await get('/api/v2/project?id=' + id);
   assert.equal(project.body.project.step, 'clarify');
   assert.equal(project.body.github.fullName, created.body.github.fullName);
+});
+
+test('提交文件与分支对比（Git Data / compare）', async () => {
+  const gh = await import('../src/v2/github.mjs');
+  await post('/api/v2/settings/github', { token: 'test-token' });
+  const commit = await gh.commitFiles('tester/demo', [{ path: 'src/a.js', content: 'x' }], 'init', 'main');
+  assert.equal(commit.sha, 'newcommit1234');
+  assert.match(commit.url, /commit\/newcommit1234/);
+  const compare = await gh.compareBranches('tester/demo', 'main', 'feat');
+  assert.equal(compare.aheadBy, 1);
+  assert.equal(compare.files[0].filename, 'src/a.js');
+  assert.equal(compare.commits[0].message, 'feat: x');
 });

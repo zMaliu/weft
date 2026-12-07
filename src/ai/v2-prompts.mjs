@@ -1,4 +1,4 @@
-// v2 AI 提示词：想法验证 / 澄清追问 / 需求画像 / 初步框架 / 框架精修 / 代码架构 / 架构精修 / 进度建议 / 仓库结构分析。
+// v2 AI 提示词：想法验证 / 澄清追问 / 需求画像 / 初步框架 / 框架精修 / 代码架构 / 架构精修 / 进度建议 / 仓库结构分析 / 初版代码框架 / 代码审核。
 // 与 v1 分开维护：这里面向不懂工程的用户，问题与建议必须是产品语言。
 
 const COMMON = [
@@ -396,6 +396,91 @@ export function buildAnalyzeRepositoryMessages({ repo, tree, readme, languages, 
   parts.push('请分析这个仓库，输出 analysis JSON。');
   return [
     { role: 'system', content: REPOSITORY_SYSTEM },
+    { role: 'user', content: parts.join('\n\n') },
+  ];
+}
+
+// ────────────── v1.1：初版代码框架 / 代码审核 ──────────────
+
+const SCAFFOLD_SYSTEM = [
+  COMMON,
+  '',
+  '本轮任务：为这个项目生成「初版代码框架」——目录 + 接口占位 + 数据模型占位，能跑测试，业务空实现。',
+  '',
+  '硬性要求：',
+  '- 技术栈严格来自 framework.tech，不要自行替换：',
+  '  · 含 Node.js / TypeScript / Express / Nest / Next / Vite → 生成 package.json、src 入口、路由或接口占位、数据模型占位、test（至少一个能跑通的测试，如 healthcheck）；testCommand 例如 "npm test"。',
+  '  · 含 Python / FastAPI / Flask / Django → 生成 pyproject.toml 或 requirements.txt、入口、路由、model、tests（pytest）；testCommand 例如 "pytest -q"。',
+  '  · 其他技术按该技术惯例，同样要有能运行的测试入口。',
+  '- files 5~30 个：path 必须是相对路径，禁止 ..、绝对路径、node_modules、dist、vendor；目录尽量匹配 architecture.folders。',
+  '- 每个 framework.interfaces 至少对应一个函数或路由占位，放在对应模块的目录里。',
+  '- 数据模型占位：写清实体字段与约束（类型、必填、唯一等）。',
+  '- 业务体一律用 TODO + throw new Error("Not implemented") 占位；但测试必须避开这些路径：只验证 health / 路由存在 / 模型字段 / 占位可导入，保证没有业务实现、没有外部服务与密钥时也能通过。',
+  '- 不要生成真实业务逻辑；不要包含任何 API key / token / 密码（需要配置就写 process.env.XXX 或占位说明）。',
+  '- 服务端会拒绝覆盖用户已有文件：只生成新的框架文件。',
+  '- testCommand 必须是可以直接执行的测试命令；notes 用 1~2 句说明生成的技术栈与下一步。',
+  '',
+  '只输出下面结构的 JSON（content 是完整文件文本，记得正确转义换行与引号）：',
+  '{',
+  '  "scaffold": {',
+  '    "files": [{ "path": "package.json", "content": "..." }],',
+  '    "testCommand": "npm test",',
+  '    "notes": "1~2 句说明"',
+  '  }',
+  '}',
+].join('\n');
+
+const REVIEW_SYSTEM = [
+  COMMON,
+  '',
+  '本轮任务：作为代码审核者，审核团队提交的代码，只说明问题，不修改代码。',
+  '',
+  '硬性要求：',
+  '- 你不是修改者：不要输出补丁、diff、改后代码或完整文件内容；只输出 findings 与返修建议。',
+  '- verdict 只能是 "pass"（没有需要返修的问题）或 "needs_work"（存在问题）。',
+  '- findings 0~20 条：severity 只能是 blocker / major / minor / info；按项目模块业务域归类，module 尽量写 framework.modules 里的模块名（不确定可省略）；file 必填（用 diff 里的文件路径）；line 可选。',
+  '- 每条写清：problem（哪里错/有什么风险）、why（会造成什么后果）、suggestion（具体怎么返修，可执行）。',
+  '- 重点看：正确性、边界与异常、错误处理、接口契约一致性、数据模型一致性；不要纠结格式/风格/命名偏好。',
+  '- 没有问题就 verdict="pass"、findings=[]；有问题标 "needs_work"。summary 用 1~2 句总评。',
+  '',
+  '只输出下面结构的 JSON：',
+  '{',
+  '  "review": {',
+  '    "verdict": "needs_work",',
+  '    "summary": "1~2 句总评",',
+  '    "findings": [{ "severity": "major", "module": "订单模块", "file": "src/orders.js", "line": 42, "problem": "问题", "why": "后果", "suggestion": "怎么修" }]',
+  '  }',
+  '}',
+].join('\n');
+
+export function buildScaffoldMessages({ idea, summary, framework, architecture }) {
+  const parts = contextLines({ idea });
+  parts.push('需求画像：\n' + JSON.stringify(summary || {}, null, 0));
+  parts.push('初步框架（模块 / 技术栈 / 接口 / 任务）：\n' + JSON.stringify(framework || {}, null, 0));
+  parts.push('代码架构（分层 / 目录 / 决策）：\n' + JSON.stringify(architecture || {}, null, 0));
+  parts.push('请生成初版代码框架 JSON（目录 + 接口占位 + 数据模型占位 + 能跑的测试，业务空实现）。');
+  return [
+    { role: 'system', content: SCAFFOLD_SYSTEM },
+    { role: 'user', content: parts.join('\n\n') },
+  ];
+}
+
+function reviewDiffText(diff) {
+  const text = typeof diff === 'string' ? diff.trim() : '';
+  if (!text) return '（diff 为空）';
+  return text.length > 24000 ? text.slice(0, 24000) + '\n（diff 已截断）' : text;
+}
+
+export function buildReviewMessages({ repo, branch, base, diff, framework, architecture }) {
+  const parts = [];
+  parts.push('仓库：' + (typeof repo === 'string' && repo.trim() ? repo.trim() : '（未提供）'));
+  parts.push('分支：' + (typeof branch === 'string' && branch.trim() ? branch.trim() : '（未提供）') + '；基线：' + (typeof base === 'string' && base.trim() ? base.trim() : '（未提供）'));
+  parts.push('项目框架（模块业务域）：\n' + JSON.stringify(framework || {}, null, 0));
+  parts.push('代码架构（分层 / 目录）：\n' + JSON.stringify(architecture || {}, null, 0));
+  parts.push('待审核 diff：\n' + reviewDiffText(diff));
+  parts.push('请审核这份代码，只指出问题与返修建议，不要改代码。');
+  return [
+    { role: 'system', content: REVIEW_SYSTEM },
     { role: 'user', content: parts.join('\n\n') },
   ];
 }

@@ -14,6 +14,11 @@ import {
   generateArchitecture,
   refineArchitecture,
   analyzeRepository,
+  generateScaffold,
+  reviewCode,
+  validateScaffold,
+  validateReview,
+  SCAFFOLD_LIMITS,
   validateClarify,
   validateSummary,
   validateFramework,
@@ -918,5 +923,270 @@ test('validateRepositoryAnalysis：path 允许带尾部斜杠，但会归一到 
   const r = validateRepositoryAnalysis(analysis, { treePaths });
   assert.deepEqual(r.errors, []);
   assert.equal(r.node.folders[1].path, 'src/app');
+});
+
+// ────────────── 初版代码框架 / 代码审核 ──────────────
+
+function fixtureScaffold() {
+  return {
+    scaffold: {
+      files: [
+        { path: 'package.json', content: '{"name":"linli","type":"module","scripts":{"test":"node --test"}}' },
+        { path: 'src/index.js', content: 'export function health() { return { ok: true }; }\n' },
+        { path: 'src/routes/orders.js', content: 'export function createOrder() { throw new Error("Not implemented"); }\n' },
+        { path: 'src/models/order.js', content: 'export const Order = { id: "string", status: "string", required: ["id"] };\n' },
+        { path: 'test/health.test.js', content: 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { health } from "../src/index.js";\ntest("health", () => { assert.equal(health().ok, true); });\n' },
+      ],
+      testCommand: 'npm test',
+      notes: 'Node.js 原生测试的初版框架；下一步补订单与支付模块的业务实现。',
+    },
+  };
+}
+
+function fixtureReview() {
+  return {
+    review: {
+      verdict: 'needs_work',
+      summary: '订单接口缺少库存校验，支付回调幂等未覆盖，建议返修后再合并。',
+      findings: [
+        {
+          severity: 'major',
+          module: '订单模块',
+          file: 'src/routes/orders.js',
+          line: 42,
+          problem: '创建订单时没有校验库存',
+          why: '并发下会超卖，邻居付了钱却拿不到货',
+          suggestion: '在下单事务里做乐观锁扣减，库存不足返回 409',
+        },
+        {
+          severity: 'minor',
+          module: '支付与核销',
+          file: 'src/routes/pay.js',
+          problem: '支付回调没有幂等处理',
+          why: '重复通知会重复改订单状态',
+          suggestion: '用 transactionId 唯一索引兜底，重复回调直接返回 200',
+        },
+      ],
+    },
+  };
+}
+
+test('validateScaffold：合法脚手架通过；路径/数量/密钥/测试文件/总大小违规都能被拒', () => {
+  const ok = validateScaffold(fixtureScaffold());
+  assert.deepEqual(ok.errors, []);
+
+  const bad = clone(fixtureScaffold().scaffold);
+  bad.files = [
+    { path: '../secret.env', content: 'x' },
+    { path: '/abs/file.js', content: 'x' },
+    { path: 'node_modules/pkg/index.js', content: 'x' },
+    { path: 'dist/bundle.js', content: 'x' },
+    { path: 'src/app.js', content: 'const key = "sk-abcdefghijklmnop";' },
+  ];
+  bad.testCommand = '';
+  bad.notes = '';
+  const r = validateScaffold(bad);
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /path: 不能包含空段 \/ \. \/ \./);
+  assert.match(joined, /不能是绝对路径/);
+  assert.match(joined, /不能包含 node_modules/);
+  assert.match(joined, /不能包含 node_modules/);
+  assert.match(joined, /密钥样式/);
+  assert.match(joined, /至少需要 1 个 test\/spec/);
+  assert.match(joined, /testCommand/);
+  assert.match(joined, /notes/);
+});
+
+test('validateScaffold：files 不足 5 个 / 总大小超限 被拒', () => {
+  const few = clone(fixtureScaffold().scaffold);
+  few.files = few.files.slice(0, 4);
+  const r1 = validateScaffold(few);
+  assert.ok(r1.errors.some((e) => /scaffold\.files: 数量/.test(e)));
+
+  const big = clone(fixtureScaffold().scaffold);
+  big.files[0].content = 'x'.repeat(SCAFFOLD_LIMITS.maxTotalChars + 1);
+  const r2 = validateScaffold(big);
+  assert.ok(r2.errors.some((e) => /总大小/.test(e)));
+});
+
+test('generateScaffold：合法输出返回 {scaffold}，prompt 带上技术栈/接口/架构目录', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureScaffold())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await generateScaffold({
+        idea: '做一个邻里团购小程序',
+        summary: fixtureSummary(),
+        framework: fixtureFramework(),
+        architecture: fixtureArchitecture().architecture,
+      });
+      assert.deepEqual(Object.keys(result), ['scaffold']);
+      assert.equal(result.scaffold.files.length, 5);
+      assert.equal(result.scaffold.testCommand, 'npm test');
+      assert.ok(result.scaffold.files.some((f) => /test\.js$/.test(f.path)));
+
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /Node\.js/);
+      assert.match(user, /\/api\/groups/);
+      assert.match(user, /src\/modules\/order/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('generateScaffold：首次输出不合法 → 带错误重试一次；两次不合法 → 422', async () => {
+  const broken = clone(fixtureScaffold().scaffold);
+  broken.files = broken.files.slice(0, 3);
+  const stub = stubDeepSeek([JSON.stringify({ scaffold: broken }), JSON.stringify(fixtureScaffold())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await generateScaffold({
+        idea: '想法',
+        summary: fixtureSummary(),
+        framework: fixtureFramework(),
+        architecture: fixtureArchitecture().architecture,
+      });
+      assert.equal(stub.calls.length, 2);
+      assert.equal(result.scaffold.files.length, 5);
+      assert.match(stub.messages(1).slice(-1)[0].content, /没有通过校验/);
+    });
+  } finally {
+    stub.restore();
+  }
+
+  const badStub = stubDeepSeek([JSON.stringify({ scaffold: broken }), JSON.stringify({ scaffold: broken })]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => generateScaffold({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework(), architecture: fixtureArchitecture().architecture }),
+        (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
+          err.detail.errors.some((e) => /scaffold\.files: 数量/.test(e))
+      );
+    });
+    assert.equal(badStub.calls.length, 2);
+  } finally {
+    badStub.restore();
+  }
+});
+
+test('validateReview：合法 review 通过；verdict/severity/file/字段缺失/pass 冲突都能被拒', () => {
+  const ok = validateReview(fixtureReview());
+  assert.deepEqual(ok.errors, []);
+
+  const bad = clone(fixtureReview().review);
+  bad.verdict = 'maybe';
+  bad.summary = '  ';
+  bad.findings = [
+    { severity: 'critical', file: '', problem: '', why: '', suggestion: '' },
+    { severity: 'major', file: 'src/x.js', problem: '问题', why: '后果', suggestion: '建议' },
+  ];
+  const r = validateReview({ review: bad });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /verdict/);
+  assert.match(joined, /summary/);
+  assert.match(joined, /severity/);
+  assert.match(joined, /file/);
+  assert.match(joined, /problem/);
+  assert.match(joined, /why/);
+  assert.match(joined, /suggestion/);
+
+  const conflict = clone(fixtureReview().review);
+  conflict.verdict = 'pass';
+  const r2 = validateReview({ review: conflict });
+  assert.ok(r2.errors.some((e) => /不能给 pass/.test(e)));
+});
+
+test('validateReview：findings 超过 20 条会被截断而不是报错', () => {
+  const many = fixtureReview().review;
+  many.findings = Array.from({ length: 25 }, (_, i) => ({
+    severity: 'info',
+    file: 'src/f' + i + '.js',
+    problem: '问题 ' + i,
+    why: '后果',
+    suggestion: '建议',
+  }));
+  const r = validateReview({ review: many });
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.node.findings.length, 20);
+});
+
+test('reviewCode：合法输出返回 {review}，prompt 带上 diff 与模块业务域', async () => {
+  const diff = 'diff --git a/src/routes/orders.js b/src/routes/orders.js\n+ export function createOrder() { /* TODO */ }';
+  const stub = stubDeepSeek([JSON.stringify(fixtureReview())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await reviewCode({
+        repo: 'laozhou/linli-group-buy',
+        branch: 'feat/orders',
+        base: 'main',
+        diff,
+        framework: fixtureFramework(),
+        architecture: fixtureArchitecture().architecture,
+      });
+      assert.deepEqual(Object.keys(result), ['review']);
+      assert.equal(result.review.verdict, 'needs_work');
+      assert.equal(result.review.findings.length, 2);
+
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /feat\/orders/);
+      assert.match(user, /diff --git/);
+      assert.match(user, /订单模块/);
+      const system = stub.messages(0).find((m) => m.role === 'system').content;
+      assert.match(system, /不要输出补丁/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('reviewCode：首次不合法 → 重试一次；两次不合法 → 422', async () => {
+  const broken = { review: { verdict: 'maybe', summary: '', findings: [] } };
+  const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureReview())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await reviewCode({ diff: 'diff --git a/x b/x', framework: fixtureFramework() });
+      assert.equal(stub.calls.length, 2);
+      assert.equal(result.review.verdict, 'needs_work');
+    });
+  } finally {
+    stub.restore();
+  }
+
+  const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => reviewCode({ diff: 'diff --git a/x b/x', framework: fixtureFramework() }),
+        (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
+          err.detail.errors.some((e) => /verdict/.test(e))
+      );
+    });
+    assert.equal(badStub.calls.length, 2);
+  } finally {
+    badStub.restore();
+  }
+});
+
+test('新函数守卫：缺 architecture / 空 diff 都是 400，不发请求', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = () => { calls += 1; throw new Error('测试禁止网络'); };
+  try {
+    await assert.rejects(
+      () => generateScaffold({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework() }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_ARCHITECTURE_REQUIRED'
+    );
+    await assert.rejects(
+      () => reviewCode({ diff: '   ', framework: fixtureFramework() }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_DIFF_REQUIRED'
+    );
+    await assert.rejects(
+      () => reviewCode({ diff: 'diff --git a/x b/x' }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_FRAMEWORK_REQUIRED'
+    );
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 

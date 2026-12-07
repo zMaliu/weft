@@ -67,6 +67,8 @@ import {
   clearGithubToken,
   createIssue as createGithubIssue,
   createRepo as createGithubRepo,
+  commitFiles as commitGithubFiles,
+  compareBranches as compareGithubBranches,
   getReadme as getGithubReadme,
   getRepoExtras as getGithubRepoExtras,
   getRepoTree as getGithubRepoTree,
@@ -85,7 +87,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const BODY_LIMIT = 8 * 1024 * 1024;
 const JOB_TTL = 60 * 60 * 1000;
 
@@ -802,6 +804,92 @@ async function handleApi(req, res, url) {
     }
     await saveV2Project(doc);
     return sendJson(res, 200, { ok: true, created, tasks: doc.framework.tasks });
+  }
+
+  if (path === '/api/v2/project/scaffold' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    if (!doc.github) throw httpError(400, '这个项目还没有关联 GitHub 仓库');
+    if (doc.scaffold && !body.force) throw httpError(409, '初版框架已经生成过；如需重建请传 force=true');
+    const ai = await requireV2Ai();
+    const job = startJob('v2:scaffold', async () => {
+      const fresh = await requireV2Doc(doc.project.id);
+      const tree = await getGithubRepoTree(fresh.github.fullName, fresh.github.defaultBranch || 'main');
+      const allowed = new Set(['README.md', 'readme.md', 'LICENSE', 'LICENSE.md', '.gitignore']);
+      const existing = tree.filter((x) => x.type === 'blob' && !allowed.has(x.path));
+      if (existing.length && !body.force) {
+        throw httpError(409, '仓库里已经有代码文件，不能自动生成初版框架');
+      }
+      const res = await ai.generateScaffold({
+        idea: fresh.project.idea,
+        summary: fresh.clarify.summary,
+        framework: fresh.framework,
+        architecture: fresh.architecture,
+      });
+      const commit = await commitGithubFiles(
+        fresh.github.fullName,
+        res.scaffold.files,
+        'chore: initial scaffold from Weft',
+        'main'
+      );
+      const latest = await requireV2Doc(doc.project.id);
+      latest.scaffold = {
+        status: 'generated',
+        at: new Date().toISOString(),
+        branch: 'main',
+        commit: String(commit.sha || '').slice(0, 7),
+        commitUrl: commit.url || ('https://github.com/' + fresh.github.fullName + '/commit/' + commit.sha),
+        files: res.scaffold.files.length,
+        testCommand: res.scaffold.testCommand,
+        notes: res.scaffold.notes,
+      };
+      await saveV2Project(latest);
+      return { scaffold: latest.scaffold, analysis: res.scaffold.notes };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/project/review' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    if (!doc.github) throw httpError(400, '这个项目还没有关联 GitHub 仓库');
+    const base = body.base || doc.github.defaultBranch || 'main';
+    const branch = body.branch || (doc.github.branches || []).map((b) => b.name).find((n) => n !== base);
+    if (!branch) throw httpError(400, '没有可审核的 feature 分支');
+    if (branch === base) throw httpError(400, '请选择与默认分支不同的分支');
+    const ai = await requireV2Ai();
+    const job = startJob('v2:review', async () => {
+      const fresh = await requireV2Doc(doc.project.id);
+      const compare = await compareGithubBranches(fresh.github.fullName, base, branch);
+      if (!compare.files.length && compare.aheadBy === 0) throw httpError(400, '这个分支与 ' + base + ' 没有差异');
+      const diff = compare.files.map((f) => {
+        return '### ' + f.filename + ' (' + f.status + ', +' + f.additions + ' -' + f.deletions + ')\n' + f.patch;
+      }).join('\n\n').slice(0, 60000);
+      const res = await ai.reviewCode({
+        repo: fresh.github.fullName,
+        branch,
+        base,
+        diff,
+        framework: fresh.framework,
+        architecture: fresh.architecture,
+      });
+      const latest = await requireV2Doc(doc.project.id);
+      const review = {
+        id: 'rv_' + Math.random().toString(36).slice(2, 8),
+        at: new Date().toISOString(),
+        branch,
+        base,
+        verdict: res.review.verdict,
+        summary: res.review.summary,
+        findings: (res.review.findings || []).slice(0, 20),
+        stats: { files: compare.files.length, additions: compare.files.reduce((n, f) => n + f.additions, 0), deletions: compare.files.reduce((n, f) => n + f.deletions, 0) },
+        commit: compare.commits.length ? compare.commits[compare.commits.length - 1].sha : null,
+      };
+      latest.reviews = [review, ...(latest.reviews || [])].slice(0, 20);
+      await saveV2Project(latest);
+      return { review };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
   }
 
   if (path === '/api/v2/project/analyze-repo' && method === 'POST') {

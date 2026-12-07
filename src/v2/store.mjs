@@ -106,6 +106,27 @@ function normalizeDoc(raw) {
     framework: normalizeFramework(raw.framework || {}),
     architecture: normalizeArchitecture(raw.architecture || {}),
     github: normalizeGithub(raw.github),
+    scaffold: raw.scaffold && raw.scaffold.status === 'generated' ? {
+      status: 'generated',
+      at: raw.scaffold.at || nowIso(),
+      branch: str(raw.scaffold.branch) || 'main',
+      commit: str(raw.scaffold.commit),
+      commitUrl: str(raw.scaffold.commitUrl),
+      files: Number(raw.scaffold.files) || 0,
+      testCommand: str(raw.scaffold.testCommand),
+      notes: str(raw.scaffold.notes),
+    } : null,
+    reviews: arr(raw.reviews).slice(0, 20).map((r) => ({
+      id: str(r.id) || 'rv_' + Math.random().toString(36).slice(2, 8),
+      at: r.at || nowIso(),
+      branch: str(r.branch),
+      base: str(r.base),
+      verdict: r.verdict === 'pass' ? 'pass' : 'needs_work',
+      summary: str(r.summary),
+      findings: arr(r.findings),
+      stats: r.stats || null,
+      commit: str(r.commit) || null,
+    })),
     progress: {
       decisions: arr(raw.progress?.decisions).map((d) => ({ at: d.at || nowIso(), text: str(d.text) })).filter((d) => d.text),
       advice: raw.progress?.advice || null,
@@ -131,6 +152,7 @@ function normalizeFramework(raw) {
     name: str(m.name) || '未命名模块',
     responsibility: str(m.responsibility),
     outOfScope: arr(m.outOfScope).map(str).filter(Boolean),
+    aiRole: str(m.aiRole),
   }));
   const moduleIds = new Set(modules.map((m) => m.id));
   const tech = arr(raw.tech).map((t) => ({ name: str(t.name) || '未命名技术', why: str(t.why) }));
@@ -242,6 +264,8 @@ export function projectPayload(doc) {
     framework: clone(doc.framework),
     architecture: clone(doc.architecture),
     github: clone(doc.github),
+    scaffold: clone(doc.scaffold),
+    reviews: clone(doc.reviews),
     progress: clone(doc.progress),
     stats: {
       modules: doc.framework.modules.length,

@@ -182,10 +182,112 @@ function githubHTML(github, sync, connected, tasks, paused) {
   '</section>';
 }
 
+function featureBranches(github) {
+  const list = Array.isArray(github && github.branches) ? github.branches : [];
+  const base = github && github.defaultBranch;
+  return list.filter((b) => b && b.name && b.name !== base);
+}
+
+function defaultReviewBranch(github) {
+  const list = featureBranches(github);
+  const withDate = list.find((b) => b.date);
+  return withDate ? withDate.name : (list[0] ? list[0].name : '');
+}
+
+function reviewVerdict(value) {
+  const text = String(value || '').toLowerCase();
+  if (['pass', 'passed', 'ok', 'approved', '通过'].includes(text)) return { label: '通过', tone: 'pass' };
+  if (['fail', 'failed', 'needs_fix', 'needs-fix', 'needs_work', 'needs-work', 'changes', 'rework', '需要返修'].includes(text)) return { label: '需要返修', tone: 'fix' };
+  return { label: value ? String(value) : '待定', tone: 'neutral' };
+}
+
+function findingHTML(finding, extra) {
+  const severity = String(finding.severity || '').toLowerCase();
+  const severityLabels = {
+    blocker: '阻塞', major: '严重', minor: '一般', info: '提示',
+    critical: '严重', high: '高', medium: '中', low: '低',
+  };
+  const severityLabel = severityLabels[severity] || finding.severity || '提示';
+  const location = [finding.file, finding.line].filter((v) => v !== undefined && v !== null && v !== '').join(':');
+  return '<div class="finding-row' + (extra ? ' finding-extra' : '') + '"' + (extra ? ' hidden' : '') + '>' +
+    '<div class="finding-head">' +
+      '<span class="finding-severity sev-' + esc(severity || 'info') + '">' + esc(severityLabel) + '</span>' +
+      (finding.module ? '<span class="finding-meta mono">' + esc(finding.module) + '</span>' : '') +
+      (location ? '<span class="finding-meta mono">' + esc(location) + '</span>' : '') +
+    '</div>' +
+    (finding.problem ? '<p class="finding-problem">' + esc(finding.problem) + '</p>' : '') +
+    (finding.why ? '<p class="finding-detail">为什么：' + esc(finding.why) + '</p>' : '') +
+    (finding.suggestion ? '<p class="finding-detail">建议：' + esc(finding.suggestion) + '</p>' : '') +
+  '</div>';
+}
+
+function latestReviewHTML(review) {
+  if (!review) return '<p class="review-empty">还没有审核记录。</p>';
+  const verdict = reviewVerdict(review.verdict);
+  const findings = Array.isArray(review.findings) ? review.findings : [];
+  const visible = findings.slice(0, 5);
+  const extra = findings.slice(5);
+  return '<div class="review-latest">' +
+    '<div class="review-latest-head">' +
+      '<span class="review-verdict is-' + verdict.tone + '">' + esc(verdict.label) + '</span>' +
+      '<span class="review-meta mono">' + esc(review.branch || '') +
+        (review.at ? ' · ' + esc(fmtWhen(review.at)) : '') + '</span>' +
+    '</div>' +
+    (review.summary ? '<p class="review-summary">' + esc(review.summary) + '</p>' : '') +
+    (findings.length
+      ? '<div class="finding-list">' + visible.map((f) => findingHTML(f, false)).join('') + extra.map((f) => findingHTML(f, true)).join('') + '</div>' +
+        (extra.length ? '<button type="button" class="btn btn--text" data-action="more-findings">更多 ' + extra.length + ' 条</button>' : '')
+      : '<p class="review-empty">没有发现问题。</p>') +
+  '</div>';
+}
+
+function reviewHistoryHTML(reviews) {
+  if (!Array.isArray(reviews) || reviews.length < 1) return '';
+  return '<details class="review-history">' +
+    '<summary><span>历史审核</span><span class="mono">' + reviews.length + '</span></summary>' +
+    '<ul class="review-history-list">' + reviews.map((review) => {
+      const verdict = reviewVerdict(review.verdict);
+      return '<li><span class="mono">' + esc(fmtWhen(review.at) || '—') + '</span>' +
+        '<span class="mono">' + esc(review.branch || '—') + '</span>' +
+        '<span class="review-verdict is-' + verdict.tone + '">' + esc(verdict.label) + '</span></li>';
+    }).join('') + '</ul>' +
+  '</details>';
+}
+
+function reviewHTML(data, busy, selectedBranch) {
+  const github = data.github;
+  if (!github) return '';
+  const base = github.defaultBranch || 'main';
+  const branches = featureBranches(github);
+  const reviews = (Array.isArray(data.reviews) ? data.reviews : []).slice().sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+  const latest = reviews[0] || null;
+  const selected = branches.some((b) => b.name === selectedBranch) ? selectedBranch : defaultReviewBranch(github);
+  const controls = branches.length
+    ? '<div class="review-controls">' +
+        '<label class="review-branch"><span class="field-label mono">对比分支</span>' +
+          '<select class="line-select" id="review-branch"' + (busy ? ' disabled' : '') + '>' +
+            branches.map((b) => '<option value="' + esc(b.name) + '"' + (b.name === selected ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('') +
+          '</select>' +
+        '</label>' +
+        '<button type="button" class="btn btn--text" data-action="review"' + (busy ? ' disabled' : '') + '>' +
+          (busy ? '审核中…' : '审核代码差异') +
+        '</button>' +
+      '</div>'
+    : '<p class="review-empty">没有可审核的 feature 分支</p>';
+  return '<section class="review-block">' +
+    '<div class="review-head"><span class="field-label mono">代码审核</span>' +
+      '<span class="review-base mono">基线 ' + esc(base) + '</span></div>' +
+    controls +
+    latestReviewHTML(latest) +
+    reviewHistoryHTML(reviews) +
+  '</section>';
+}
+
 export function createProgressStep(ctx) {
   const data = ctx.data();
   const tasks = tasksOf(data);
   const advice = data.progress && data.progress.advice;
+  let selectedReviewBranch = defaultReviewBranch(data.github);
   const dirtyTaskIds = new Set();
   let github = data.github || null;
   let sync = null;
@@ -216,6 +318,7 @@ export function createProgressStep(ctx) {
       numbersHTML(data) +
       tasksHTML +
       cardHTML() +
+      reviewHTML(data, Boolean(ctx.job() && String(ctx.job().label || '').indexOf('审核') >= 0), selectedReviewBranch) +
       '<p class="task-auto-note" id="task-auto-note" hidden>任务状态已自动更新</p>' +
       (tasks.length
         ? '<div class="pane-footer">' +
@@ -504,6 +607,37 @@ export function createProgressStep(ctx) {
 
     bindGithubActions(root);
     updateDirtyUI();
+
+    const reviewSelect = root.querySelector('#review-branch');
+    if (reviewSelect) {
+      reviewSelect.addEventListener('change', () => { selectedReviewBranch = reviewSelect.value; });
+    }
+    const reviewBtn = root.querySelector('[data-action="review"]');
+    if (reviewBtn) {
+      reviewBtn.addEventListener('click', async () => {
+        if (reviewBtn.disabled) return;
+        const branch = reviewSelect ? reviewSelect.value : selectedReviewBranch;
+        if (!branch) return;
+        const result = await ctx.runJob({
+          label: '正在审核代码差异',
+          start: () => api('/api/v2/project/review', {
+            method: 'POST',
+            body: { project: ctx.id, branch, base: (ctx.data().github && ctx.data().github.defaultBranch) || 'main' },
+          }),
+        });
+        if (!result) return;
+        await ctx.refresh();
+      });
+    }
+    const moreFindings = root.querySelector('[data-action="more-findings"]');
+    if (moreFindings) {
+      moreFindings.addEventListener('click', () => {
+        const extras = [...root.querySelectorAll('.finding-extra')];
+        const isHidden = extras.length && extras[0].hasAttribute('hidden');
+        extras.forEach((el) => { if (isHidden) el.removeAttribute('hidden'); else el.setAttribute('hidden', ''); });
+        moreFindings.textContent = isHidden ? '收起' : ('更多 ' + extras.length + ' 条');
+      });
+    }
 
     if (github) {
       const onVisibility = () => {

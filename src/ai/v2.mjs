@@ -1,5 +1,5 @@
 // v2 AI：面向不懂工程用户的「想法验证 → 澄清 → 画像 → 框架 → 架构 → 建议」链路，
-// 以及导入已有仓库时的结构分析（analyzeRepository）。
+// 以及导入已有仓库时的结构分析（analyzeRepository）、初版代码框架生成（generateScaffold）与代码审核（reviewCode）。
 // 与 v1（规格四关）独立维护：这里不改任何旧函数行为，只复用 client / errors / run。
 // 由 server 的 v2 API 调用；返回严格按约定 schema，失败语义与 v1 一致：
 //   校验不过 → 带具体错误重试一次 → 仍不过抛 AiError(422, detail.errors)。
@@ -16,6 +16,8 @@ import {
   buildArchitectureMessages,
   buildRefineArchitectureMessages,
   buildAnalyzeRepositoryMessages,
+  buildScaffoldMessages,
+  buildReviewMessages,
 } from './v2-prompts.mjs';
 
 export const V2_METHODS = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -690,4 +692,192 @@ export async function analyzeRepository(input = {}) {
     validate: (raw) => validateRepositoryAnalysis(raw, { treePaths }),
   });
   return { analysis: value };
+}
+// ────────────── 12) 初版代码框架 ──────────────
+
+export const SCAFFOLD_LIMITS = Object.freeze({ filesMin: 5, filesMax: 30, maxTotalChars: 200000 });
+
+const REVIEW_VERDICTS = new Set(['pass', 'needs_work']);
+const REVIEW_SEVERITIES = new Set(['blocker', 'major', 'minor', 'info']);
+
+const SECRET_PATTERNS = [
+  /\bsk-[A-Za-z0-9_-]{10,}/,
+  /\bghp_[A-Za-z0-9]{20,}/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/,
+  /(?:api[_-]?key|secret|password|access[_-]?token)\s*[:=]\s*['"][A-Za-z0-9_\-]{20,}['"]/i,
+];
+
+function findSecret(text) {
+  const value = String(text == null ? '' : text);
+  for (const pattern of SECRET_PATTERNS) {
+    const match = value.match(pattern);
+    if (match) return match[0].slice(0, 12) + '…';
+  }
+  return '';
+}
+
+function scaffoldPathProblem(path) {
+  const value = str(path);
+  if (!value) return '不能为空';
+  if (value.includes('\\')) return '不能包含反斜杠';
+  if (value.startsWith('/') || /^[A-Za-z]:/.test(value)) return '不能是绝对路径';
+  if (/[<>:"|?*\u0000]/.test(value)) return '包含非法字符';
+  const segments = value.split('/');
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    return '不能包含空段 / . / ..';
+  }
+  if (segments.some((segment) => ['node_modules', 'dist', 'vendor'].includes(segment))) {
+    return '不能包含 node_modules / dist / vendor';
+  }
+  return '';
+}
+
+function isTestFilePath(path) {
+  const value = str(path);
+  if (!value) return false;
+  if (/(^|\/)(tests?|__tests__|spec)\//i.test(value)) return true;
+  if (/(?:^|\/)[^/]+\.(?:test|spec)\.[^/]+$/i.test(value)) return true;
+  if (/(?:^|\/)(?:test_[^/]+|[^/]+_test)\.[^/]+$/i.test(value)) return true;
+  return false;
+}
+
+export function normalizeScaffold(raw) {
+  const body = isObj(raw) && isObj(raw.scaffold) ? raw.scaffold : raw;
+  const src = isObj(body) ? body : {};
+  return {
+    files: arr(src.files).map((file) => {
+      const o = isObj(file) ? file : {};
+      return { path: str(o.path), content: typeof o.content === 'string' ? o.content : '' };
+    }),
+    testCommand: str(src.testCommand),
+    notes: str(src.notes),
+  };
+}
+
+export function validateScaffold(raw) {
+  const node = normalizeScaffold(raw);
+  const errors = [];
+
+  countRange(errors, 'scaffold.files', node.files, SCAFFOLD_LIMITS.filesMin, SCAFFOLD_LIMITS.filesMax);
+
+  const seenPaths = new Set();
+  let totalChars = 0;
+  node.files.forEach((file, i) => {
+    const at = 'scaffold.files[' + i + ']';
+    const pathProblem = scaffoldPathProblem(file.path);
+    if (pathProblem) errors.push(at + '.path: ' + pathProblem + '（当前 ' + (file.path || '空') + '）');
+    if (file.path) {
+      if (seenPaths.has(file.path)) errors.push(at + '.path: 重复（' + file.path + '）');
+      seenPaths.add(file.path);
+    }
+    if (!file.content) errors.push(at + '.content: 不能为空（至少要有占位内容）');
+    totalChars += file.content.length;
+    const secret = findSecret(file.content);
+    if (secret) errors.push(at + '.content: 不能包含密钥样式（' + secret + '）');
+  });
+
+  if (!node.testCommand) errors.push('scaffold.testCommand: 不能为空（必须是可以直接运行的测试命令）');
+  if (!node.notes) errors.push('scaffold.notes: 不能为空（1~2 句说明技术栈与下一步）');
+  if (node.files.length > 0 && !node.files.some((file) => isTestFilePath(file.path))) {
+    errors.push('scaffold.files: 至少需要 1 个 test/spec 测试文件');
+  }
+  if (totalChars > SCAFFOLD_LIMITS.maxTotalChars) {
+    errors.push('scaffold.files: 总大小为 ' + totalChars + ' 字符，超过上限 ' + SCAFFOLD_LIMITS.maxTotalChars);
+  }
+  const secret = findSecret(node.testCommand + '\n' + node.notes);
+  if (secret) errors.push('scaffold: testCommand/notes 不能包含密钥样式（' + secret + '）');
+
+  return { node, errors: dedupe(errors) };
+}
+
+// ────────────── 13) 代码审核（只指出问题，不改代码） ──────────────
+
+export function normalizeReview(raw) {
+  const body = isObj(raw) && isObj(raw.review) ? raw.review : raw;
+  const src = isObj(body) ? body : {};
+  return {
+    verdict: str(src.verdict).toLowerCase(),
+    summary: str(src.summary),
+    findings: arr(src.findings).slice(0, 20).map((finding) => {
+      const o = isObj(finding) ? finding : {};
+      return {
+        severity: str(o.severity).toLowerCase(),
+        module: str(o.module),
+        file: str(o.file),
+        line: o.line == null ? null : num(o.line),
+        problem: str(o.problem),
+        why: str(o.why),
+        suggestion: str(o.suggestion),
+      };
+    }),
+  };
+}
+
+export function validateReview(raw) {
+  const node = normalizeReview(raw);
+  const errors = [];
+
+  if (!REVIEW_VERDICTS.has(node.verdict)) {
+    errors.push('review.verdict: 只能是 pass 或 needs_work（当前 ' + (node.verdict || '空') + '）');
+  }
+  if (!node.summary) errors.push('review.summary: 不能为空（1~2 句总评）');
+
+  node.findings.forEach((finding, i) => {
+    const at = 'review.findings[' + i + ']';
+    if (!REVIEW_SEVERITIES.has(finding.severity)) {
+      errors.push(at + '.severity: 只能是 blocker/major/minor/info（当前 ' + (finding.severity || '空') + '）');
+    }
+    if (!finding.file) errors.push(at + '.file: 不能为空');
+    if (!finding.problem) errors.push(at + '.problem: 不能为空（说清哪里错/有什么风险）');
+    if (!finding.why) errors.push(at + '.why: 不能为空（会造成什么后果）');
+    if (!finding.suggestion) errors.push(at + '.suggestion: 不能为空（给出可执行的返修建议）');
+    if (finding.line != null && (!Number.isInteger(finding.line) || finding.line < 1)) {
+      errors.push(at + '.line: 可选，但给了就必须是正整数（当前 ' + String(finding.line) + '）');
+    }
+  });
+
+  if (node.verdict === 'pass' && node.findings.some((finding) => finding.severity === 'blocker' || finding.severity === 'major')) {
+    errors.push('review.verdict: 存在 blocker/major 问题时不能给 pass');
+  }
+
+  return { node, errors: dedupe(errors) };
+}
+
+// ────────────── 14) 对外函数：框架生成 / 代码审核 ──────────────
+
+export async function generateScaffold(input = {}) {
+  const src = isObj(input) ? input : {};
+  const idea = requireIdea(src.idea, 'generateScaffold');
+  const summary = requireSummary(src.summary, 'generateScaffold');
+  const framework = requireFramework(src.framework, 'generateScaffold');
+  const architecture = requireArchitecture(src.architecture, 'generateScaffold');
+  const { value } = await generateValidated({
+    stage: 'v2:generateScaffold',
+    messages: buildScaffoldMessages({ idea, summary, framework, architecture }),
+    validate: (raw) => validateScaffold(raw),
+  });
+  return { scaffold: value };
+}
+
+export async function reviewCode(input = {}) {
+  const src = isObj(input) ? input : {};
+  const diff = typeof src.diff === 'string' ? src.diff.trim() : '';
+  if (!diff) {
+    throw new AiError(400, 'reviewCode 需要非空的 diff（分支/提交的 unified diff）', {
+      code: 'AI_DIFF_REQUIRED',
+      field: 'diff',
+    });
+  }
+  const framework = requireFramework(src.framework, 'reviewCode');
+  const architecture = isObj(src.architecture) ? src.architecture : {};
+  const repo = str(src.repo);
+  const branch = str(src.branch);
+  const base = str(src.base);
+  const { value } = await generateValidated({
+    stage: 'v2:reviewCode',
+    messages: buildReviewMessages({ repo, branch, base, diff, framework, architecture }),
+    validate: (raw) => validateReview(raw),
+  });
+  return { review: value };
 }

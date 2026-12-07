@@ -40,6 +40,7 @@ function editForm(framework, group, item, index) {
       '<label class="edit-field"><span class="field-label mono">名称</span><input class="line-input" data-f="name" value="' + esc(item.name || '') + '"></label>' +
       '<label class="edit-field"><span class="field-label mono">职责</span><input class="line-input" data-f="responsibility" value="' + esc(item.responsibility || '') + '"></label>' +
       '<label class="edit-field"><span class="field-label mono">不做什么</span><input class="line-input" data-f="outOfScope" value="' + esc((item.outOfScope || []).join('，')) + '" placeholder="逗号分隔"></label>' +
+      '<label class="edit-field"><span class="field-label mono">AI 职责</span><input class="line-input" data-f="aiRole" value="' + esc(item.aiRole || '') + '" placeholder="如 前端/后端/数据/审核"></label>' +
       '<div class="edit-actions"><button type="button" class="btn btn--text" data-save-row>完成</button></div>' +
     '</div>';
   }
@@ -71,6 +72,7 @@ function rowHTML(framework, group, item, index, readonly) {
     '<div class="frame-row-view">' +
       '<span class="frame-name">' + esc(rowTitle(framework, group, item)) + '</span>' +
       '<span class="frame-desc">' + esc(rowDesc(framework, group, item)) + '</span>' +
+      (group === 'modules' && item.aiRole ? '<span class="mini-tag mono">' + esc(item.aiRole) + '</span>' : '') +
       (editable ? '<button type="button" class="btn btn--text" data-edit>编辑</button>' : '') +
       (editable && group === 'modules' ? '<button type="button" class="btn btn--text btn--danger" data-delete-module>删除</button>' : '') +
     '</div>' +
@@ -200,7 +202,7 @@ export function createFrameworkStep(ctx) {
         let n = modules.length + 1;
         const ids = new Set(modules.map((m) => m.id));
         while (ids.has('M' + n)) n += 1;
-        modules.push({ id: 'M' + n, name: '新模块', responsibility: '', outOfScope: [] });
+        modules.push({ id: 'M' + n, name: '新模块', responsibility: '', outOfScope: [], aiRole: '' });
         liveFramework.modules = modules;
         ctx.repaint();
       });

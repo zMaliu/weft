@@ -71,6 +71,43 @@ function groupHTML(arch, group, title, open, readonly) {
   '</details>';
 }
 
+function scaffoldFileCount(scaffold) {
+  if (!scaffold) return 0;
+  if (Array.isArray(scaffold.files)) return scaffold.files.length;
+  const n = Number(scaffold.files);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function scaffoldHTML(data, busy) {
+  const github = data.github;
+  const scaffold = data.scaffold;
+  if (!github) return '';
+  const originKind = data.project && data.project.origin ? data.project.origin.kind : '';
+  const empty = scaffold ? scaffold.status === 'empty' : originKind !== 'github';
+  if (!empty && (!scaffold || scaffold.status !== 'generated')) return '';
+  if (empty) {
+    return '<div class="scaffold-line">' +
+      '<span class="scaffold-info mono">空仓库 · 还没有初版代码框架</span>' +
+      '<button type="button" class="btn btn--text" data-action="scaffold"' + (busy ? ' disabled' : '') + '>' +
+        (busy ? '正在生成代码框架…' : '生成初版代码框架') +
+      '</button>' +
+    '</div>';
+  }
+  const files = scaffoldFileCount(scaffold);
+  const commit = String(scaffold.commit || '');
+  const short = commit ? commit.slice(0, 7) : '';
+  const commitHref = scaffold.commitUrl || ((github.url || '') + '/commit/' + commit);
+  const commitHTML = commit
+    ? '<a href="' + esc(commitHref) + '" target="_blank" rel="noopener">' + esc(short) + ' ↗</a>'
+    : '—';
+  return '<div class="scaffold-line">' +
+    '<span class="scaffold-info mono">初版框架已生成 · ' + files + ' 个文件 · ' + commitHTML + ' · ' + esc(scaffold.testCommand || '暂无测试命令') + '</span>' +
+    '<button type="button" class="btn btn--text" data-action="scaffold" data-force="1"' + (busy ? ' disabled' : '') + '>' +
+      (busy ? '正在生成代码框架…' : '重新生成') +
+    '</button>' +
+  '</div>';
+}
+
 export function createArchitectureStep(ctx) {
   const data = ctx.data();
   const arch = data.architecture || {};
@@ -78,14 +115,17 @@ export function createArchitectureStep(ctx) {
   const hasContent = ['layers', 'folders', 'decisions'].some((key) => (arch[key] || []).length);
 
   function html() {
+    const busy = Boolean(ctx.job() && String(ctx.job().label || '').indexOf('代码框架') >= 0);
     if (!hasContent) {
       return '<section class="pane empty-pane">' +
+        scaffoldHTML(data, busy) +
         '<div class="pane-actions">' +
           (readonly ? '' : '<button type="button" class="btn btn--primary" data-action="generate">AI 生成架构</button>') +
         '</div>' +
       '</section>';
     }
     return '<section class="pane architecture-pane">' +
+      scaffoldHTML(data, busy) +
       '<div class="frame-sections">' +
         groupHTML(arch, 'layers', '分层', true, readonly) +
         groupHTML(arch, 'folders', '目录', false, readonly) +
@@ -206,7 +246,21 @@ export function createArchitectureStep(ctx) {
       }
     }
 
-    const actions = { generate, refine, confirm };
+    async function scaffold() {
+      const btn = root.querySelector('[data-action="scaffold"]');
+      const force = Boolean(btn && btn.getAttribute('data-force') === '1');
+      if (force && !window.confirm('重新生成会覆盖现有初版代码框架，继续？')) return;
+      const result = await ctx.runJob({
+        label: '正在生成代码框架',
+        start: () => api('/api/v2/project/scaffold', { method: 'POST', body: { project: ctx.id, force } }),
+      });
+      if (!result) return;
+      await ctx.refresh();
+      const latest = (ctx.data() && ctx.data().scaffold) || (result.scaffold || result) || {};
+      showToast('已生成 ' + scaffoldFileCount(latest) + ' 个文件并推送到 main');
+    }
+
+    const actions = { scaffold, generate, refine, confirm };
     root.querySelectorAll('[data-action]').forEach((btn) => {
       const action = btn.getAttribute('data-action');
       if (!actions[action]) return;
