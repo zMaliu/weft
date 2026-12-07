@@ -41,6 +41,7 @@ function taskRow(task, github) {
         '<span class="task-title">' + esc(task.title || '未命名任务') + '</span>' +
         issueLinkHTML(github, task) +
       '</span>' +
+      '<input class="line-input task-assignee" data-task-assignee placeholder="负责人" value="' + esc(task.assignee || '') + '">' +
       '<select class="status-select" data-task-status aria-label="状态">' +
         STATUS.map((s) => '<option value="' + s.key + '"' + (s.key === status ? ' selected' : '') + '>' + s.label + '</option>').join('') +
       '</select>' +
@@ -445,6 +446,7 @@ export function createProgressStep(ctx) {
       const task = tasks.find((t) => t.id === id);
       const select = row.querySelector('[data-task-status]');
       const blocker = row.querySelector('[data-task-blocker]');
+      const assignee = row.querySelector('[data-task-assignee]');
       if (select && task) {
         select.addEventListener('change', () => {
           task.status = STATUS.some((s) => s.key === select.value) ? select.value : 'todo';
@@ -463,6 +465,12 @@ export function createProgressStep(ctx) {
       if (blocker && task) {
         blocker.addEventListener('input', () => {
           task.blocker = blocker.value;
+          markDirty(task.id);
+        });
+      }
+      if (assignee && task) {
+        assignee.addEventListener('input', () => {
+          task.assignee = assignee.value;
           markDirty(task.id);
         });
       }

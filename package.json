@@ -1,6 +1,6 @@
 {
   "name": "weft",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "织序 Weft —— AI 辅助的产品工作台：验证想法、澄清需求、生成框架与架构、跟踪进度",

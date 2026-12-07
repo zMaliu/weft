@@ -13,12 +13,14 @@ import {
   validateIdea,
   generateArchitecture,
   refineArchitecture,
+  analyzeRepository,
   validateClarify,
   validateSummary,
   validateFramework,
   validateAdvice,
   validateIdeaAnalysis,
   validateArchitecture,
+  validateRepositoryAnalysis,
   AiError,
 } from '../src/ai/v2.mjs';
 
@@ -721,5 +723,200 @@ test('新输入守卫：缺 architecture / 非法 github 都是 400，不发请�
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+// ────────────── 导入仓库：结构分析 ──────────────
+
+function fixtureRepoTree() {
+  return [
+    { path: 'README.md', type: 'blob' },
+    { path: 'package.json', type: 'blob' },
+    { path: 'src', type: 'tree' },
+    { path: 'src/app', type: 'tree' },
+    { path: 'src/app/main.js', type: 'blob' },
+    { path: 'src/modules', type: 'tree' },
+    { path: 'src/modules/order', type: 'tree' },
+    { path: 'src/modules/order/order.js', type: 'blob' },
+    { path: 'src/modules/user', type: 'tree' },
+    { path: 'src/modules/user/user.js', type: 'blob' },
+    { path: 'src/lib', type: 'tree' },
+    { path: 'src/lib/http.js', type: 'blob' },
+    { path: 'test', type: 'tree' },
+    { path: 'test/order.test.js', type: 'blob' },
+    { path: 'docs', type: 'tree' },
+    { path: 'docs/design.md', type: 'blob' },
+  ];
+}
+
+function fixtureRepoAnalysis() {
+  return {
+    analysis: {
+      summary: '这是一个邻里团购小程序的 JavaScript 项目，按业务模块分目录，入口在 src/app。',
+      modules: [
+        { name: '订单模块', responsibility: '下单、支付与订单状态流转', outOfScope: ['退款分账'], folders: ['src/modules/order'] },
+        { name: '用户与登录', responsibility: '微信登录与用户会话', outOfScope: ['企业账号'], folders: ['src/modules/user'] },
+        { name: '入口与页面', responsibility: '小程序入口、路由与页面', outOfScope: ['运营后台'], folders: ['src/app'] },
+      ],
+      tech: [
+        { name: '微信小程序', why: '用户都在微信里，无需另装 App' },
+        { name: 'Node.js', why: '提供接口与本地开发工具' },
+      ],
+      layers: [
+        { name: '入口层', responsibility: '接收请求与页面路由', folders: ['src/app'] },
+        { name: '业务层', responsibility: '订单与用户业务规则', folders: ['src/modules'] },
+        { name: '基础设施层', responsibility: 'HTTP 与工具函数', folders: ['src/lib'] },
+      ],
+      folders: [
+        { path: 'src', purpose: '源码根目录' },
+        { path: 'src/app', purpose: '入口与页面' },
+        { path: 'src/modules', purpose: '业务模块' },
+        { path: 'src/modules/order', purpose: '订单业务' },
+        { path: 'src/lib', purpose: '公共工具' },
+        { path: 'test', purpose: '测试代码' },
+      ],
+      decisions: [
+        { question: '为什么按业务模块分目录？', choice: 'src/modules/<模块>', why: '业务边界清晰，方便分工' },
+        { question: '为什么入口单独一层？', choice: 'src/app', why: '页面与业务解耦，便于替换端' },
+      ],
+    },
+  };
+}
+
+test('validateRepositoryAnalysis：合法分析通过；数量/字段/重复/不存在路径都能被拒', () => {
+  const treePaths = fixtureRepoTree().map((item) => item.path);
+  const ok = validateRepositoryAnalysis(fixtureRepoAnalysis(), { treePaths });
+  assert.deepEqual(ok.errors, []);
+
+  const bad = clone(fixtureRepoAnalysis().analysis);
+  bad.summary = '  ';
+  bad.modules = bad.modules.slice(0, 2);
+  bad.modules[0].name = '';
+  bad.modules[1].responsibility = '';
+  bad.tech = [];
+  bad.layers = bad.layers.slice(0, 1);
+  bad.folders = [
+    { path: 'src', purpose: '源码根目录' },
+    { path: 'src', purpose: '重复路径' },
+    { path: 'not-exist-dir', purpose: '编造目录' },
+  ];
+  bad.decisions = bad.decisions.slice(0, 1);
+  bad.decisions[0].why = '';
+
+  const r = validateRepositoryAnalysis({ analysis: bad }, { treePaths });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /summary/);
+  assert.match(joined, /modules: 数量/);
+  assert.match(joined, /name/);
+  assert.match(joined, /responsibility/);
+  assert.match(joined, /tech: 数量/);
+  assert.match(joined, /layers: 数量/);
+  assert.match(joined, /folders: 数量/);
+  assert.match(joined, /path: 重复/);
+  assert.match(joined, /不在仓库 tree 中/);
+  assert.match(joined, /decisions: 数量/);
+});
+
+test('analyzeRepository：合法输出返回 {analysis}，prompt 带上 repo/tree/README/已有模块', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureRepoAnalysis())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await analyzeRepository({
+        repo: 'laozhou/linli-group-buy',
+        tree: fixtureRepoTree(),
+        readme: '邻里团购小程序：团长开团，邻居下单到店自提。',
+        languages: { JavaScript: 12000, CSS: 800 },
+        existing: {
+          modules: [{ name: '订单模块' }, { name: '用户与登录' }],
+          interfaces: [{ name: '创建订单' }],
+          tasks: [{ title: '实现下单接口' }],
+        },
+      });
+      assert.deepEqual(Object.keys(result), ['analysis']);
+      assert.equal(result.analysis.modules.length, 3);
+      assert.equal(result.analysis.folders.length, 6);
+      assert.ok(result.analysis.modules.some((m) => m.name === '订单模块'), '应保留已有同义模块名');
+
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /laozhou\/linli-group-buy/);
+      assert.match(user, /\[D\] src\/modules\/order/);
+      assert.match(user, /邻里团购小程序/);
+      assert.match(user, /已有模块：订单模块/);
+      assert.match(user, /JavaScript: 12000/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('analyzeRepository：首次输出路径不存在 → 带错误重试一次', async () => {
+  const broken = clone(fixtureRepoAnalysis().analysis);
+  broken.folders[0].path = 'src/not-in-tree';
+  const stub = stubDeepSeek([JSON.stringify({ analysis: broken }), JSON.stringify(fixtureRepoAnalysis())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await analyzeRepository({ repo: 'a/b', tree: fixtureRepoTree(), readme: '', languages: {} });
+      assert.equal(stub.calls.length, 2, '路径不存在应触发一次修复重试');
+      assert.equal(result.analysis.folders.length, 6);
+      const retryUser = stub.messages(1).slice(-1)[0].content;
+      assert.match(retryUser, /不在仓库 tree 中/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('analyzeRepository：两次输出都不合法 → AiError(422)，detail 带具体错误', async () => {
+  const broken = clone(fixtureRepoAnalysis().analysis);
+  broken.modules = broken.modules.slice(0, 2);
+  broken.folders = broken.folders.slice(0, 3);
+  const payload = JSON.stringify({ analysis: broken });
+  const stub = stubDeepSeek([payload, payload]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => analyzeRepository({ repo: 'a/b', tree: fixtureRepoTree(), readme: '', languages: {} }),
+        (err) => {
+          assert.ok(err instanceof AiError);
+          assert.equal(err.status, 422);
+          assert.equal(err.code, 'AI_VALIDATION');
+          assert.equal(err.detail.attempts, 2);
+          assert.ok(err.detail.errors.some((e) => /modules: 数量/.test(e)));
+          assert.ok(err.detail.errors.some((e) => /folders: 数量/.test(e)));
+          return true;
+        }
+      );
+    });
+    assert.equal(stub.calls.length, 2);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('analyzeRepository：缺少 tree（空数组）时 400 AI_REPO_TREE_REQUIRED，不发请求', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = () => { calls += 1; throw new Error('测试禁止网络'); };
+  try {
+    await assert.rejects(
+      () => analyzeRepository({ repo: 'a/b', tree: [], readme: '' }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_REPO_TREE_REQUIRED'
+    );
+    await assert.rejects(
+      () => analyzeRepository({ repo: 'a/b' }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_REPO_TREE_REQUIRED'
+    );
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('validateRepositoryAnalysis：path 允许带尾部斜杠，但会归一到 tree 路径', () => {
+  const treePaths = fixtureRepoTree().map((item) => item.path);
+  const analysis = fixtureRepoAnalysis();
+  analysis.analysis.folders[1].path = 'src/app/';
+  const r = validateRepositoryAnalysis(analysis, { treePaths });
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.node.folders[1].path, 'src/app');
 });
 

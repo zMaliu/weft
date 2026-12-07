@@ -67,7 +67,9 @@ import {
   clearGithubToken,
   createIssue as createGithubIssue,
   createRepo as createGithubRepo,
+  getReadme as getGithubReadme,
   getRepoExtras as getGithubRepoExtras,
+  getRepoTree as getGithubRepoTree,
   githubError,
   githubStatus,
   getRepo as getGithubRepo,
@@ -83,7 +85,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const BODY_LIMIT = 8 * 1024 * 1024;
 const JOB_TTL = 60 * 60 * 1000;
 
@@ -800,6 +802,70 @@ async function handleApi(req, res, url) {
     }
     await saveV2Project(doc);
     return sendJson(res, 200, { ok: true, created, tasks: doc.framework.tasks });
+  }
+
+  if (path === '/api/v2/project/analyze-repo' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    if (!doc.github) throw httpError(400, '这个项目还没有关联 GitHub 仓库');
+    const ai = await requireV2Ai();
+    const job = startJob('v2:analyze-repo', async () => {
+      const fresh = await requireV2Doc(doc.project.id);
+      const [tree, readme] = await Promise.all([
+        getGithubRepoTree(fresh.github.fullName, fresh.github.defaultBranch || 'main'),
+        getGithubReadme(fresh.github.fullName),
+      ]);
+      const languages = Object.fromEntries((fresh.framework.tech || []).map((t) => [t.name, 1]));
+      const res = await ai.analyzeRepository({
+        repo: fresh.github.fullName,
+        tree,
+        readme,
+        languages,
+        existing: {
+          modules: fresh.framework.modules,
+          interfaces: fresh.framework.interfaces,
+          tasks: fresh.framework.tasks,
+        },
+      });
+      const analysis = res.analysis;
+      const oldModules = fresh.framework.modules || [];
+      const oldNameToId = new Map(oldModules.map((m) => [String(m.name).toLowerCase(), m.id]));
+      const usedIds = new Set(oldModules.map((m) => m.id));
+      const modules = analysis.modules.map((m, i) => {
+        const match = oldNameToId.get(String(m.name).toLowerCase());
+        let id = match || 'M' + (i + 1);
+        while (!match && usedIds.has(id)) id = 'M' + (i + 1 + usedIds.size);
+        usedIds.add(id);
+        return { id, name: m.name, responsibility: m.responsibility, outOfScope: m.outOfScope || [] };
+      });
+      const moduleIds = new Set(modules.map((m) => m.id));
+      const firstId = modules[0] ? modules[0].id : '';
+      const oldIdToNew = new Map();
+      for (const old of oldModules) {
+        const match = modules.find((m) => String(m.name).toLowerCase() === String(old.name).toLowerCase());
+        if (match) oldIdToNew.set(old.id, match.id);
+      }
+      fresh.framework.modules = modules;
+      fresh.framework.tech = analysis.tech;
+      fresh.framework.interfaces = (fresh.framework.interfaces || []).map((it) => ({
+        ...it,
+        module: moduleIds.has(it.module) ? it.module : (oldIdToNew.get(it.module) || firstId),
+      }));
+      fresh.framework.tasks = (fresh.framework.tasks || []).map((t) => ({
+        ...t,
+        module: moduleIds.has(t.module) ? t.module : (oldIdToNew.get(t.module) || firstId),
+      }));
+      fresh.framework.status = 'draft';
+      fresh.architecture = {
+        layers: analysis.layers,
+        folders: analysis.folders,
+        decisions: analysis.decisions,
+        status: 'draft',
+      };
+      await saveV2Project(fresh);
+      return { analysis, framework: (await requireV2Doc(doc.project.id)).framework, architecture: (await requireV2Doc(doc.project.id)).architecture };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
   }
 
   if (path === '/api/v2/progress/save' && method === 'POST') {

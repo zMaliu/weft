@@ -784,3 +784,29 @@ a { color: inherit; }
 @media (max-width: 760px) {
   .main-github-note { font-size: 9px; }
 }
+
+/* v7 模块/架构增删 + 代码分析 + 任务负责人 */
+.repo-analyze {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px 18px; flex-wrap: wrap;
+  padding: 0 0 10px; margin-bottom: 12px; border-bottom: 1px solid var(--line-soft);
+}
+.repo-source { font-size: 9.5px; color: var(--muted); letter-spacing: .02em; }
+.repo-source a { color: var(--ink-soft); text-decoration: none; }
+.repo-source a:hover { text-decoration: underline; text-underline-offset: 2px; }
+.repo-analyze .btn { flex: none; }
+.repo-analyze-note { margin: -6px 0 16px; font-size: 8.5px; color: var(--faint); letter-spacing: .02em; }
+.empty-pane .repo-analyze { width: 100%; max-width: 640px; margin-bottom: 22px; }
+.empty-pane .repo-analyze-note { max-width: 640px; width: 100%; text-align: left; }
+.add-row { margin: 8px 0 4px; align-self: flex-start; }
+.btn--danger { color: var(--coral); }
+.btn--danger:hover:not(:disabled) { color: var(--coral); }
+.task-assignee {
+  flex: 0 1 104px; width: 104px; min-width: 74px;
+  font-family: var(--mono); font-size: 10px; padding: 4px 2px 3px;
+}
+.task-assignee::placeholder { color: var(--faint); }
+@media (max-width: 760px) {
+  .repo-analyze { gap: 6px 12px; }
+  .repo-analyze .btn { margin-left: 0; }
+  .task-assignee { flex: 0 1 92px; width: 92px; }
+}

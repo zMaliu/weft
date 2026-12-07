@@ -153,6 +153,7 @@ function normalizeFramework(raw) {
     blocker: str(t.blocker),
     note: str(t.note),
     issue: Number(t.issue) || 0,
+    assignee: str(t.assignee),
   }));
   return {
     modules,

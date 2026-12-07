@@ -72,6 +72,7 @@ function rowHTML(framework, group, item, index, readonly) {
       '<span class="frame-name">' + esc(rowTitle(framework, group, item)) + '</span>' +
       '<span class="frame-desc">' + esc(rowDesc(framework, group, item)) + '</span>' +
       (editable ? '<button type="button" class="btn btn--text" data-edit>编辑</button>' : '') +
+      (editable && group === 'modules' ? '<button type="button" class="btn btn--text btn--danger" data-delete-module>删除</button>' : '') +
     '</div>' +
     (editable ? editForm(framework, group, item, index) : '') +
   '</div>';
@@ -83,14 +84,28 @@ function groupHTML(framework, group, title, open, readonly) {
     '<summary><span class="frame-group-title">' + title + '</span><span class="frame-group-count mono">' + items.length + '</span></summary>' +
     '<div class="frame-list">' +
       (items.length ? items.map((item, i) => rowHTML(framework, group, item, i, readonly)).join('') : '<p class="empty-line">暂无。</p>') +
+      (!readonly && group === 'modules' ? '<button type="button" class="btn btn--text add-row" data-add-module>＋ 添加模块</button>' : '') +
     '</div>' +
   '</details>';
 }
 
-function frameworkBody(data) {
+function repoAnalyzeHTML(data, busy) {
+  const github = data.github;
+  if (!github) return '';
+  return '<div class="repo-analyze">' +
+    '<span class="repo-source mono">代码来自 <a href="' + esc(github.url || '#') + '" target="_blank" rel="noopener">' +
+      esc(github.fullName || '') + ' <span aria-hidden="true">↗</span></a> · 重新分析</span>' +
+    '<button type="button" class="btn btn--text" data-action="analyze-repo"' + (busy ? ' disabled' : '') + '>' +
+      (busy ? '正在分析代码结构…' : 'AI 分析代码结构') + '</button>' +
+  '</div>' +
+  '<p class="repo-analyze-note mono">会覆盖当前模块与架构，任务保留。</p>';
+}
+
+function frameworkBody(data, busy) {
   const framework = data.framework || {};
   const readonly = framework.status === 'confirmed';
   return '<section class="pane framework-pane">' +
+    repoAnalyzeHTML(data, busy) +
     '<div class="frame-sections">' +
       groupHTML(framework, 'modules', '模块', true, readonly) +
       groupHTML(framework, 'tech', '技术', false, readonly) +
@@ -111,11 +126,12 @@ function frameworkBody(data) {
   '</section>';
 }
 
-function emptyBody(data) {
+function emptyBody(data, busy) {
   const framework = data.framework || {};
   const any = ['modules', 'tech', 'interfaces', 'tasks'].some((k) => (framework[k] || []).length);
   const readonly = framework.status === 'confirmed';
   return '<section class="pane empty-pane">' +
+    repoAnalyzeHTML(data, busy) +
     '<div class="pane-actions">' +
       (readonly ? '' : '<button type="button" class="btn btn--primary" data-action="generate">AI 生成框架</button>') +
     '</div>' +
@@ -129,8 +145,9 @@ export function createFrameworkStep(ctx) {
   const any = ['modules', 'tech', 'interfaces', 'tasks'].some((k) => (framework[k] || []).length);
 
   function html() {
-    if (!any) return emptyBody(data);
-    return frameworkBody(data);
+    const busy = Boolean(ctx.job());
+    if (!any) return emptyBody(data, busy);
+    return frameworkBody(data, busy);
   }
 
   function setRowView(row, group, item) {
@@ -176,7 +193,48 @@ export function createFrameworkStep(ctx) {
       }
     });
 
+    const addModule = root.querySelector('[data-add-module]');
+    if (addModule) {
+      addModule.addEventListener('click', () => {
+        const modules = Array.isArray(liveFramework.modules) ? liveFramework.modules : [];
+        let n = modules.length + 1;
+        const ids = new Set(modules.map((m) => m.id));
+        while (ids.has('M' + n)) n += 1;
+        modules.push({ id: 'M' + n, name: '新模块', responsibility: '', outOfScope: [] });
+        liveFramework.modules = modules;
+        ctx.repaint();
+      });
+    }
+    root.querySelectorAll('[data-delete-module]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const row = btn.closest('.frame-row');
+        if (!row) return;
+        const index = Number(row.getAttribute('data-index'));
+        const modules = Array.isArray(liveFramework.modules) ? liveFramework.modules : [];
+        const removed = modules[index];
+        if (!removed) return;
+        liveFramework.modules = modules.filter((_, i) => i !== index);
+        const fallback = liveFramework.modules[0] ? liveFramework.modules[0].id : '';
+        for (const item of (liveFramework.interfaces || [])) {
+          if (item.module === removed.id) item.module = fallback;
+        }
+        for (const task of (liveFramework.tasks || [])) {
+          if (task.module === removed.id) task.module = fallback;
+        }
+        ctx.repaint();
+      });
+    });
+
     const actions = {
+      async 'analyze-repo'() {
+        const result = await ctx.runJob({
+          label: '正在分析代码结构',
+          start: () => api('/api/v2/project/analyze-repo', { method: 'POST', body: { project: ctx.id } }),
+        });
+        if (!result) return;
+        showToast('已更新模块/架构');
+        await ctx.refresh();
+      },
       async generate() {
         const result = await ctx.runJob({
           label: 'AI 正在搭框架',

@@ -67,7 +67,7 @@ test('进度：更新任务状态与阻塞，统计只保留三个数字', async
     tasks: [
       { id: 'T1', title: '周报表单', module: 'M1', status: 'todo' },
       { id: 'T2', title: '汇总页', module: 'M1', status: 'doing' },
-      { id: 'T3', title: '提醒', module: 'M1', status: 'blocked', blocker: '等消息通道' },
+      { id: 'T3', title: '提醒', module: 'M1', status: 'blocked', blocker: '等消息通道', assignee: '小林' },
     ],
   });
   const next = await store.saveTasks(current, [
@@ -81,6 +81,7 @@ test('进度：更新任务状态与阻塞，统计只保留三个数字', async
   assert.equal(payload.stats.doing, 1);
   assert.equal(payload.stats.blocked, 1);
   assert.equal(payload.framework.tasks[2].blocker, '等消息通道');
+  assert.equal(payload.framework.tasks[2].assignee, '小林');
 });
 
 test('想法：创建、保存分析、转入主工作区时带上结论', async () => {

@@ -1,4 +1,5 @@
-// v2 AI：面向不懂工程用户的「想法验证 → 澄清 → 画像 → 框架 → 架构 → 建议」链路。
+// v2 AI：面向不懂工程用户的「想法验证 → 澄清 → 画像 → 框架 → 架构 → 建议」链路，
+// 以及导入已有仓库时的结构分析（analyzeRepository）。
 // 与 v1（规格四关）独立维护：这里不改任何旧函数行为，只复用 client / errors / run。
 // 由 server 的 v2 API 调用；返回严格按约定 schema，失败语义与 v1 一致：
 //   校验不过 → 带具体错误重试一次 → 仍不过抛 AiError(422, detail.errors)。
@@ -14,6 +15,7 @@ import {
   buildValidateIdeaMessages,
   buildArchitectureMessages,
   buildRefineArchitectureMessages,
+  buildAnalyzeRepositoryMessages,
 } from './v2-prompts.mjs';
 
 export const V2_METHODS = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -402,6 +404,110 @@ function normalizeGithub(github) {
   };
 }
 
+// ────────────── 10) 导入仓库结构分析 ──────────────
+
+function cleanRepoPath(path) {
+  return str(path).replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+export function normalizeRepositoryAnalysis(raw) {
+  const body = isObj(raw) && isObj(raw.analysis) ? raw.analysis : raw;
+  const src = isObj(body) ? body : {};
+  const pathList = (v) => arr(v).map(cleanRepoPath).filter(Boolean);
+  return {
+    summary: str(src.summary),
+    modules: arr(src.modules).map((m) => {
+      const o = isObj(m) ? m : {};
+      return {
+        name: str(o.name),
+        responsibility: str(o.responsibility),
+        outOfScope: arr(o.outOfScope).map(str).filter(Boolean),
+        folders: pathList(o.folders),
+      };
+    }),
+    tech: arr(src.tech).map((t) => {
+      const o = isObj(t) ? t : {};
+      return { name: str(o.name), why: str(o.why) };
+    }),
+    layers: arr(src.layers).map((l) => {
+      const o = isObj(l) ? l : {};
+      return {
+        name: str(o.name),
+        responsibility: str(o.responsibility),
+        folders: pathList(o.folders),
+      };
+    }),
+    folders: arr(src.folders).map((f) => {
+      const o = isObj(f) ? f : {};
+      return { path: cleanRepoPath(o.path), purpose: str(o.purpose) };
+    }),
+    decisions: arr(src.decisions).map((d) => {
+      const o = isObj(d) ? d : {};
+      return { question: str(o.question), choice: str(o.choice), why: str(o.why) };
+    }),
+  };
+}
+
+/**
+ * @param raw AI 输出（可包一层 {analysis}）
+ * @param options.treePaths 仓库 tree 的 path 集合（数组或 Set）， folders[].path 必须真实存在
+ */
+export function validateRepositoryAnalysis(raw, options = {}) {
+  const node = normalizeRepositoryAnalysis(raw);
+  const rawPaths = options.treePaths instanceof Set ? options.treePaths : new Set(arr(options.treePaths).map(cleanRepoPath).filter(Boolean));
+  const treePaths = new Set([...rawPaths].map(cleanRepoPath).filter(Boolean));
+  const errors = [];
+
+  if (!node.summary) errors.push('analysis.summary: 不能为空（1~2 句说清这是什么项目）');
+  countRange(errors, 'analysis.modules', node.modules, 3, 10);
+  countRange(errors, 'analysis.tech', node.tech, 1, 5);
+  countRange(errors, 'analysis.layers', node.layers, 2, 6);
+  countRange(errors, 'analysis.folders', node.folders, 4, 15);
+  countRange(errors, 'analysis.decisions', node.decisions, 2, 5);
+
+  node.modules.forEach((module, i) => {
+    const at = 'analysis.modules[' + i + ']';
+    if (!module.name) errors.push(at + '.name: 不能为空');
+    if (!module.responsibility) errors.push(at + '.responsibility: 不能为空');
+  });
+
+  node.tech.forEach((item, i) => {
+    const at = 'analysis.tech[' + i + ']';
+    if (!item.name) errors.push(at + '.name: 不能为空');
+    if (!item.why) errors.push(at + '.why: 不能为空（说明它在项目里的作用）');
+  });
+
+  node.layers.forEach((layer, i) => {
+    const at = 'analysis.layers[' + i + ']';
+    if (!layer.name) errors.push(at + '.name: 不能为空');
+    if (!layer.responsibility) errors.push(at + '.responsibility: 不能为空');
+  });
+
+  const seenPaths = new Set();
+  node.folders.forEach((folder, i) => {
+    const at = 'analysis.folders[' + i + ']';
+    if (!folder.path) {
+      errors.push(at + '.path: 不能为空');
+    } else {
+      if (seenPaths.has(folder.path)) errors.push(at + '.path: 重复（' + folder.path + '）');
+      seenPaths.add(folder.path);
+      if (treePaths.size > 0 && !treePaths.has(folder.path)) {
+        errors.push(at + '.path: 不在仓库 tree 中（' + folder.path + '），只能从给定路径里选');
+      }
+    }
+    if (!folder.purpose) errors.push(at + '.purpose: 不能为空');
+  });
+
+  node.decisions.forEach((decision, i) => {
+    const at = 'analysis.decisions[' + i + ']';
+    if (!decision.question) errors.push(at + '.question: 不能为空');
+    if (!decision.choice) errors.push(at + '.choice: 不能为空');
+    if (!decision.why) errors.push(at + '.why: 不能为空（说明取舍与边界）');
+  });
+
+  return { node, errors: dedupe(errors) };
+}
+
 // ────────────── 输入守卫 ──────────────
 
 function requireIdea(idea, caller) {
@@ -555,4 +661,33 @@ export async function refineArchitecture(input = {}) {
     validate: (raw) => validateArchitecture(raw),
   });
   return { architecture: value };
+}
+// ────────────── 11) 导入仓库：结构分析 ──────────────
+
+export async function analyzeRepository(input = {}) {
+  const src = isObj(input) ? input : {};
+  const tree = arr(src.tree)
+    .map((item) => {
+      const o = isObj(item) ? item : {};
+      return { path: cleanRepoPath(o.path), type: o.type === 'tree' ? 'tree' : 'blob' };
+    })
+    .filter((item) => item.path);
+  if (tree.length === 0) {
+    throw new AiError(400, 'analyzeRepository 需要非空的 tree（仓库目录/文件列表）', {
+      code: 'AI_REPO_TREE_REQUIRED',
+      field: 'tree',
+    });
+  }
+  const repo = str(src.repo);
+  const readme = typeof src.readme === 'string' ? src.readme : '';
+  const languages = isObj(src.languages) ? src.languages : {};
+  const existing = isObj(src.existing) ? src.existing : { modules: [], interfaces: [], tasks: [] };
+  const treePaths = tree.map((item) => item.path);
+
+  const { value } = await generateValidated({
+    stage: 'v2:analyzeRepository',
+    messages: buildAnalyzeRepositoryMessages({ repo, tree, readme, languages, existing }),
+    validate: (raw) => validateRepositoryAnalysis(raw, { treePaths }),
+  });
+  return { analysis: value };
 }

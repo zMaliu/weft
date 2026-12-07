@@ -1,4 +1,4 @@
-// v2 AI 提示词：想法验证 / 澄清追问 / 需求画像 / 初步框架 / 框架精修 / 代码架构 / 架构精修 / 进度建议。
+// v2 AI 提示词：想法验证 / 澄清追问 / 需求画像 / 初步框架 / 框架精修 / 代码架构 / 架构精修 / 进度建议 / 仓库结构分析。
 // 与 v1 分开维护：这里面向不懂工程的用户，问题与建议必须是产品语言。
 
 const COMMON = [
@@ -304,3 +304,98 @@ export function buildRefineArchitectureMessages({ idea, summary, framework, arch
   ];
 }
 
+
+// ────────────── v1.1：导入仓库结构分析 ──────────────
+
+const REPOSITORY_SYSTEM = [
+  COMMON,
+  '',
+  '本轮任务：分析一个已有的代码仓库（看目录树、README、主要语言、当前项目已有内容），给出模块划分、技术栈、架构分层、目录骨架与架构决策。',
+  '',
+  '硬性要求：',
+  '- 全部用中文、产品语言；summary 1~2 句说清「这是什么项目、代码结构有什么特点」。',
+  '- modules 3~10 个：按业务/目录边界拆，不要按单个文件拆；name 尽量沿用「已有内容」里的同义模块名，不要完全推翻；responsibility 一句话；outOfScope 1~3 条「这块不做什么」；folders 从真实目录里挑。',
+  '- tech 1~5 个：根据主要语言与 README 推断技术栈；name 是技术/平台名，why 一句话说明它在项目里的作用（不确定就写保守推断，不要编造）。',
+  '- layers 2~6 层：入口 / 业务 / 数据 / 集成 等职责分层；每层 name、responsibility 非空，folders 填真实目录。',
+  '- folders 4~15 条：path 必须从下面 tree 的路径里原样选（优先 [D] 目录），不能编造不存在的目录；purpose 一句话。',
+  '- decisions 2~5 条：{ question, choice, why }，说明为什么这样划分（边界、取舍、后续怎么扩展），不要复述目录。',
+  '- README 为空或仓库很小时要保守：宁可少拆、少下结论，也不要把推测写成事实。',
+  '- 只输出结构分析，不要生成代码、不要写文件内容。',
+  '',
+  '只输出下面结构的 JSON：',
+  '{',
+  '  "analysis": {',
+  '    "summary": "1~2 句：这是什么项目、结构特点",',
+  '    "modules": [{ "name": "模块名", "responsibility": "职责", "outOfScope": ["不做什么"], "folders": ["src/modules/order"] }],',
+  '    "tech": [{ "name": "技术名", "why": "在项目里的作用" }],',
+  '    "layers": [{ "name": "业务层", "responsibility": "职责", "folders": ["src/modules"] }],',
+  '    "folders": [{ "path": "src/modules/order", "purpose": "订单业务" }],',
+  '    "decisions": [{ "question": "为什么这样分？", "choice": "按业务模块分目录", "why": "边界清晰，方便分工" }]',
+  '  }',
+  '}',
+].join('\n');
+
+function cleanTreePath(path) {
+  return String(path == null ? '' : path).trim().replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+function formatTree(tree, limit = 400) {
+  const entries = Array.isArray(tree) ? tree : [];
+  const lines = [];
+  for (const item of entries.slice(0, limit)) {
+    const path = cleanTreePath(item && item.path);
+    if (!path) continue;
+    lines.push((item && item.type === 'tree' ? '[D] ' : '[F] ') + path);
+  }
+  if (entries.length > limit) lines.push('（tree 共 ' + entries.length + ' 条，仅展示前 ' + limit + ' 条）');
+  return lines.join('\n') || '（未提供 tree）';
+}
+
+function formatLanguages(languages) {
+  const src = languages && typeof languages === 'object' ? languages : {};
+  const entries = Object.entries(src)
+    .filter((pair) => Number(pair[1]) > 0)
+    .sort((a, b) => Number(b[1]) - Number(a[1]))
+    .slice(0, 10)
+    .map((pair) => pair[0] + ': ' + pair[1]);
+  return entries.length ? entries.join('、') : '（未提供）';
+}
+
+function formatExisting(existing) {
+  const src = existing && typeof existing === 'object' ? existing : {};
+  const names = (list) => (Array.isArray(list) ? list : []).slice(0, 20).map((item) => {
+    if (typeof item === 'string') return item.trim();
+    if (item && typeof item === 'object') return String(item.name || item.title || item.id || '').trim();
+    return '';
+  }).filter(Boolean);
+  const modules = names(src.modules);
+  const interfaces = names(src.interfaces);
+  const tasks = names(src.tasks);
+  if (!modules.length && !interfaces.length && !tasks.length) return '（无，首次分析）';
+  const lines = [];
+  if (modules.length) lines.push('已有模块：' + modules.join('、'));
+  if (interfaces.length) lines.push('已有接口：' + interfaces.join('、'));
+  if (tasks.length) lines.push('已有任务：' + tasks.join('、'));
+  return lines.join('\n');
+}
+
+function truncateReadme(readme) {
+  const text = typeof readme === 'string' ? readme.trim() : '';
+  if (!text) return '（README 为空）';
+  return text.length > 6000 ? text.slice(0, 6000) + '\n（README 已截断）' : text;
+}
+
+export function buildAnalyzeRepositoryMessages({ repo, tree, readme, languages, existing }) {
+  const parts = [];
+  const repoName = typeof repo === 'string' ? repo.trim() : '';
+  parts.push('仓库：' + (repoName || '（未提供，可能是本地导入）'));
+  parts.push('主要语言：' + formatLanguages(languages));
+  parts.push('目录与文件（[D]=目录，[F]=文件，共 ' + (Array.isArray(tree) ? tree.length : 0) + ' 条）：\n' + formatTree(tree));
+  parts.push('README：\n' + truncateReadme(readme));
+  parts.push('当前项目已有内容（尽量沿用同义模块名，不要完全推翻）：\n' + formatExisting(existing));
+  parts.push('请分析这个仓库，输出 analysis JSON。');
+  return [
+    { role: 'system', content: REPOSITORY_SYSTEM },
+    { role: 'user', content: parts.join('\n\n') },
+  ];
+}

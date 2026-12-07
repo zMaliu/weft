@@ -131,3 +131,9 @@ test('v5 想法验证：创建 → 未分析不能转入；设置默认未连接
   const gh = await post('/api/v2/project/github/create', { project: 'p_00000000' });
   assert.equal(gh.status, 404);
 });
+
+test('v5 代码分析：没有关联 GitHub 的项目返回 400', async () => {
+  const created = await post('/api/v2/projects', { idea: '一个没有 GitHub 关联的测试项目想法' });
+  const res = await post('/api/v2/project/analyze-repo', { project: created.body.project.id });
+  assert.equal(res.status, 400);
+});

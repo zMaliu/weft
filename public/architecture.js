@@ -53,7 +53,8 @@ function rowHTML(group, item, index, readonly) {
       '<span class="frame-name">' + esc(name) + '</span>' +
       '<span class="frame-desc">' + esc(desc) + '</span>' +
       (tags ? '<span class="mini-tags">' + tags + '</span>' : '') +
-      (readonly ? '' : '<button type="button" class="btn btn--text" data-edit>编辑</button>') +
+      (readonly ? '' : '<button type="button" class="btn btn--text" data-edit>编辑</button>' +
+        '<button type="button" class="btn btn--text btn--danger" data-delete-row>删除</button>') +
     '</div>' +
     (readonly ? '' : form) +
   '</div>';
@@ -65,6 +66,7 @@ function groupHTML(arch, group, title, open, readonly) {
     '<summary><span class="frame-group-title">' + title + '</span><span class="frame-group-count mono">' + items.length + '</span></summary>' +
     '<div class="frame-list">' +
       (items.length ? items.map((item, i) => rowHTML(group, item, i, readonly)).join('') : '<p class="empty-line">暂无。</p>') +
+      (readonly ? '' : '<button type="button" class="btn btn--text add-row" data-add-row="' + group + '">＋ 添加一行</button>') +
     '</div>' +
   '</details>';
 }
@@ -143,6 +145,35 @@ export function createArchitectureStep(ctx) {
           if (desc) desc.textContent = text.desc;
         });
       }
+    });
+
+    root.querySelectorAll('[data-add-row]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const group = btn.getAttribute('data-add-row');
+        if (group === 'layers') {
+          live.layers = layerRows(live);
+          live.layers.push({ name: '新分层', responsibility: '', folders: [] });
+        } else if (group === 'folders') {
+          live.folders = folderRows(live);
+          live.folders.push({ path: 'src/new', purpose: '' });
+        } else {
+          live.decisions = decisionRows(live);
+          live.decisions.push({ question: '', choice: '', why: '' });
+        }
+        ctx.repaint();
+      });
+    });
+    root.querySelectorAll('[data-delete-row]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const row = btn.closest('.frame-row');
+        if (!row) return;
+        const group = row.getAttribute('data-group');
+        const index = Number(row.getAttribute('data-index'));
+        if (group === 'layers') live.layers = layerRows(live).filter((_, i) => i !== index);
+        else if (group === 'folders') live.folders = folderRows(live).filter((_, i) => i !== index);
+        else live.decisions = decisionRows(live).filter((_, i) => i !== index);
+        ctx.repaint();
+      });
     });
 
     async function generate() {

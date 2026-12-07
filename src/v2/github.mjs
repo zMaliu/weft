@@ -177,6 +177,29 @@ export async function listIssues(fullName) {
     }));
 }
 
+export async function getRepoTree(fullName, branch = 'main') {
+  const token = await githubToken();
+  if (!token) throw githubError(400, '还没有连接 GitHub');
+  const tree = await ghFetch('/repos/' + fullName + '/git/trees/' + encodeURIComponent(branch) + '?recursive=1', { token });
+  const skip = /(^|\/)(node_modules|dist|build|vendor|\.next|coverage|\.git)(\/|$)/i;
+  return (Array.isArray(tree.tree) ? tree.tree : [])
+    .filter((x) => (x.type === 'blob' || x.type === 'tree') && !skip.test(x.path))
+    .map((x) => ({ path: x.path, type: x.type }))
+    .slice(0, 400);
+}
+
+export async function getReadme(fullName) {
+  const token = await githubToken();
+  if (!token) throw githubError(400, '还没有连接 GitHub');
+  try {
+    const readme = await ghFetch('/repos/' + fullName + '/readme', { token });
+    const raw = readme && readme.content ? Buffer.from(readme.content, 'base64').toString('utf8') : '';
+    return raw.slice(0, 6000);
+  } catch {
+    return '';
+  }
+}
+
 export async function createIssue(fullName, { title, body = '' }) {
   const token = await githubToken();
   if (!token) throw githubError(400, '还没有连接 GitHub');
