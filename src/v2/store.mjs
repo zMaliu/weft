@@ -1,0 +1,605 @@
+// Loom v4 工作区：一个项目 = 澄清（clarify）→ 框架（framework）→ 进度（progress）。
+// 只保留一份当前数据 + 一份草稿状态；AI 只写草稿，人确认后才进入下一步。
+// 存储：data/v2/projects/<id>.json。
+
+import { readFile, writeFile, readdir, mkdir, unlink } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomBytes } from 'node:crypto';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const APP = join(HERE, '..', '..');
+export const V2_DIR = process.env.LOOM_V2_DATA_DIR || join(APP, 'data/v2/projects');
+export const IDEA_DIR = process.env.LOOM_V2_IDEA_DIR || join(APP, 'data/v2/ideas');
+const STEPS = ['clarify', 'framework', 'architecture', 'progress'];
+
+const SAFE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const nowIso = () => new Date().toISOString();
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const arr = (x) => (Array.isArray(x) ? x : []);
+const str = (x) => (typeof x === 'string' ? x.trim() : '');
+
+export function v2Error(status, message, detail) {
+  const err = new Error(message);
+  err.status = status;
+  if (detail) err.detail = detail;
+  return err;
+}
+
+export function emptyProjectDoc({ idea, name }) {
+  const at = nowIso();
+  const id = 'p_' + randomBytes(4).toString('hex');
+  const text = str(idea);
+  return {
+    schemaVersion: 1,
+    project: {
+      id,
+      name: str(name) || text.slice(0, 14) || '未命名项目',
+      idea: text,
+      createdAt: at,
+      updatedAt: at,
+      step: 'clarify',
+      origin: { kind: 'direct' },
+    },
+    clarify: {
+      round: 1,
+      questions: [],
+      qa: [],
+      summary: null,
+      status: 'asking',
+    },
+    framework: {
+      modules: [],
+      tech: [],
+      interfaces: [],
+      tasks: [],
+      status: 'empty',
+    },
+    architecture: {
+      layers: [],
+      folders: [],
+      decisions: [],
+      status: 'empty',
+    },
+    github: null,
+    progress: {
+      decisions: [],
+      advice: null,
+    },
+  };
+}
+
+function normalizeDoc(raw) {
+  if (!raw || typeof raw !== 'object' || !raw.project || !raw.project.id) {
+    throw v2Error(422, '项目数据不完整');
+  }
+  const doc = {
+    schemaVersion: 1,
+    project: {
+      id: raw.project.id,
+      name: str(raw.project.name) || '未命名项目',
+      idea: str(raw.project.idea),
+      createdAt: raw.project.createdAt || nowIso(),
+      updatedAt: raw.project.updatedAt || nowIso(),
+      step: STEPS.includes(raw.project.step) ? raw.project.step : 'clarify',
+      origin: raw.project.origin && typeof raw.project.origin === 'object'
+        ? {
+            kind: ['idea', 'github'].includes(raw.project.origin.kind) ? raw.project.origin.kind : 'direct',
+            ideaId: str(raw.project.origin.ideaId) || undefined,
+            repo: str(raw.project.origin.repo) || undefined,
+          }
+        : { kind: 'direct' },
+    },
+    clarify: {
+      round: Number(raw.clarify?.round) || 1,
+      questions: arr(raw.clarify?.questions).map((q, i) => ({
+        id: str(q.id) || 'Q' + (i + 1),
+        q: str(q.q),
+        why: str(q.why),
+        options: arr(q.options).map(str).filter(Boolean),
+        answer: str(q.answer),
+      })),
+      qa: arr(raw.clarify?.qa).map((x) => ({ q: str(x.q), a: str(x.a) })).filter((x) => x.q && x.a),
+      summary: raw.clarify?.summary ? normalizeSummary(raw.clarify.summary) : null,
+      status: ['asking', 'ready', 'confirmed'].includes(raw.clarify?.status) ? raw.clarify.status : 'asking',
+    },
+    framework: normalizeFramework(raw.framework || {}),
+    architecture: normalizeArchitecture(raw.architecture || {}),
+    github: normalizeGithub(raw.github),
+    progress: {
+      decisions: arr(raw.progress?.decisions).map((d) => ({ at: d.at || nowIso(), text: str(d.text) })).filter((d) => d.text),
+      advice: raw.progress?.advice || null,
+    },
+  };
+  return doc;
+}
+
+function normalizeSummary(raw) {
+  return {
+    users: str(raw.users),
+    goal: str(raw.goal),
+    inScope: arr(raw.inScope).map(str).filter(Boolean),
+    outOfScope: arr(raw.outOfScope).map(str).filter(Boolean),
+    constraints: arr(raw.constraints).map(str).filter(Boolean),
+    success: arr(raw.success).map(str).filter(Boolean),
+  };
+}
+
+function normalizeFramework(raw) {
+  const modules = arr(raw.modules).map((m, i) => ({
+    id: str(m.id) || 'M' + (i + 1),
+    name: str(m.name) || '未命名模块',
+    responsibility: str(m.responsibility),
+    outOfScope: arr(m.outOfScope).map(str).filter(Boolean),
+  }));
+  const moduleIds = new Set(modules.map((m) => m.id));
+  const tech = arr(raw.tech).map((t) => ({ name: str(t.name) || '未命名技术', why: str(t.why) }));
+  const interfaces = arr(raw.interfaces).map((it, i) => ({
+    id: str(it.id) || 'I' + (i + 1),
+    module: moduleIds.has(str(it.module)) ? str(it.module) : (modules[0]?.id || ''),
+    name: str(it.name) || '未命名接口',
+    method: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(str(it.method).toUpperCase()) ? str(it.method).toUpperCase() : 'GET',
+    path: str(it.path).startsWith('/') ? str(it.path) : '/' + str(it.path),
+    request: str(it.request),
+    response: str(it.response),
+  }));
+  const taskStates = ['todo', 'doing', 'blocked', 'done'];
+  const tasks = arr(raw.tasks).map((t, i) => ({
+    id: str(t.id) || 'T' + (i + 1),
+    module: moduleIds.has(str(t.module)) ? str(t.module) : (modules[0]?.id || ''),
+    title: str(t.title) || '未命名任务',
+    estimate: [1, 2, 3, 5, 8].includes(Number(t.estimate)) ? Number(t.estimate) : 3,
+    status: taskStates.includes(str(t.status)) ? str(t.status) : 'todo',
+    blocker: str(t.blocker),
+    note: str(t.note),
+    issue: Number(t.issue) || 0,
+  }));
+  return {
+    modules,
+    tech,
+    interfaces,
+    tasks,
+    status: raw.status === 'confirmed' ? 'confirmed' : (modules.length || tech.length || interfaces.length || tasks.length ? 'draft' : 'empty'),
+  };
+}
+
+function normalizeArchitecture(raw) {
+  const layers = arr(raw.layers).map((l) => ({
+    name: str(l.name) || '未命名分层',
+    responsibility: str(l.responsibility),
+    folders: arr(l.folders).map(str).filter(Boolean),
+  }));
+  const folders = arr(raw.folders).map((f) => ({
+    path: str(f.path).replace(/^\/+/, ''),
+    purpose: str(f.purpose),
+  })).filter((f) => f.path);
+  const decisions = arr(raw.decisions).map((d) => ({
+    question: str(d.question),
+    choice: str(d.choice),
+    why: str(d.why),
+  })).filter((d) => d.question && d.choice);
+  const hasContent = layers.length || folders.length || decisions.length;
+  return {
+    layers,
+    folders,
+    decisions,
+    status: raw.status === 'confirmed' ? 'confirmed' : (hasContent ? 'draft' : 'empty'),
+  };
+}
+
+function normalizeGithub(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const owner = str(raw.owner);
+  const repo = str(raw.repo);
+  if (!owner || !repo) return null;
+  return {
+    owner,
+    repo,
+    fullName: owner + '/' + repo,
+    url: str(raw.url) || 'https://github.com/' + owner + '/' + repo,
+    private: raw.private !== false,
+    defaultBranch: str(raw.defaultBranch) || 'main',
+    createdAt: raw.createdAt || nowIso(),
+    syncedAt: raw.syncedAt || null,
+    lastAttemptAt: raw.lastAttemptAt || null,
+    syncError: str(raw.syncError) || null,
+    repoMissing: Boolean(raw.repoMissing),
+    missingSince: raw.missingSince || null,
+    webhookId: Number(raw.webhookId) || 0,
+    webhookUrl: str(raw.webhookUrl) || null,
+    webhookError: str(raw.webhookError) || null,
+    branches: arr(raw.branches).slice(0, 20).map((b) => ({
+      name: str(b.name),
+      sha: str(b.sha).slice(0, 7),
+      message: str(b.message).split('\n')[0],
+      author: str(b.author),
+      date: str(b.date),
+      url: str(b.url),
+    })).filter((b) => b.name),
+    commits: arr(raw.commits).slice(0, 10).map((c) => ({
+      sha: str(c.sha).slice(0, 7),
+      message: str(c.message).split('\n')[0],
+      author: str(c.author),
+      date: str(c.date),
+      url: str(c.url),
+    })),
+    pulls: arr(raw.pulls).slice(0, 10).map((p) => ({
+      number: Number(p.number) || 0,
+      title: str(p.title),
+      state: str(p.state) || 'open',
+      url: str(p.url),
+      user: str(p.user),
+    })),
+  };
+}
+
+export function projectPayload(doc) {
+  const tasks = doc.framework.tasks || [];
+  return {
+    project: clone(doc.project),
+    clarify: clone(doc.clarify),
+    framework: clone(doc.framework),
+    architecture: clone(doc.architecture),
+    github: clone(doc.github),
+    progress: clone(doc.progress),
+    stats: {
+      modules: doc.framework.modules.length,
+      tasks: tasks.length,
+      doing: tasks.filter((t) => t.status === 'doing').length,
+      blocked: tasks.filter((t) => t.status === 'blocked').length,
+      done: tasks.filter((t) => t.status === 'done').length,
+    },
+  };
+}
+
+function pathFor(id) {
+  if (typeof id !== 'string' || !SAFE_ID.test(id)) throw v2Error(400, '非法项目 ID：' + id);
+  return join(V2_DIR, id + '.json');
+}
+
+export async function readProject(id) {
+  try {
+    return normalizeDoc(JSON.parse(await readFile(pathFor(id), 'utf8')));
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+export async function saveProject(doc) {
+  await mkdir(V2_DIR, { recursive: true });
+  const next = normalizeDoc(doc);
+  next.project.updatedAt = nowIso();
+  const path = pathFor(next.project.id);
+  const tmp = path + '.tmp-' + process.pid;
+  await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
+  const { rename } = await import('node:fs/promises');
+  await rename(tmp, path);
+  return next;
+}
+
+export async function deleteProject(id) {
+  try {
+    await unlink(pathFor(id));
+    return true;
+  } catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+export async function listGithubProjectDocs() {
+  let names = [];
+  try {
+    names = (await readdir(V2_DIR)).filter((n) => n.endsWith('.json'));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    try {
+      const doc = normalizeDoc(JSON.parse(await readFile(join(V2_DIR, name), 'utf8')));
+      if (doc.github) out.push(doc);
+    } catch {
+      /* 跳过坏文件 */
+    }
+  }
+  return out;
+}
+
+export async function findProjectByGithub(fullName) {
+  const target = str(fullName).toLowerCase();
+  if (!target) return null;
+  let names = [];
+  try {
+    names = (await readdir(V2_DIR)).filter((n) => n.endsWith('.json'));
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    try {
+      const doc = normalizeDoc(JSON.parse(await readFile(join(V2_DIR, name), 'utf8')));
+      if (doc.github && String(doc.github.fullName).toLowerCase() === target) return doc;
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+export async function createProjectFromGithub(meta) {
+  const fullName = str(meta.fullName);
+  if (!fullName.includes('/')) throw v2Error(400, '仓库格式应为 owner/repo');
+  const [owner, repo] = fullName.split('/');
+  const description = str(meta.description);
+  const idea = description && description.length >= 6 ? description : 'GitHub 仓库 ' + fullName;
+  const doc = await createProject({
+    idea,
+    name: fullName,
+    origin: { kind: 'github', repo: fullName },
+    step: 'progress',
+  });
+  doc.clarify.summary = { users: '', goal: description, inScope: [], outOfScope: [], constraints: [], success: [] };
+  doc.clarify.status = 'confirmed';
+  const languages = meta.languages && typeof meta.languages === 'object' ? meta.languages : {};
+  doc.framework.tech = Object.entries(languages)
+    .sort((a, b) => Number(b[1]) - Number(a[1]))
+    .slice(0, 4)
+    .map(([name]) => ({ name, why: 'GitHub 语言统计' }));
+  doc.framework.status = doc.framework.tech.length ? 'draft' : 'empty';
+  doc.architecture.folders = (meta.folders || []).slice(0, 12).map((path) => ({ path, purpose: '' }));
+  doc.architecture.status = doc.architecture.folders.length ? 'draft' : 'empty';
+  doc.github = normalizeGithub({
+    owner,
+    repo,
+    url: meta.url,
+    private: meta.private,
+    defaultBranch: meta.defaultBranch,
+    createdAt: meta.createdAt,
+    description,
+    commits: meta.commits || [],
+    pulls: meta.pulls || [],
+    syncedAt: meta.syncedAt || nowIso(),
+  });
+  return saveProject(doc);
+}
+
+export async function createProject({ idea, name, origin, summary, step }) {
+  const text = str(idea);
+  if (text.length < 6) throw v2Error(400, '请用一句话说清想法（至少 6 个字）');
+  const doc = emptyProjectDoc({ idea: text, name });
+  if (origin && ['idea', 'github'].includes(origin.kind)) {
+    doc.project.origin = {
+      kind: origin.kind,
+      ideaId: str(origin.ideaId) || undefined,
+      repo: str(origin.repo) || undefined,
+    };
+  }
+  if (summary) {
+    doc.clarify.summary = normalizeSummary(summary);
+    doc.clarify.status = 'confirmed';
+  }
+  if (step && STEPS.includes(step)) doc.project.step = step;
+  return saveProject(doc);
+}
+
+export async function createProjectFromIdea(ideaDoc) {
+  const analysis = ideaDoc.analysis || {};
+  const summary = {
+    users: str(analysis.targetUsers),
+    goal: str(analysis.summary),
+    inScope: arr(analysis.suggestedScope),
+    outOfScope: arr(analysis.notNow),
+    constraints: [],
+    success: arr(analysis.successSignals),
+  };
+  const doc = await createProject({
+    idea: ideaDoc.idea,
+    name: ideaDoc.name,
+    origin: { kind: 'idea', ideaId: ideaDoc.id },
+    summary,
+    step: 'framework',
+  });
+  return doc;
+}
+
+export async function saveArchitecture(doc, architecture) {
+  doc.architecture = normalizeArchitecture(architecture);
+  return saveProject(doc);
+}
+
+export async function saveGithub(doc, github) {
+  doc.github = normalizeGithub(github);
+  return saveProject(doc);
+}
+
+export async function listProjects() {
+  let names = [];
+  try {
+    names = (await readdir(V2_DIR)).filter((n) => n.endsWith('.json'));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    try {
+      const doc = normalizeDoc(JSON.parse(await readFile(join(V2_DIR, name), 'utf8')));
+      out.push({
+        id: doc.project.id,
+        name: doc.project.name,
+        idea: doc.project.idea,
+        step: doc.project.step,
+        updatedAt: doc.project.updatedAt,
+        github: doc.github ? {
+          fullName: doc.github.fullName,
+          syncedAt: doc.github.syncedAt,
+          syncError: doc.github.syncError,
+          webhookId: doc.github.webhookId,
+          lastCommit: doc.github.commits[0] || null,
+          branchCount: (doc.github.branches || []).length,
+          latestBranch: (doc.github.branches || [])[0] || null,
+        } : null,
+      });
+    } catch {
+      /* 跳过坏文件 */
+    }
+  }
+  out.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  return out;
+}
+
+export async function saveClarify(doc, patch) {
+  if (!patch || typeof patch !== 'object') throw v2Error(400, '澄清数据格式错误');
+  if (Array.isArray(patch.questions)) {
+    doc.clarify.questions = arr(patch.questions).map((q, i) => ({
+      id: str(q.id) || 'Q' + (i + 1),
+      q: str(q.q),
+      why: str(q.why),
+      options: arr(q.options).map(str).filter(Boolean),
+      answer: str(q.answer),
+    })).filter((q) => q.q);
+  }
+  if (patch.summary) doc.clarify.summary = normalizeSummary(patch.summary);
+  if (patch.status) doc.clarify.status = patch.status;
+  if (patch.round) doc.clarify.round = Number(patch.round) || doc.clarify.round;
+  return saveProject(doc);
+}
+
+export async function saveAnswers(doc, answers) {
+  const list = arr(answers).map((a) => ({ id: str(a.id), answer: str(a.answer) }));
+  const byId = new Map(list.map((a) => [a.id, a.answer]));
+  for (const q of doc.clarify.questions) {
+    if (byId.has(q.id)) q.answer = byId.get(q.id);
+  }
+  const answered = doc.clarify.questions.filter((q) => q.answer);
+  for (const q of answered) {
+    if (!doc.clarify.qa.some((x) => x.q === q.q)) doc.clarify.qa.push({ q: q.q, a: q.answer });
+  }
+  doc.clarify.status = 'asking';
+  return saveProject(doc);
+}
+
+export async function saveFramework(doc, framework) {
+  doc.framework = normalizeFramework(framework);
+  return saveProject(doc);
+}
+
+export async function saveTasks(doc, tasks) {
+  doc.framework = normalizeFramework({ ...doc.framework, tasks });
+  return saveProject(doc);
+}
+
+export async function setStep(doc, step) {
+  if (!STEPS.includes(step)) throw v2Error(400, '未知步骤：' + step);
+  doc.project.step = step;
+  return saveProject(doc);
+}
+
+
+// ────────────── 想法验证区（idea） ──────────────
+const IDEA_SAFE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+
+function normalizeIdea(raw) {
+  if (!raw || typeof raw !== 'object' || !raw.id) throw v2Error(422, '想法数据不完整');
+  return {
+    id: raw.id,
+    idea: str(raw.idea),
+    name: str(raw.name) || str(raw.idea).slice(0, 14) || '未命名想法',
+    status: ['draft', 'analyzed', 'transferred'].includes(raw.status) ? raw.status : 'draft',
+    analysis: raw.analysis && typeof raw.analysis === 'object' ? raw.analysis : null,
+    projectId: str(raw.projectId) || null,
+    createdAt: raw.createdAt || nowIso(),
+    updatedAt: raw.updatedAt || nowIso(),
+  };
+}
+
+export function emptyIdeaDoc({ idea, name }) {
+  const at = nowIso();
+  const text = str(idea);
+  return {
+    id: 'i_' + randomBytes(4).toString('hex'),
+    idea: text,
+    name: str(name) || text.slice(0, 14) || '未命名想法',
+    status: 'draft',
+    analysis: null,
+    projectId: null,
+    createdAt: at,
+    updatedAt: at,
+  };
+}
+
+function ideaPathFor(id) {
+  if (typeof id !== 'string' || !IDEA_SAFE.test(id)) throw v2Error(400, '非法想法 ID：' + id);
+  return join(IDEA_DIR, id + '.json');
+}
+
+export async function createIdea({ idea, name }) {
+  const text = str(idea);
+  if (text.length < 6) throw v2Error(400, '请用一句话说清想法（至少 6 个字）');
+  return saveIdea(emptyIdeaDoc({ idea: text, name }));
+}
+
+export async function readIdea(id) {
+  try {
+    return normalizeIdea(JSON.parse(await readFile(ideaPathFor(id), 'utf8')));
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+export async function saveIdea(doc) {
+  await mkdir(IDEA_DIR, { recursive: true });
+  const next = normalizeIdea(doc);
+  next.updatedAt = nowIso();
+  const path = ideaPathFor(next.id);
+  const tmp = path + '.tmp-' + process.pid;
+  await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
+  const { rename } = await import('node:fs/promises');
+  await rename(tmp, path);
+  return next;
+}
+
+export async function listIdeas() {
+  let names = [];
+  try {
+    names = (await readdir(IDEA_DIR)).filter((n) => n.endsWith('.json'));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    try {
+      const doc = normalizeIdea(JSON.parse(await readFile(join(IDEA_DIR, name), 'utf8')));
+      out.push({
+        id: doc.id,
+        idea: doc.idea,
+        name: doc.name,
+        status: doc.status,
+        verdict: doc.analysis && doc.analysis.verdict ? doc.analysis.verdict : null,
+        projectId: doc.projectId,
+        updatedAt: doc.updatedAt,
+      });
+    } catch {
+      /* 跳过坏文件 */
+    }
+  }
+  out.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  return out;
+}
+
+export async function saveIdeaAnalysis(id, analysis) {
+  const doc = await readIdea(id);
+  if (!doc) throw v2Error(404, '想法不存在：' + id);
+  doc.analysis = analysis;
+  doc.status = 'analyzed';
+  return saveIdea(doc);
+}
+
+export async function markIdeaTransferred(id, projectId) {
+  const doc = await readIdea(id);
+  if (!doc) throw v2Error(404, '想法不存在：' + id);
+  doc.status = 'transferred';
+  doc.projectId = projectId;
+  return saveIdea(doc);
+}

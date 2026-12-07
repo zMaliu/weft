@@ -1,0 +1,1631 @@
+{
+  "schemaVersion": 1,
+  "project": {
+    "id": "prj_linli",
+    "name": "邻里团购",
+    "owner": "m_laozhou",
+    "repo": "github.com/laozhou/linli-group-buy",
+    "branch": "main",
+    "release": "v0.1.0",
+    "generatedAt": "2026-12-04T09:30:00+08:00",
+    "note": "本种子数据是一份真实的规格快照：四关各自的产物 + 事件流。没有它，平台只是空壳；有了它，每一关的判据都能被机器算出来。"
+  },
+  "node1": {
+    "idea": "想做一个小区邻里团购的小程序：团长发一个团，邻居下单，到店自提。",
+    "clarifications": [
+      {
+        "id": "Q1",
+        "q": "这个产品给谁用？",
+        "a": "小区居民下单，团长是社区店主（一个人管一个小区）",
+        "answered": true
+      },
+      {
+        "id": "Q2",
+        "q": "一次团购大概多少人参与？",
+        "a": "20–100 份",
+        "answered": true
+      },
+      {
+        "id": "Q3",
+        "q": "需要支持多个团长/多个小区吗（多租户）？",
+        "a": "v0.1 只支持单团长，但表结构要考虑以后能扩",
+        "answered": true
+      },
+      {
+        "id": "Q4",
+        "q": "谁来发货？要不要物流？",
+        "a": "不发货。到店自提，团长核销",
+        "answered": true
+      },
+      {
+        "id": "Q5",
+        "q": "需要在线支付吗？",
+        "a": "需要，微信支付",
+        "answered": true
+      },
+      {
+        "id": "Q6",
+        "q": "需要退款功能吗？",
+        "a": "v0.1 不做线上退款，团长私下退",
+        "answered": true
+      },
+      {
+        "id": "Q7",
+        "q": "有没有合规要求（食品经营许可、发票、数据留存）？",
+        "a": "",
+        "answered": false
+      },
+      {
+        "id": "Q8",
+        "q": "库存怎么定义？",
+        "a": "团长按「份」设置一个总量，售完即止，不做 SKU 规格",
+        "answered": true
+      },
+      {
+        "id": "Q9",
+        "q": "要不要消息通知？",
+        "a": "要，但可以放到 v0.2。v0.1 用小程序页面提示就够",
+        "answered": true
+      },
+      {
+        "id": "Q10",
+        "q": "部署形态？",
+        "a": "微信小程序 + 云托管，单区域",
+        "answered": true
+      },
+      {
+        "id": "Q11",
+        "q": "预期峰值并发？",
+        "a": "单个团峰值 50 单/分钟，截单前 5 分钟是尖峰",
+        "answered": true
+      },
+      {
+        "id": "Q12",
+        "q": "预算和时间？",
+        "a": "两周上线，只有我一个人全职，前端有位朋友帮忙",
+        "answered": true
+      },
+      {
+        "id": "Q13",
+        "q": "需要管理员后台吗（开团、改库存、看订单）？",
+        "a": "",
+        "answered": false
+      },
+      {
+        "id": "Q14",
+        "q": "订单数据要保留多久？用户能注销吗？",
+        "a": "",
+        "answered": false
+      },
+      {
+        "id": "Q15",
+        "q": "团长取消团购时已付款的订单怎么处理？",
+        "a": "",
+        "answered": false
+      }
+    ],
+    "modules": [
+      {
+        "id": "MOD-1",
+        "level": 1,
+        "name": "用户与认证",
+        "responsibility": "小程序用户身份与登录态",
+        "depend": []
+      },
+      {
+        "id": "MOD-2",
+        "level": 1,
+        "name": "团购与库存",
+        "responsibility": "团购档期、商品展示、库存扣减",
+        "depend": [
+          "MOD-1"
+        ]
+      },
+      {
+        "id": "MOD-3",
+        "level": 1,
+        "name": "订单与支付",
+        "responsibility": "下单、支付、超时关单",
+        "depend": [
+          "MOD-1",
+          "MOD-2"
+        ]
+      },
+      {
+        "id": "MOD-4",
+        "level": 1,
+        "name": "履约与通知",
+        "responsibility": "自提核销、消息触达",
+        "depend": [
+          "MOD-3"
+        ]
+      },
+      {
+        "id": "MOD-11",
+        "parent": "MOD-1",
+        "level": 2,
+        "name": "微信登录",
+        "responsibility": "code2Session 换取 openid 并签发会话",
+        "inScope": [
+          "静默登录",
+          "首次授权"
+        ],
+        "outOfScope": [
+          "手机号（另见 MOD-12）"
+        ],
+        "estimate": 5,
+        "risk": "medium"
+      },
+      {
+        "id": "MOD-12",
+        "parent": "MOD-1",
+        "level": 2,
+        "name": "手机号绑定与登录态",
+        "responsibility": "手机号绑定、会话续期、鉴权中间件",
+        "inScope": [
+          "手机号快速验证",
+          "JWT 签发与刷新"
+        ],
+        "outOfScope": [
+          "多设备管理"
+        ],
+        "estimate": 3,
+        "risk": "low"
+      },
+      {
+        "id": "MOD-21",
+        "parent": "MOD-2",
+        "level": 2,
+        "name": "开团与档期",
+        "responsibility": "团购的创建、上下架、截单时间",
+        "inScope": [
+          "创建团购",
+          "设置截单时间"
+        ],
+        "outOfScope": [
+          "自动选品",
+          "模板团"
+        ],
+        "estimate": 5,
+        "risk": "low"
+      },
+      {
+        "id": "MOD-22",
+        "parent": "MOD-2",
+        "level": 2,
+        "name": "团购列表与详情",
+        "responsibility": "面向买家的浏览接口",
+        "inScope": [
+          "进行中列表",
+          "详情含库存余量"
+        ],
+        "outOfScope": [
+          "搜索、推荐"
+        ],
+        "estimate": 3,
+        "risk": "low"
+      },
+      {
+        "id": "MOD-23",
+        "parent": "MOD-2",
+        "level": 2,
+        "name": "库存与超卖保护",
+        "responsibility": "扣减库存且保证不超卖",
+        "inScope": [
+          "乐观锁扣减",
+          "释放回滚"
+        ],
+        "outOfScope": [
+          "分仓库存"
+        ],
+        "estimate": 8,
+        "risk": "high"
+      },
+      {
+        "id": "MOD-31",
+        "parent": "MOD-3",
+        "level": 2,
+        "name": "下单与订单状态机",
+        "responsibility": "创建订单、状态流转",
+        "inScope": [
+          "下单",
+          "待支付/已支付/已关闭/已核销"
+        ],
+        "outOfScope": [
+          "拆单"
+        ],
+        "estimate": 5,
+        "risk": "medium"
+      },
+      {
+        "id": "MOD-32",
+        "parent": "MOD-3",
+        "level": 2,
+        "name": "微信支付对接",
+        "responsibility": "JSAPI 下单、回调验签、幂等",
+        "inScope": [
+          "统一下单",
+          "回调验签",
+          "幂等"
+        ],
+        "outOfScope": [
+          "退款",
+          "分账"
+        ],
+        "estimate": 8,
+        "risk": "high"
+      },
+      {
+        "id": "MOD-33",
+        "parent": "MOD-3",
+        "level": 2,
+        "name": "超时关单",
+        "responsibility": "未支付订单 15 分钟自动关闭并释放库存",
+        "inScope": [
+          "定时扫描",
+          "释放库存"
+        ],
+        "outOfScope": [
+          "延迟队列改版"
+        ],
+        "estimate": 3,
+        "risk": "medium"
+      },
+      {
+        "id": "MOD-41",
+        "parent": "MOD-4",
+        "level": 2,
+        "name": "自提核销",
+        "responsibility": "核销码生成与核销",
+        "inScope": [
+          "核销码",
+          "核销幂等"
+        ],
+        "outOfScope": [
+          "部分核销"
+        ],
+        "estimate": 3,
+        "risk": "low"
+      },
+      {
+        "id": "MOD-42",
+        "parent": "MOD-4",
+        "level": 2,
+        "name": "订阅消息",
+        "responsibility": "支付成功/待自提提醒",
+        "inScope": [
+          "模板消息"
+        ],
+        "outOfScope": [
+          "短信"
+        ],
+        "estimate": 2,
+        "risk": "low"
+      }
+    ],
+    "decisions": [
+      {
+        "id": "ADR-001",
+        "question": "单体还是拆分服务？",
+        "chosen": "单体 + 模块化目录（NestJS Module）",
+        "alternatives": [
+          "微服务",
+          "Serverless 函数"
+        ],
+        "rationale": "两周上线、一人开发，运维复杂度必须压到最低；模块边界靠目录和契约保证，将来可拆",
+        "decidedBy": "m_laozhou",
+        "at": "2026-11-30T13:20:00+08:00"
+      },
+      {
+        "id": "ADR-002",
+        "question": "超卖保护用哪种并发控制？",
+        "chosen": "数据库乐观锁（version 列 + UPDATE ... WHERE version = ?）",
+        "alternatives": [
+          "Redis 预扣库存",
+          "SELECT FOR UPDATE 悲观锁"
+        ],
+        "rationale": "峰值 50 单/分钟，数据库乐观锁完全够用；Redis 预扣多一套分布式一致性要维护，悲观锁会在尖峰排队",
+        "decidedBy": "m_laozhou",
+        "at": "2026-11-30T13:31:00+08:00"
+      },
+      {
+        "id": "ADR-003",
+        "question": "订单超时关单怎么实现？",
+        "chosen": "每分钟扫描一次待支付订单（索引 on (state, created_at)）",
+        "alternatives": [
+          "延迟队列",
+          "Redis 过期监听"
+        ],
+        "rationale": "单量极小，扫描是最简单可靠的方案；延迟队列的失败恢复复杂度不值得",
+        "decidedBy": "m_laozhou",
+        "at": "2026-11-30T13:36:00+08:00"
+      }
+    ],
+    "mvpSlice": {
+      "version": "v0.1",
+      "included": [
+        "MOD-11",
+        "MOD-12",
+        "MOD-21",
+        "MOD-22",
+        "MOD-23",
+        "MOD-31",
+        "MOD-32",
+        "MOD-33",
+        "MOD-41"
+      ],
+      "deferred": [
+        {
+          "module": "MOD-42",
+          "to": "v0.2",
+          "reason": "订阅消息不影响主流程，先用页面提示"
+        },
+        {
+          "module": "MOD-33 退款分支",
+          "to": "v0.2",
+          "reason": "v0.1 退款线下处理（Q6）"
+        }
+      ],
+      "rejectedCandidates": [
+        {
+          "idea": "商品评价与晒单",
+          "reason": "v0.1 无需，且会增加 UGC 审核成本"
+        },
+        {
+          "idea": "优惠券与满减叠加",
+          "reason": "规则引擎复杂度远超本期价值"
+        },
+        {
+          "idea": "多团长分账",
+          "reason": "依赖微信支付分账资质，非技术问题"
+        }
+      ]
+    },
+    "openQuestions": [
+      {
+        "id": "OQ-1",
+        "from": "Q7",
+        "question": "食品经营合规与发票要求未知",
+        "impact": "可能影响 v0.1 能否上线，需线下确认",
+        "status": "open"
+      },
+      {
+        "id": "OQ-2",
+        "from": "Q13",
+        "question": "是否需要管理员后台",
+        "impact": "若无后台，开团只能靠脚本/直连数据库",
+        "status": "open"
+      },
+      {
+        "id": "OQ-3",
+        "from": "Q14",
+        "question": "数据保留期限与用户注销",
+        "impact": "影响是否需要软删除与导出能力",
+        "status": "open"
+      },
+      {
+        "id": "OQ-4",
+        "from": "Q15",
+        "question": "团长取消团的退款流程",
+        "impact": "v0.1 暂按线下处理，但订单状态机需预留 CANCELLED 态",
+        "status": "open"
+      }
+    ]
+  },
+  "node2": {
+    "scenarios": [
+      {
+        "id": "SC-001",
+        "module": "MOD-11",
+        "title": "微信一键登录",
+        "kind": "happy",
+        "priority": "P0",
+        "source": "generated",
+        "given": [
+          "用户已在小程序内，且未登录"
+        ],
+        "when": [
+          "点击「微信登录」并同意授权"
+        ],
+        "then": [
+          {
+            "id": "AC-001",
+            "statement": "3 秒内返回 200，响应体含 sessionToken 与 userId",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-002",
+            "statement": "数据库新增或更新 users 记录，openid 唯一",
+            "verifiable": "automated"
+          }
+        ]
+      },
+      {
+        "id": "SC-002",
+        "module": "MOD-11",
+        "title": "登录态过期后静默续期",
+        "kind": "edge",
+        "priority": "P0",
+        "source": "generated",
+        "silent": true,
+        "silentReason": "用户不会主动想到「token 过期」这个路径，但它是线上投诉第一名",
+        "given": [
+          "sessionToken 已过期，refreshToken 仍在有效期内"
+        ],
+        "when": [
+          "用户打开任意需要登录的页面"
+        ],
+        "then": [
+          {
+            "id": "AC-003",
+            "statement": "自动用 refreshToken 换新 token，用户无感知",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-004",
+            "statement": "refreshToken 同时失效时，跳转登录页且不报错弹窗",
+            "verifiable": "automated"
+          }
+        ]
+      },
+      {
+        "id": "SC-003",
+        "module": "MOD-12",
+        "title": "用户拒绝手机号授权",
+        "kind": "error",
+        "priority": "P0",
+        "source": "generated",
+        "silent": true,
+        "silentReason": "授权被拒绝是默认概率事件（约 15%），但很容易被当成异常忽略",
+        "given": [
+          "用户已微信登录，但拒绝手机号授权"
+        ],
+        "when": [
+          "进入下单页"
+        ],
+        "then": [
+          {
+            "id": "AC-005",
+            "statement": "展示「需要手机号用于团长联系」的说明页，提供重新授权入口",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-006",
+            "statement": "不得创建 pending 订单，避免脏数据",
+            "verifiable": "automated"
+          }
+        ]
+      },
+      {
+        "id": "SC-004",
+        "module": "MOD-22",
+        "title": "浏览进行中的团购列表",
+        "kind": "happy",
+        "priority": "P0",
+        "source": "generated",
+        "given": [
+          "存在 3 个进行中团购，1 个已截单"
+        ],
+        "when": [
+          "进入首页"
+        ],
+        "then": [
+          {
+            "id": "AC-007",
+            "statement": "默认只返回未截单的团购，按截单时间升序",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-008",
+            "statement": "每个团购返回 remainingStock，且为实时值（±5 秒）",
+            "verifiable": "automated"
+          }
+        ]
+      },
+      {
+        "id": "SC-005",
+        "module": "MOD-22",
+        "title": "团购已截单或已售罄的展示",
+        "kind": "edge",
+        "priority": "P1",
+        "source": "generated",
+        "silent": true,
+        "silentReason": "售罄和截单是两种不同状态，UI 文案和可操作性完全不同",
+        "given": [
+          "团购 A 已过截单时间，团购 B 库存为 0"
+        ],
+        "when": [
+          "访问详情页"
+        ],
+        "then": [
+          {
+            "id": "AC-009",
+            "statement": "A 显示「已截单」，B 显示「已售罄」，按钮均置灰且不可点击",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-010",
+            "statement": "直接调用下单接口时返回 409 而非 500",
+            "verifiable": "automated"
+          }
+        ]
+      },
+      {
+        "id": "SC-006",
+        "module": "MOD-23",
+        "title": "并发下单不超卖",
+        "kind": "error",
+        "priority": "P0",
+        "source": "generated",
+        "silent": true,
+        "silentReason": "超卖是最容易在「小规模测试」里永远发现不了、上线第一个高峰就爆的问题",
+        "given": [
+          "团购剩余库存为 1"
+        ],
+        "when": [
+          "两个用户在同一秒内各自提交 1 份订单"
+        ],
+        "then": [
+          {
+            "id": "AC-011",
+            "statement": "恰好 1 单成功，另 1 单返回 409 且库存回到 0（不为负）",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-012",
+            "statement": "并发 200 请求压测下，成功单数 === 初始库存，无超卖",
+            "verifiable": "automated"
+          }
+        ]
+      },
+      {
+        "id": "SC-007",
+        "module": "MOD-33",
+        "title": "下单后 15 分钟未支付自动关单",
+        "kind": "edge",
+        "priority": "P0",
+        "source": "generated",
+        "silent": true,
+        "silentReason": "不关单会锁死库存，让团购看起来「卖完了」",
+        "given": [
+          "订单已创建，状态为 PENDING_PAYMENT"
+        ],
+        "when": [
+          "超过 15 分钟仍未收到支付回调"
+        ],
+        "then": [
+          {
+            "id": "AC-013",
+            "statement": "订单状态变为 CLOSED，closedReason=PAYMENT_TIMEOUT",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-014",
+            "statement": "库存释放，团购 remainingStock 加回",
+            "verifiable": "automated"
+          }
+        ]
+      },
+      {
+        "id": "SC-008",
+        "module": "MOD-23",
+        "title": "库存不足时的提示与回退",
+        "kind": "error",
+        "priority": "P0",
+        "source": "generated",
+        "given": [
+          "用户已进入下单页，此时库存被他人买完"
+        ],
+        "when": [
+          "点击提交订单"
+        ],
+        "then": [
+          {
+            "id": "AC-015",
+            "statement": "返回 409 + 机器可读错误码 STOCK_NOT_ENOUGH",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-016",
+            "statement": "前端展示「已被买完」并自动刷新余量",
+            "verifiable": "manual"
+          }
+        ]
+      },
+      {
+        "id": "SC-009",
+        "module": "MOD-32",
+        "title": "微信支付下单与回调",
+        "kind": "happy",
+        "priority": "P0",
+        "source": "generated",
+        "given": [
+          "订单处于 PENDING_PAYMENT"
+        ],
+        "when": [
+          "调用支付并收到支付成功回调"
+        ],
+        "then": [
+          {
+            "id": "AC-017",
+            "statement": "回调验签通过后订单变为 PAID，记录 transactionId",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-018",
+            "statement": "验签失败返回 401 且不改变订单状态",
+            "verifiable": "automated"
+          }
+        ]
+      },
+      {
+        "id": "SC-010",
+        "module": "MOD-32",
+        "title": "支付回调重复通知的幂等",
+        "kind": "error",
+        "priority": "P0",
+        "source": "generated",
+        "silent": true,
+        "silentReason": "微信支付会重试回调，重复处理会重复发货/重复扣库存",
+        "given": [
+          "同一笔支付的回调被投递 3 次"
+        ],
+        "when": [
+          "服务端依次处理"
+        ],
+        "then": [
+          {
+            "id": "AC-019",
+            "statement": "第 2、3 次返回 200 但不产生任何状态变更",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-020",
+            "statement": "基于 transactionId 建唯一索引兜底",
+            "verifiable": "automated"
+          }
+        ]
+      },
+      {
+        "id": "SC-011",
+        "module": "MOD-31",
+        "title": "支付超时或失败后的订单态",
+        "kind": "edge",
+        "priority": "P1",
+        "source": "generated",
+        "silent": true,
+        "silentReason": "失败态和超时态的区分决定了用户看到什么、还能不能重试",
+        "given": [
+          "订单 PENDING_PAYMENT"
+        ],
+        "when": [
+          "用户取消支付面板 / 支付返回失败"
+        ],
+        "then": [
+          {
+            "id": "AC-021",
+            "statement": "订单保持 PENDING_PAYMENT，允许在 15 分钟内重新发起支付",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-022",
+            "statement": "重复发起支付不得创建第二笔微信预支付单（幂等键=orderId）",
+            "verifiable": "automated"
+          }
+        ]
+      },
+      {
+        "id": "SC-012",
+        "module": "MOD-41",
+        "title": "核销码生成与核销幂等",
+        "kind": "happy",
+        "priority": "P0",
+        "source": "generated",
+        "given": [
+          "订单状态为 PAID"
+        ],
+        "when": [
+          "团长输入核销码"
+        ],
+        "then": [
+          {
+            "id": "AC-023",
+            "statement": "核销成功，订单变 VERIFIED 并记录核销时间与操作人",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-024",
+            "statement": "重复核销返回 409 + 已核销时间，不重复扣减",
+            "verifiable": "automated"
+          }
+        ]
+      },
+      {
+        "id": "SC-013",
+        "module": "MOD-31",
+        "title": "团长取消团购触发批量退款",
+        "kind": "edge",
+        "priority": "P2",
+        "source": "generated",
+        "silent": true,
+        "silentReason": "极端但真实：团没开起来，已付款用户必须能退",
+        "milestone": "v0.2",
+        "given": [
+          "团购已有 12 笔已支付订单"
+        ],
+        "when": [
+          "团长点击取消团购"
+        ],
+        "then": [
+          {
+            "id": "AC-025",
+            "statement": "12 笔订单全部进入 REFUNDING，并调用退款接口",
+            "verifiable": "automated"
+          },
+          {
+            "id": "AC-026",
+            "statement": "退款失败的订单进入人工处理队列并通知团长",
+            "verifiable": "automated"
+          }
+        ]
+      }
+    ],
+    "rejectedCandidates": [
+      {
+        "candidate": "购物车与合并下单",
+        "reason": "邻里团购场景一次只买 1–2 件，购物车是多余的复杂度"
+      },
+      {
+        "candidate": "分享得优惠",
+        "reason": "v0.1 不做营销，避免把裂变逻辑写进主流程"
+      },
+      {
+        "candidate": "商品图片上传与审核",
+        "reason": "团长用固定商品图，后台配置，不做 UGC"
+      }
+    ],
+    "exemptions": [
+      {
+        "module": "MOD-21",
+        "gate": "N2-3",
+        "reason": "开团是团长端能力，v0.1 用后台脚本完成，不单列场景",
+        "confirmedBy": "m_laozhou",
+        "at": "2026-11-30T17:30:00+08:00"
+      }
+    ]
+  },
+  "node3": {
+    "contracts": [
+      {
+        "id": "API-01",
+        "method": "POST",
+        "path": "/v1/auth/wechat/login",
+        "module": "MOD-11",
+        "version": "1.0.0",
+        "scenarios": [
+          "SC-001",
+          "SC-002"
+        ],
+        "idempotent": true,
+        "errors": [
+          "WECHAT_CODE_INVALID",
+          "SESSION_EXPIRED"
+        ],
+        "breaking": false,
+        "note": "code2Session 换取 openid，签发 sessionToken + refreshToken"
+      },
+      {
+        "id": "API-02",
+        "method": "POST",
+        "path": "/v1/auth/phone/bind",
+        "module": "MOD-12",
+        "version": "1.0.0",
+        "scenarios": [
+          "SC-003"
+        ],
+        "idempotent": true,
+        "errors": [
+          "PHONE_ALREADY_BOUND",
+          "WECHAT_PHONE_DENIED"
+        ],
+        "breaking": false,
+        "note": "手机号快速验证，幂等键=userId"
+      },
+      {
+        "id": "API-03",
+        "method": "GET",
+        "path": "/v1/groups",
+        "module": "MOD-22",
+        "version": "1.1.0",
+        "scenarios": [
+          "SC-004"
+        ],
+        "idempotent": true,
+        "errors": [],
+        "breaking": false,
+        "note": "默认只返回未截单，按 closeAt 升序"
+      },
+      {
+        "id": "API-04",
+        "method": "GET",
+        "path": "/v1/groups/{groupId}",
+        "module": "MOD-22",
+        "version": "1.1.0",
+        "scenarios": [
+          "SC-004",
+          "SC-005"
+        ],
+        "idempotent": true,
+        "errors": [
+          "GROUP_NOT_FOUND"
+        ],
+        "breaking": false,
+        "note": "含实时 remainingStock"
+      },
+      {
+        "id": "API-05",
+        "method": "POST",
+        "path": "/v1/orders",
+        "module": "MOD-31",
+        "version": "1.2.0",
+        "scenarios": [
+          "SC-006",
+          "SC-008"
+        ],
+        "idempotent": true,
+        "errors": [
+          "STOCK_NOT_ENOUGH",
+          "GROUP_CLOSED",
+          "IDEMPOTENCY_CONFLICT"
+        ],
+        "breaking": true,
+        "breakingNote": "1.2.0 新增必填 pickupPointId，属于破坏性变更（详见 impact 记录）",
+        "note": "下单；幂等键=Idempotency-Key 头"
+      },
+      {
+        "id": "API-06",
+        "method": "POST",
+        "path": "/v1/orders/{orderId}/payment",
+        "module": "MOD-32",
+        "version": "1.0.0",
+        "scenarios": [
+          "SC-009",
+          "SC-011"
+        ],
+        "idempotent": true,
+        "errors": [
+          "ORDER_NOT_PAYABLE",
+          "PAYMENT_CREATE_FAILED"
+        ],
+        "breaking": false,
+        "note": "幂等键=orderId，重复调用返回同一预支付单"
+      },
+      {
+        "id": "API-07",
+        "method": "POST",
+        "path": "/v1/webhooks/wechat/pay",
+        "module": "MOD-32",
+        "version": "1.0.0",
+        "scenarios": [
+          "SC-009",
+          "SC-010"
+        ],
+        "idempotent": true,
+        "errors": [
+          "SIGNATURE_INVALID"
+        ],
+        "breaking": false,
+        "note": "微信支付回调；幂等键=transactionId（唯一索引兜底）"
+      },
+      {
+        "id": "API-08",
+        "method": "POST",
+        "path": "/v1/pickups/{code}/verify",
+        "module": "MOD-41",
+        "version": "1.0.0",
+        "scenarios": [
+          "SC-012"
+        ],
+        "idempotent": true,
+        "errors": [
+          "PICKUP_ALREADY_VERIFIED",
+          "PICKUP_CODE_INVALID"
+        ],
+        "breaking": false,
+        "note": "核销幂等，重复核销返回首次核销时间"
+      },
+      {
+        "id": "API-09",
+        "method": "GET",
+        "path": "/v1/me",
+        "module": "MOD-12",
+        "version": "1.0.0",
+        "scenarios": [
+          "SC-003"
+        ],
+        "idempotent": true,
+        "errors": [
+          "UNAUTHORIZED"
+        ],
+        "breaking": false,
+        "note": "当前用户资料，用于判断是否已绑手机号"
+      },
+      {
+        "id": "API-10",
+        "method": "EMIT",
+        "path": "event:order.closed",
+        "module": "MOD-33",
+        "version": "1.0.0",
+        "kind": "event",
+        "scenarios": [
+          "SC-007"
+        ],
+        "idempotent": true,
+        "errors": [],
+        "breaking": false,
+        "note": "超时关单是内部事件而非 HTTP 接口：定时任务扫描到期订单后发出 order.closed，库存据此释放。这也说明契约不只有 REST。"
+      }
+    ]
+  },
+  "node4": {
+    "tasks": [
+      {
+        "id": "T-101",
+        "module": "—",
+        "title": "项目骨架、目录与 CI",
+        "est": 3,
+        "risk": "low",
+        "state": "done",
+        "scope": [
+          "**/*"
+        ],
+        "pr": "#1",
+        "contractIds": []
+      },
+      {
+        "id": "T-102",
+        "module": "—",
+        "title": "数据库 schema 与迁移脚本",
+        "est": 3,
+        "risk": "medium",
+        "state": "done",
+        "scope": [
+          "db/migrations/**"
+        ],
+        "pr": "#2",
+        "contractIds": []
+      },
+      {
+        "id": "T-103",
+        "module": "MOD-11",
+        "title": "微信登录接口（code2Session）",
+        "est": 5,
+        "risk": "medium",
+        "state": "merged",
+        "scope": [
+          "src/auth/**"
+        ],
+        "pr": "#4",
+        "contractIds": [
+          "API-01"
+        ]
+      },
+      {
+        "id": "T-104",
+        "module": "MOD-12",
+        "title": "手机号绑定、JWT 签发与鉴权中间件",
+        "est": 3,
+        "risk": "low",
+        "state": "merged",
+        "scope": [
+          "src/auth/**",
+          "src/common/guards/**"
+        ],
+        "pr": "#5",
+        "contractIds": [
+          "API-02",
+          "API-09"
+        ]
+      },
+      {
+        "id": "T-105",
+        "module": "MOD-22",
+        "title": "团购列表与详情接口",
+        "est": 3,
+        "risk": "low",
+        "state": "done",
+        "scope": [
+          "src/groups/**"
+        ],
+        "pr": "#7",
+        "contractIds": [
+          "API-03",
+          "API-04"
+        ]
+      },
+      {
+        "id": "T-106",
+        "module": "MOD-23",
+        "title": "库存模型与乐观锁扣减",
+        "est": 8,
+        "risk": "high",
+        "state": "verified",
+        "scope": [
+          "src/inventory/**"
+        ],
+        "pr": "#9",
+        "contractIds": [
+          "API-05"
+        ]
+      },
+      {
+        "id": "T-107",
+        "module": "MOD-31",
+        "title": "下单接口与订单状态机",
+        "est": 5,
+        "risk": "medium",
+        "state": "verified",
+        "scope": [
+          "src/orders/**"
+        ],
+        "pr": "#12",
+        "contractIds": [
+          "API-05",
+          "API-06"
+        ]
+      },
+      {
+        "id": "T-108",
+        "module": "MOD-32",
+        "title": "微信支付预下单（JSAPI）",
+        "est": 5,
+        "risk": "high",
+        "state": "verified",
+        "scope": [
+          "src/payment/**"
+        ],
+        "pr": "#13",
+        "contractIds": [
+          "API-06"
+        ]
+      },
+      {
+        "id": "T-109",
+        "module": "MOD-32",
+        "title": "支付回调验签与幂等",
+        "est": 5,
+        "risk": "high",
+        "state": "blocked",
+        "scope": [
+          "src/payment/callback/**"
+        ],
+        "blockReason": "微信支付沙箱商户号未下发，无法完成验签联调（已阻塞 22h）",
+        "contractIds": [
+          "API-07"
+        ]
+      },
+      {
+        "id": "T-110",
+        "module": "MOD-33",
+        "title": "超时关单定时任务",
+        "est": 3,
+        "risk": "medium",
+        "state": "done",
+        "scope": [
+          "src/orders/jobs/**"
+        ],
+        "pr": "#16",
+        "contractIds": [
+          "API-10"
+        ]
+      },
+      {
+        "id": "T-111",
+        "module": "MOD-41",
+        "title": "核销码生成与核销接口",
+        "est": 3,
+        "risk": "low",
+        "state": "done",
+        "scope": [
+          "src/pickup/**"
+        ],
+        "pr": "#10",
+        "contractIds": [
+          "API-08"
+        ]
+      },
+      {
+        "id": "T-112",
+        "module": "MOD-21",
+        "title": "开团管理接口（团长端）",
+        "est": 5,
+        "risk": "low",
+        "state": "in_review",
+        "scope": [
+          "src/groups/admin/**"
+        ],
+        "pr": "#14",
+        "drift": true,
+        "contractIds": []
+      },
+      {
+        "id": "T-113",
+        "module": "—",
+        "title": "契约测试与 Mock 服务",
+        "est": 3,
+        "risk": "low",
+        "state": "merged",
+        "scope": [
+          "test/contract/**"
+        ],
+        "pr": "#6",
+        "contractIds": [
+          "API-05",
+          "API-07"
+        ]
+      },
+      {
+        "id": "T-114",
+        "module": "—",
+        "title": "错误码规范与统一异常处理",
+        "est": 2,
+        "risk": "low",
+        "state": "done",
+        "scope": [
+          "src/common/**"
+        ],
+        "pr": "#3",
+        "contractIds": []
+      },
+      {
+        "id": "T-115",
+        "module": "—",
+        "title": "部署脚本与可观测接入",
+        "est": 2,
+        "risk": "low",
+        "state": "ready",
+        "scope": [
+          "deploy/**",
+          "Dockerfile"
+        ],
+        "contractIds": []
+      },
+      {
+        "id": "T-116",
+        "module": "—",
+        "title": "端到端联调用例（主流程）",
+        "est": 3,
+        "risk": "medium",
+        "state": "planned",
+        "scope": [
+          "test/e2e/**"
+        ],
+        "dependsOn": [
+          "T-107",
+          "T-108"
+        ],
+        "contractIds": []
+      },
+      {
+        "id": "T-117",
+        "module": "MOD-31",
+        "title": "契约变更修补：下单支持自提点",
+        "est": 3,
+        "risk": "low",
+        "state": "in_progress",
+        "scope": [
+          "src/orders/dto/**",
+          "src/groups/**"
+        ],
+        "dependsOn": [
+          "T-107"
+        ],
+        "contractIds": [
+          "API-05"
+        ]
+      }
+    ],
+    "commits": [
+      {
+        "sha": "9c2e1a0",
+        "at": "2026-11-30T21:14:00+08:00",
+        "author": "agent:coder",
+        "msg": "chore: 初始化 monorepo、CI 与 Docker",
+        "trailers": {
+          "Task": "T-101"
+        }
+      },
+      {
+        "sha": "4f7b2c9",
+        "at": "2026-11-30T22:03:00+08:00",
+        "author": "agent:coder",
+        "msg": "feat(db): 用户/团购/订单/库存四张表与迁移",
+        "trailers": {
+          "Task": "T-102"
+        }
+      },
+      {
+        "sha": "b81d33e",
+        "at": "2026-12-01T09:41:00+08:00",
+        "author": "agent:coder",
+        "msg": "feat(common): 统一错误码与异常过滤器",
+        "trailers": {
+          "Task": "T-114"
+        }
+      },
+      {
+        "sha": "1a9c7f2",
+        "at": "2026-12-01T10:20:00+08:00",
+        "author": "agent:coder",
+        "msg": "feat(auth): code2Session 登录",
+        "trailers": {
+          "Task": "T-103",
+          "Scenario": "SC-001,SC-002",
+          "Contract": "API-01@1.0.0"
+        }
+      },
+      {
+        "sha": "d02e8b5",
+        "at": "2026-12-01T14:33:00+08:00",
+        "author": "agent:coder",
+        "msg": "feat(auth): 手机号绑定与 JWT 鉴权中间件",
+        "trailers": {
+          "Task": "T-104",
+          "Scenario": "SC-003",
+          "Contract": "API-02@1.0.0"
+        }
+      },
+      {
+        "sha": "77ac410",
+        "at": "2026-12-01T16:02:00+08:00",
+        "author": "agent:tester",
+        "msg": "test(contract): 9 个契约的 schema 与错误码校验",
+        "trailers": {
+          "Task": "T-113"
+        }
+      },
+      {
+        "sha": "e3f56d1",
+        "at": "2026-12-02T10:11:00+08:00",
+        "author": "agent:coder",
+        "msg": "feat(groups): 团购列表与详情",
+        "trailers": {
+          "Task": "T-105",
+          "Scenario": "SC-004,SC-005",
+          "Contract": "API-03@1.1.0,API-04@1.1.0"
+        }
+      },
+      {
+        "sha": "6b0d92a",
+        "at": "2026-12-02T11:48:00+08:00",
+        "author": "agent:coder",
+        "msg": "feat(inventory): 乐观锁扣减与释放",
+        "trailers": {
+          "Task": "T-106",
+          "Scenario": "SC-006,SC-008",
+          "Contract": "API-05@1.1.0"
+        }
+      },
+      {
+        "sha": "c57e2f8",
+        "at": "2026-12-02T13:05:00+08:00",
+        "author": "agent:tester",
+        "msg": "test(inventory): 200 并发压测用例",
+        "trailers": {
+          "Task": "T-106"
+        }
+      },
+      {
+        "sha": "2d8a4c6",
+        "at": "2026-12-02T15:40:00+08:00",
+        "author": "agent:coder",
+        "msg": "feat(pickup): 核销码生成与核销接口",
+        "trailers": {
+          "Task": "T-111",
+          "Scenario": "SC-012",
+          "Contract": "API-08@1.0.0"
+        }
+      },
+      {
+        "sha": "8f13b7e",
+        "at": "2026-12-03T09:52:00+08:00",
+        "author": "agent:coder",
+        "msg": "fix(orders): 状态机与幂等键",
+        "trailers": {
+          "Task": "T-107",
+          "Scenario": "SC-008,SC-011",
+          "Contract": "API-05@1.2.0"
+        }
+      },
+      {
+        "sha": "a94c02d",
+        "at": "2026-12-03T11:16:00+08:00",
+        "author": "agent:coder",
+        "msg": "feat(payment): JSAPI 预下单",
+        "trailers": {
+          "Task": "T-108",
+          "Scenario": "SC-009",
+          "Contract": "API-06@1.0.0"
+        }
+      },
+      {
+        "sha": "f2b6601",
+        "at": "2026-12-03T14:22:00+08:00",
+        "author": "agent:coder",
+        "msg": "feat(orders): 超时关单定时任务",
+        "trailers": {
+          "Task": "T-110",
+          "Scenario": "SC-007"
+        }
+      },
+      {
+        "sha": "0e7d5b3",
+        "at": "2026-12-03T16:48:00+08:00",
+        "author": "agent:coder",
+        "msg": "feat(orders): 下单支持自提点（契约 1.2.0）",
+        "trailers": {
+          "Task": "T-117",
+          "Contract": "API-05@1.2.0"
+        }
+      },
+      {
+        "sha": "35c9a17",
+        "at": "2026-12-03T17:05:00+08:00",
+        "author": "m_laozhou",
+        "msg": "chore: 临时脚本调整库存（排查超卖告警）",
+        "trailers": {}
+      },
+      {
+        "sha": "71ea8d4",
+        "at": "2026-12-04T08:31:00+08:00",
+        "author": "agent:coder",
+        "msg": "wip(groups): 开团管理接口（草案）",
+        "trailers": {
+          "Task": "T-112"
+        }
+      },
+      {
+        "sha": "b4c02e9",
+        "at": "2026-12-04T09:02:00+08:00",
+        "author": "agent:coder",
+        "msg": "test(orders): 主流程端到端用例（部分）",
+        "trailers": {
+          "Task": "T-116"
+        }
+      },
+      {
+        "sha": "de81f07",
+        "at": "2026-12-04T09:20:00+08:00",
+        "author": "agent:reviewer",
+        "msg": "review: PR #14 请求修改（越界改动）",
+        "trailers": {
+          "Task": "T-112"
+        }
+      }
+    ],
+    "evidence": [
+      {
+        "id": "EV-01",
+        "task": "T-103",
+        "kind": "gate",
+        "accepts": [
+          "AC-001",
+          "AC-002",
+          "AC-003",
+          "AC-004"
+        ],
+        "payload": {
+          "unit": "12/12",
+          "contract": "API-01 5/5",
+          "coverage": "81%"
+        },
+        "at": "2026-12-01T10:18:00+08:00",
+        "source": {
+          "kind": "gate",
+          "ref": "gate:test/auth/wechat-login.spec.ts@1a9c7f2",
+          "url": "https://github.com/laozhou/linli-group-buy/actions/runs/8127461001"
+        }
+      },
+      {
+        "id": "EV-02",
+        "task": "T-104",
+        "kind": "gate",
+        "accepts": [
+          "AC-005",
+          "AC-006"
+        ],
+        "payload": {
+          "unit": "8/8",
+          "contract": "API-02 6/6"
+        },
+        "at": "2026-12-01T14:40:00+08:00",
+        "source": {
+          "kind": "gate",
+          "ref": "gate:test/auth/phone-bind.spec.ts@d02e8b5",
+          "url": "https://github.com/laozhou/linli-group-buy/actions/runs/8127461002"
+        }
+      },
+      {
+        "id": "EV-03",
+        "task": "T-105",
+        "kind": "gate",
+        "accepts": [
+          "AC-007",
+          "AC-008",
+          "AC-009",
+          "AC-010"
+        ],
+        "payload": {
+          "unit": "10/10",
+          "contract": "API-03,API-04 9/9"
+        },
+        "at": "2026-12-02T10:19:00+08:00",
+        "source": {
+          "kind": "gate",
+          "ref": "gate:test/groups/groups.e2e-spec.ts@e3f56d1",
+          "url": "https://github.com/laozhou/linli-group-buy/actions/runs/8127461003"
+        }
+      },
+      {
+        "id": "EV-04",
+        "task": "T-106",
+        "kind": "gate",
+        "accepts": [
+          "AC-011",
+          "AC-012"
+        ],
+        "payload": {
+          "unit": "14/14",
+          "concurrency": "200 并发，成功单 200 === 初始库存 200，无超卖",
+          "contract": "API-05 7/7"
+        },
+        "at": "2026-12-02T13:11:00+08:00",
+        "source": {
+          "kind": "gate",
+          "ref": "gate:test/inventory/concurrency.spec.ts@c57e2f8",
+          "url": "https://github.com/laozhou/linli-group-buy/actions/runs/8127461004"
+        }
+      },
+      {
+        "id": "EV-05",
+        "task": "T-111",
+        "kind": "gate",
+        "accepts": [
+          "AC-023",
+          "AC-024"
+        ],
+        "payload": {
+          "unit": "9/9",
+          "contract": "API-08 5/5"
+        },
+        "at": "2026-12-02T15:47:00+08:00",
+        "source": {
+          "kind": "gate",
+          "ref": "gate:test/pickup/verify.spec.ts@2d8a4c6",
+          "url": "https://github.com/laozhou/linli-group-buy/actions/runs/8127461005"
+        }
+      },
+      {
+        "id": "EV-06",
+        "task": "T-107",
+        "kind": "gate",
+        "accepts": [
+          "AC-015",
+          "AC-016",
+          "AC-021",
+          "AC-022"
+        ],
+        "payload": {
+          "unit": "11/11",
+          "contract": "API-05 8/8",
+          "note": "幂等重放 3 次无状态变更"
+        },
+        "at": "2026-12-03T10:02:00+08:00",
+        "source": {
+          "kind": "gate",
+          "ref": "gate:test/orders/idempotency.spec.ts@8f13b7e",
+          "url": "https://github.com/laozhou/linli-group-buy/actions/runs/8127461006"
+        }
+      },
+      {
+        "id": "EV-07",
+        "task": "T-108",
+        "kind": "gate",
+        "accepts": [],
+        "payload": {
+          "unit": "6/6",
+          "note": "预下单逻辑通过；真实验签依赖 T-109"
+        },
+        "at": "2026-12-03T11:24:00+08:00",
+        "source": {
+          "kind": "gate",
+          "ref": "gate:test/payment/preorder.spec.ts@a94c02d",
+          "url": "https://github.com/laozhou/linli-group-buy/actions/runs/8127461007"
+        }
+      },
+      {
+        "id": "EV-08",
+        "task": "T-110",
+        "kind": "gate",
+        "accepts": [
+          "AC-013",
+          "AC-014"
+        ],
+        "payload": {
+          "unit": "7/7",
+          "note": "时间偏移 60s 内关单成功"
+        },
+        "at": "2026-12-03T14:31:00+08:00",
+        "source": {
+          "kind": "gate",
+          "ref": "gate:test/orders/timeout-job.spec.ts@f2b6601",
+          "url": "https://github.com/laozhou/linli-group-buy/actions/runs/8127461008"
+        }
+      },
+      {
+        "id": "EV-09",
+        "task": "T-113",
+        "kind": "contract",
+        "accepts": [],
+        "payload": {
+          "contracts": "9/9 schema 与错误码通过"
+        },
+        "at": "2026-12-01T16:07:00+08:00",
+        "source": {
+          "kind": "gate",
+          "ref": "gate:test/contract/schema.spec.ts@77ac410",
+          "url": "https://github.com/laozhou/linli-group-buy/actions/runs/8127461009"
+        }
+      },
+      {
+        "id": "EV-10",
+        "task": "T-101",
+        "kind": "ci",
+        "accepts": [],
+        "payload": {
+          "pipeline": "build/lint/typecheck 全绿"
+        },
+        "at": "2026-11-30T21:20:00+08:00",
+        "source": {
+          "kind": "ci",
+          "ref": "run:8127460991",
+          "url": "https://github.com/laozhou/linli-group-buy/actions/runs/8127460991"
+        }
+      },
+      {
+        "id": "EV-11",
+        "task": "T-102",
+        "kind": "ci",
+        "accepts": [],
+        "payload": {
+          "migrations": "4/4 在空库与存量库上均通过",
+          "note": "含回滚脚本"
+        },
+        "at": "2026-11-30T22:10:00+08:00",
+        "source": {
+          "kind": "ci",
+          "ref": "commit:4f7b2c9",
+          "url": "https://github.com/laozhou/linli-group-buy/commit/4f7b2c9"
+        }
+      },
+      {
+        "id": "EV-12",
+        "task": "T-114",
+        "kind": "gate",
+        "accepts": [],
+        "payload": {
+          "unit": "6/6",
+          "note": "错误码枚举与 HTTP 状态映射全覆盖"
+        },
+        "at": "2026-12-01T09:50:00+08:00",
+        "source": {
+          "kind": "gate",
+          "ref": "gate:test/common/error-codes.spec.ts@b81d33e",
+          "url": "https://github.com/laozhou/linli-group-buy/actions/runs/8127461010"
+        }
+      }
+    ],
+    "blockedDecisions": [],
+    "manualLinks": []
+  }
+}

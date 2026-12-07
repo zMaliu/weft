@@ -1,0 +1,725 @@
+// v2 AI 离线测试：不打网络、不读 .env、不打印凭据。
+// 覆盖五个函数的 schema 校验通过/失败、失败重试一次（带具体错误）、输入守卫与 round 收敛规则。
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  askClarify,
+  summarize,
+  generateFramework,
+  refineFramework,
+  adviseProgress,
+  validateIdea,
+  generateArchitecture,
+  refineArchitecture,
+  validateClarify,
+  validateSummary,
+  validateFramework,
+  validateAdvice,
+  validateIdeaAnalysis,
+  validateArchitecture,
+  AiError,
+} from '../src/ai/v2.mjs';
+
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+async function withEnv(patch, fn) {
+  const saved = {};
+  for (const key of Object.keys(patch)) {
+    saved[key] = process.env[key];
+    if (patch[key] === undefined) delete process.env[key];
+    else process.env[key] = patch[key];
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const key of Object.keys(saved)) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+}
+
+// 记录请求体，便于断言 prompt 带上了想法 / 画像 / 现有框架 / 人类补充要求。
+function stubDeepSeek(responses) {
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  let index = 0;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), body: init && init.body ? String(init.body) : '' });
+    const content = responses[Math.min(index, responses.length - 1)];
+    index += 1;
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        model: 'deepseek-chat',
+        usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
+        choices: [{ message: { content } }],
+      }),
+    };
+  };
+  return {
+    get calls() { return calls; },
+    messages(i) { return JSON.parse(calls[i].body).messages; },
+    restore() { globalThis.fetch = realFetch; },
+  };
+}
+
+function fixtureSummary() {
+  return {
+    users: '社区团长与邻居',
+    goal: '让团长能开团、邻居能下单到店自提',
+    inScope: ['开团', '下单', '微信支付', '到店核销'],
+    outOfScope: ['线上退款', '多团长分账'],
+    constraints: ['两周上线', '一人全职开发'],
+    success: ['开团到自提全流程跑通', '支付回调不重复扣库存'],
+  };
+}
+
+function fixtureFramework() {
+  return {
+    modules: [
+      { id: 'M1', name: '用户与登录', responsibility: '用户身份与登录态', outOfScope: ['企业账号'] },
+      { id: 'M2', name: '团购与下单', responsibility: '开团、下单与库存', outOfScope: ['自动选品'] },
+      { id: 'M3', name: '支付与核销', responsibility: '支付、核销与通知', outOfScope: ['退款分账'] },
+    ],
+    tech: [
+      { name: '微信小程序', why: '邻居都在微信里，不用另装 App' },
+      { name: 'Node.js + SQLite', why: '两周上线、一人开发，单机够用' },
+    ],
+    interfaces: [
+      { id: 'I1', module: 'M1', name: '微信登录', method: 'POST', path: '/api/login', request: 'code', response: 'token' },
+      { id: 'I2', module: 'M2', name: '创建团购', method: 'POST', path: '/api/groups', request: 'title, price, stock', response: 'groupId' },
+      { id: 'I3', module: 'M2', name: '团购列表', method: 'GET', path: '/api/groups', request: '无', response: 'groups 数组' },
+    ],
+    tasks: [
+      { id: 'T1', module: 'M1', title: '实现微信登录', estimate: 3, status: 'todo', blocker: '' },
+      { id: 'T2', module: 'M2', title: '实现开团接口', estimate: 5, status: 'todo', blocker: '' },
+      { id: 'T3', module: 'M2', title: '做团购列表页', estimate: 3, status: 'todo', blocker: '' },
+      { id: 'T4', module: 'M3', title: '接入微信支付', estimate: 8, status: 'todo', blocker: '需要商户号' },
+      { id: 'T5', module: 'M3', title: '做核销流程', estimate: 5, status: 'todo', blocker: '' },
+    ],
+  };
+}
+
+function fixtureClarify() {
+  return {
+    questions: [
+      { id: 'Q1', q: '这个产品最核心的一步是什么？', why: '决定 v0.1 先做哪条链路', options: ['团长开团', '邻居下单'] },
+      { id: 'Q2', q: 'v0.1 明确不做什么？', why: '不划边界会一直加需求', options: ['不做退款', '不做多团长'] },
+      { id: 'Q3', q: '上线前有什么必须满足的硬条件？', why: '合规/账号问题会卡住上线', options: ['食品资质', '支付商户号'] },
+    ],
+    done: false,
+    note: '还缺退款流程与上线时间',
+  };
+}
+
+function fixtureAdvice() {
+  return {
+    advice: {
+      items: ['先找 3 位邻居走一遍开团到自提', '确认食品合规要求再开第一团', '把支付沙箱流程跑通'],
+      risks: ['食品合规没确认，可能上不了线'],
+    },
+  };
+}
+
+// ────────────── 校验器 ──────────────
+
+test('validateClarify：合法问题通过；不足 3 条 / 缺 why / 选项不足 / 重复旧问题都会失败', () => {
+  const ok = validateClarify(fixtureClarify(), { round: 1, previous: [] });
+  assert.deepEqual(ok.errors, []);
+
+  const bad = fixtureClarify();
+  bad.questions = [
+    { id: 'Q1', q: '重复问题', why: '', options: ['只有一个'] },
+    { id: 'Q1', q: '重复问题', why: '理由', options: ['A', 'B'] },
+  ];
+  const r = validateClarify(bad, { round: 1, previous: [{ q: '重复问题', a: '已经回答过' }] });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /数量/);
+  assert.match(joined, /why/);
+  assert.match(joined, /options/);
+  assert.match(joined, /重复/);
+  assert.match(joined, /不要重复已经问过的问题/);
+});
+
+test('validateClarify：第 3 轮强制 done=true 且 questions=[]', () => {
+  const r = validateClarify(fixtureClarify(), { round: 3, previous: [] });
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.node.done, true);
+  assert.deepEqual(r.node.questions, []);
+
+  const early = validateClarify({ questions: [], done: true, note: '够了' }, { round: 2, previous: [] });
+  assert.deepEqual(early.errors, []);
+});
+
+test('validateSummary：画像字段齐全通过；缺 users/goal、数组超量失败', () => {
+  const ok = validateSummary({ summary: fixtureSummary() });
+  assert.deepEqual(ok.errors, []);
+
+  const bad = fixtureSummary();
+  bad.users = '';
+  bad.goal = '   ';
+  bad.inScope = ['1', '2', '3', '4', '5', '6'];
+  bad.outOfScope = [];
+  const r = validateSummary(bad);
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /users/);
+  assert.match(joined, /goal/);
+  assert.match(joined, /inScope/);
+  assert.match(joined, /outOfScope/);
+});
+
+test('validateFramework：合法框架通过；数量 / 引用 / method / path / status / estimate 都能被拒', () => {
+  const ok = validateFramework({ framework: fixtureFramework() });
+  assert.deepEqual(ok.errors, []);
+
+  const bad = fixtureFramework();
+  bad.modules = bad.modules.slice(0, 2);
+  bad.interfaces[0].module = 'M999';
+  bad.interfaces[1].method = 'FETCH';
+  bad.interfaces[2].path = 'api/groups';
+  bad.tasks[0].status = 'done';
+  bad.tasks[1].estimate = 4;
+  bad.tasks[0].id = 'T2';
+  const r = validateFramework({ framework: bad });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /modules: 数量/);
+  assert.match(joined, /M999/);
+  assert.match(joined, /method/);
+  assert.match(joined, /path/);
+  assert.match(joined, /status/);
+  assert.match(joined, /estimate/);
+  assert.match(joined, /重复（T2）/);
+});
+
+test('validateAdvice：3~5 条建议 + 0~3 条风险通过；数量与空句失败', () => {
+  const ok = validateAdvice(fixtureAdvice());
+  assert.deepEqual(ok.errors, []);
+
+  const bad = { advice: { items: ['只有一条'], risks: ['1', '2', '3', '4'] } };
+  const r = validateAdvice(bad);
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /advice.items/);
+  assert.match(joined, /advice.risks/);
+});
+
+// ────────────── askClarify ──────────────
+
+test('askClarify：合法输出原样返回，prompt 带上想法/轮次/历史回答', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureClarify())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await askClarify({ idea: '做一个邻里团购小程序', name: '邻里团购', round: 1, previous: [{ q: '给谁用？', a: '团长与邻居' }] });
+      assert.deepEqual(Object.keys(result).sort(), ['done', 'note', 'questions']);
+      assert.equal(result.questions.length, 3);
+      assert.equal(result.done, false);
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /邻里团购/);
+      assert.match(user, /第 1 轮/);
+      assert.match(user, /团长与邻居/);
+      assert.ok(!JSON.stringify(result).includes('sk-test-v2-key'));
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('askClarify：第 3 轮即使模型还想追问，也强制 done=true 且 questions=[]', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureClarify())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await askClarify({ idea: '想法', round: 3, previous: [] });
+      assert.equal(stub.calls.length, 1);
+      assert.equal(result.done, true);
+      assert.deepEqual(result.questions, []);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('askClarify：第一次输出不合法 → 带错误重试一次；两次都不合法 → AiError(422)', async () => {
+  const broken = { questions: [{ id: 'Q1', q: '只有一个问题', why: '理由', options: ['A', 'B'] }], done: false, note: '' };
+  const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureClarify())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await askClarify({ idea: '想法', round: 1, previous: [] });
+      assert.equal(stub.calls.length, 2);
+      assert.equal(result.questions.length, 3);
+      const retryUser = stub.messages(1).slice(-1)[0].content;
+      assert.match(retryUser, /没有通过校验/);
+      assert.match(retryUser, /数量/);
+    });
+  } finally {
+    stub.restore();
+  }
+
+  const alwaysBroken = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => askClarify({ idea: '想法', round: 1, previous: [] }),
+        (err) => {
+          assert.ok(err instanceof AiError);
+          assert.equal(err.status, 422);
+          assert.equal(err.code, 'AI_VALIDATION');
+          assert.equal(err.detail.attempts, 2);
+          assert.ok(err.detail.errors.length > 0);
+          return true;
+        }
+      );
+    });
+    assert.equal(alwaysBroken.calls.length, 2);
+  } finally {
+    alwaysBroken.restore();
+  }
+});
+
+// ────────────── summarize ──────────────
+
+test('summarize：合法画像返回 {summary}，prompt 带上问答', async () => {
+  const stub = stubDeepSeek([JSON.stringify({ summary: fixtureSummary() })]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await summarize({ idea: '做一个邻里团购小程序', name: '邻里团购', qa: [{ q: '给谁用？', a: '团长与邻居' }] });
+      assert.deepEqual(Object.keys(result), ['summary']);
+      assert.equal(result.summary.users, '社区团长与邻居');
+      assert.equal(result.summary.inScope.length, 4);
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /团长与邻居/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('summarize：画像不合法两次 → AiError(422) 带具体错误', async () => {
+  const broken = JSON.stringify({ summary: { users: '', goal: '', inScope: [], outOfScope: [], constraints: [], success: [] } });
+  const stub = stubDeepSeek([broken, broken]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => summarize({ idea: '想法', qa: [] }),
+        (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
+          err.detail.errors.some((e) => /users/.test(e))
+      );
+    });
+    assert.equal(stub.calls.length, 2);
+  } finally {
+    stub.restore();
+  }
+});
+
+// ────────────── generateFramework / refineFramework ──────────────
+
+test('generateFramework：合法框架返回 {framework}，prompt 带上画像与人类补充要求', async () => {
+  const stub = stubDeepSeek([JSON.stringify({ framework: fixtureFramework() })]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await generateFramework({ idea: '做一个邻里团购小程序', summary: fixtureSummary(), instruction: '不要做购物车' });
+      assert.deepEqual(Object.keys(result), ['framework']);
+      assert.equal(result.framework.modules.length, 3);
+      assert.equal(result.framework.tasks.length, 5);
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /需求画像/);
+      assert.match(user, /不要做购物车/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('generateFramework：非法框架两次 → AiError(422)，detail.errors 指向具体字段', async () => {
+  const bad = fixtureFramework();
+  bad.modules = bad.modules.slice(0, 2);
+  bad.tasks[0].status = 'done';
+  const broken = JSON.stringify({ framework: bad });
+  const stub = stubDeepSeek([broken, broken]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => generateFramework({ idea: '想法', summary: fixtureSummary() }),
+        (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
+          err.detail.errors.some((e) => /modules: 数量/.test(e)) &&
+          err.detail.errors.some((e) => /status/.test(e))
+      );
+    });
+    assert.equal(stub.calls.length, 2);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('refineFramework：返回精修后的完整框架，prompt 带上现有框架（保留 ID）', async () => {
+  const refined = fixtureFramework();
+  refined.modules.push({ id: 'M4', name: '通知提醒', responsibility: '支付成功与自提提醒', outOfScope: ['短信'] });
+  refined.interfaces.push({ id: 'I4', module: 'M4', name: '发送提醒', method: 'POST', path: '/api/notify', request: 'orderId', response: 'ok' });
+  refined.tasks.push({ id: 'T6', module: 'M4', title: '接入订阅消息', estimate: 3, status: 'todo', blocker: '' });
+
+  const stub = stubDeepSeek([JSON.stringify({ framework: refined })]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await refineFramework({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework(), instruction: '加上到店提醒' });
+      assert.equal(result.framework.modules.length, 4);
+      assert.deepEqual(result.framework.modules.slice(0, 3).map((m) => m.id), ['M1', 'M2', 'M3']);
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /现有框架/);
+      assert.match(user, /M1/);
+      assert.match(user, /加上到店提醒/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+// ────────────── adviseProgress ──────────────
+
+test('adviseProgress：合法建议返回 {advice}，prompt 带上画像与框架', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureAdvice())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await adviseProgress({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework() });
+      assert.deepEqual(Object.keys(result), ['advice']);
+      assert.equal(result.advice.items.length, 3);
+      assert.equal(result.advice.risks.length, 1);
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /需求画像/);
+      assert.match(user, /当前框架/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('adviseProgress：建议不足 3 条两次 → AiError(422)', async () => {
+  const broken = JSON.stringify({ advice: { items: ['只给一条'], risks: [] } });
+  const stub = stubDeepSeek([broken, broken]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => adviseProgress({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework() }),
+        (err) => err instanceof AiError && err.status === 422 && err.detail.errors.some((e) => /advice.items/.test(e))
+      );
+    });
+    assert.equal(stub.calls.length, 2);
+  } finally {
+    stub.restore();
+  }
+});
+
+// ────────────── 守卫 / 配置 ──────────────
+
+test('输入守卫：空 idea / 非法 round / 缺 summary / 缺 framework 都是 400，不发请求', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = () => { calls += 1; throw new Error('测试禁止网络'); };
+  try {
+    await assert.rejects(
+      () => askClarify({ idea: '   ', round: 1 }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_IDEA_REQUIRED'
+    );
+    await assert.rejects(
+      () => askClarify({ idea: '想法', round: 4 }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_ROUND_INVALID'
+    );
+    await assert.rejects(
+      () => generateFramework({ idea: '想法' }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_SUMMARY_REQUIRED'
+    );
+    await assert.rejects(
+      () => refineFramework({ idea: '想法', summary: fixtureSummary() }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_FRAMEWORK_REQUIRED'
+    );
+    await assert.rejects(
+      () => adviseProgress({ idea: '想法', summary: fixtureSummary() }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_FRAMEWORK_REQUIRED'
+    );
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('未配置凭据：503 AI_NOT_CONFIGURED，且一次网络都不发', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = () => { calls += 1; throw new Error('测试禁止网络'); };
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: undefined }, async () => {
+      await assert.rejects(
+        () => askClarify({ idea: '想法', round: 1 }),
+        (err) => err instanceof AiError && err.status === 503 && err.code === 'AI_NOT_CONFIGURED'
+      );
+    });
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('v2 校验器与 AiError 都从 v2 模块导出可用', () => {
+  for (const fn of [validateClarify, validateSummary, validateFramework, validateAdvice]) {
+    assert.equal(typeof fn, 'function');
+  }
+  assert.equal(typeof AiError, 'function');
+  assert.deepEqual(validateSummary({ summary: fixtureSummary() }).errors, []);
+});
+function fixtureIdeaAnalysis() {
+  return {
+    analysis: {
+      verdict: 'caution',
+      summary: '这个想法有真实需求，但食品合规和获客成本决定它能不能做起来。',
+      targetUsers: '熟人小区里的团长和邻居',
+      suggestedScope: ['团长开团与截单', '邻居下单与到店自提', '微信支付', '核销'],
+      notNow: ['线上退款', '多团长分账'],
+      risks: ['食品经营合规没确认，可能上不了线', '团长一人维护，订单多起来后服务成本高'],
+      reasons: ['邻里团购已有真实使用场景，需求不是编出来的', '团长已有信任关系，获客成本低', '一人开发两周只能做最小闭环'],
+      nextSteps: ['先访谈 3 位社区团长，确认开团流程', '用微信群加表格手动跑一次团购验证需求'],
+      successSignals: ['3 位团长愿意连续开 2 周团', '复购邻居占比超过一半'],
+    },
+  };
+}
+
+function fixtureArchitecture() {
+  return {
+    architecture: {
+      layers: [
+        { name: '入口层', responsibility: '小程序页面与路由', folders: ['src/app'] },
+        { name: '业务层', responsibility: '团购、订单与支付规则', folders: ['src/modules'] },
+        { name: '数据层', responsibility: '数据库与持久化', folders: ['src/data'] },
+      ],
+      folders: [
+        { path: 'src/app', purpose: '小程序页面与入口' },
+        { path: 'src/modules/group', purpose: '团购模块' },
+        { path: 'src/modules/order', purpose: '订单模块' },
+        { path: 'src/data', purpose: '数据库访问' },
+        { path: 'tests', purpose: '端到端测试' },
+      ],
+      decisions: [
+        { question: '为什么按业务模块分目录？', choice: 'src/modules/<模块>', why: '模块边界清晰，方便分工与后续拆分' },
+        { question: '为什么先不拆服务？', choice: '单体 + 模块化目录', why: '一人开发两周上线，运维复杂度最低' },
+      ],
+      status: 'draft',
+    },
+  };
+}
+
+// ────────────── 想法验证 ──────────────
+
+test('validateIdeaAnalysis：合法分析通过；verdict / 必填 / 数组数量错误都能被拒', () => {
+  const ok = validateIdeaAnalysis(fixtureIdeaAnalysis());
+  assert.deepEqual(ok.errors, []);
+
+  const bad = fixtureIdeaAnalysis().analysis;
+  bad.verdict = 'maybe';
+  bad.summary = '  ';
+  bad.targetUsers = '';
+  bad.suggestedScope = ['只有一条'];
+  bad.notNow = [];
+  bad.risks = ['1', '2', '3', '4', '5'];
+  bad.reasons = ['1', '2'];
+  bad.nextSteps = ['1', '2', '3', '4', '5'];
+  bad.successSignals = ['只有一条'];
+  const r = validateIdeaAnalysis({ analysis: bad });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /verdict/);
+  assert.match(joined, /summary/);
+  assert.match(joined, /targetUsers/);
+  assert.match(joined, /suggestedScope/);
+  assert.match(joined, /notNow/);
+  assert.match(joined, /risks/);
+  assert.match(joined, /reasons/);
+  assert.match(joined, /nextSteps/);
+  assert.match(joined, /successSignals/);
+});
+
+test('validateIdea：合法输出返回 {analysis}；两次不合法 → AiError(422)', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureIdeaAnalysis())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await validateIdea({ idea: '做一个邻里团购小程序', name: '邻里团购' });
+      assert.deepEqual(Object.keys(result), ['analysis']);
+      assert.equal(result.analysis.verdict, 'caution');
+      assert.equal(result.analysis.suggestedScope.length, 4);
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /邻里团购/);
+    });
+  } finally {
+    stub.restore();
+  }
+
+  const broken = JSON.stringify({ analysis: { verdict: 'maybe', summary: '', targetUsers: '' } });
+  const badStub = stubDeepSeek([broken, broken]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => validateIdea({ idea: '想法' }),
+        (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
+          err.detail.errors.some((e) => /verdict/.test(e))
+      );
+    });
+    assert.equal(badStub.calls.length, 2);
+  } finally {
+    badStub.restore();
+  }
+});
+
+// ────────────── 代码架构设计 ──────────────
+
+test('validateArchitecture：合法架构通过；数量 / 目录重复或非法 / status 都能被拒', () => {
+  const ok = validateArchitecture(fixtureArchitecture());
+  assert.deepEqual(ok.errors, []);
+
+  const bad = fixtureArchitecture().architecture;
+  bad.layers = bad.layers.slice(0, 1);
+  bad.layers[0].folders = [];
+  bad.folders = [
+    { path: 'src/app', purpose: '入口' },
+    { path: 'src/app', purpose: '重复目录' },
+    { path: './modules', purpose: '点开头' },
+    { path: 'src/bad path', purpose: '有空格' },
+  ];
+  bad.decisions = bad.decisions.slice(0, 1);
+  bad.decisions[0].why = '';
+  bad.status = 'done';
+  const r = validateArchitecture({ architecture: bad });
+  const joined = r.errors.join(' | ');
+  assert.match(joined, /layers: 数量/);
+  assert.match(joined, /重复（src\/app）/);
+  assert.match(joined, /必须以字母开头/);
+  assert.match(joined, /不能包含空格/);
+  assert.match(joined, /decisions: 数量/);
+  assert.match(joined, /status/);
+});
+
+test('generateArchitecture：合法输出返回 {architecture}，prompt 带上画像/框架/补充要求', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureArchitecture())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await generateArchitecture({
+        idea: '做一个邻里团购小程序',
+        summary: fixtureSummary(),
+        framework: fixtureFramework(),
+        instruction: '目录按业务模块分',
+      });
+      assert.deepEqual(Object.keys(result), ['architecture']);
+      assert.equal(result.architecture.layers.length, 3);
+      assert.equal(result.architecture.folders.length, 5);
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /需求画像/);
+      assert.match(user, /初步框架/);
+      assert.match(user, /目录按业务模块分/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('generateArchitecture：非法架构两次 → AiError(422)，detail 指向具体字段', async () => {
+  const bad = fixtureArchitecture().architecture;
+  bad.layers = [];
+  bad.folders = [];
+  const broken = JSON.stringify({ architecture: bad });
+  const stub = stubDeepSeek([broken, broken]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      await assert.rejects(
+        () => generateArchitecture({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework() }),
+        (err) => err instanceof AiError && err.status === 422 &&
+          err.detail.errors.some((e) => /architecture.layers/.test(e)) &&
+          err.detail.errors.some((e) => /architecture.folders/.test(e))
+      );
+    });
+    assert.equal(stub.calls.length, 2);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('refineArchitecture：在现有架构上精修，prompt 带上现有架构，保留原有目录', async () => {
+  const refined = fixtureArchitecture().architecture;
+  refined.folders.push({ path: 'src/integrations/wechat', purpose: '微信支付与登录集成' });
+  refined.layers.push({ name: '集成层', responsibility: '对接微信登录与支付', folders: ['src/integrations'] });
+  const stub = stubDeepSeek([JSON.stringify({ architecture: refined })]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const result = await refineArchitecture({
+        idea: '想法',
+        summary: fixtureSummary(),
+        framework: fixtureFramework(),
+        architecture: fixtureArchitecture().architecture,
+        instruction: '把微信集成单独拆一层',
+      });
+      assert.equal(result.architecture.layers.length, 4);
+      assert.ok(result.architecture.folders.some((f) => f.path === 'src/app'), '应保留原有目录');
+      assert.deepEqual(validateArchitecture({ architecture: result.architecture }).errors, []);
+      const user = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(user, /现有架构/);
+      assert.match(user, /src\/app/);
+      assert.match(user, /把微信集成单独拆一层/);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('adviseProgress：可选 github 会进 prompt 并影响建议；不传 github 保持旧行为', async () => {
+  const stub = stubDeepSeek([JSON.stringify(fixtureAdvice()), JSON.stringify(fixtureAdvice())]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+      const withGithub = await adviseProgress({
+        idea: '想法',
+        summary: fixtureSummary(),
+        framework: fixtureFramework(),
+        github: {
+          repo: 'laozhou/linli-group-buy',
+          commits: [{ message: 'feat: 微信登录', author: 'bob', date: '2026-12-04' }],
+          pulls: [{ title: 'feat: 下单接口', state: 'open' }],
+        },
+      });
+      assert.deepEqual(Object.keys(withGithub), ['advice']);
+      const withUser = stub.messages(0).find((m) => m.role === 'user').content;
+      assert.match(withUser, /代码活动/);
+      assert.match(withUser, /laozhou\/linli-group-buy/);
+      assert.match(withUser, /feat: 微信登录/);
+      assert.match(withUser, /feat: 下单接口/);
+
+      await adviseProgress({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework() });
+      const oldUser = stub.messages(1).find((m) => m.role === 'user').content;
+      assert.ok(!oldUser.includes('代码活动'), '旧签名（无 github）不应出现代码活动');
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('新输入守卫：缺 architecture / 非法 github 都是 400，不发请求', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = () => { calls += 1; throw new Error('测试禁止网络'); };
+  try {
+    await assert.rejects(
+      () => generateArchitecture({ idea: '想法', summary: fixtureSummary() }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_FRAMEWORK_REQUIRED'
+    );
+    await assert.rejects(
+      () => refineArchitecture({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework() }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_ARCHITECTURE_REQUIRED'
+    );
+    await assert.rejects(
+      () => adviseProgress({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework(), github: 'not-an-object' }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_GITHUB_INVALID'
+    );
+    await assert.rejects(
+      () => validateIdea({ idea: '   ' }),
+      (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_IDEA_REQUIRED'
+    );
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+

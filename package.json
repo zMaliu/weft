@@ -1,0 +1,27 @@
+{
+  "name": "weft",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "织序 Weft —— AI 辅助的产品工作台：验证想法、澄清需求、生成框架与架构、跟踪进度",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "dev": "node --watch server/index.mjs",
+    "report": "node cli.mjs report",
+    "check": "node cli.mjs check",
+    "check:done": "LOOM_SEED=data/seed-linli-done.json node cli.mjs check",
+    "trace": "node cli.mjs trace",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "spec-driven",
+    "ai",
+    "sdlc",
+    "progress",
+    "traceability"
+  ],
+  "license": "UNLICENSED"
+}

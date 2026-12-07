@@ -1,0 +1,1087 @@
+#!/usr/bin/env node
+// 本地控制台服务：零依赖，只监听回环地址。
+// 与 MLserver 网关的关系：网关按 Host 转发到这里，本服务不做登录（鉴权交给网关）。
+// 数据出口只有一个：buildReport。网页看到的判据与 CLI 看到的必然是同一份。
+
+import { createServer } from 'node:http';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+
+import { fileURLToPath } from 'node:url';
+import { dirname, extname, join, resolve, sep } from 'node:path';
+import { buildReport } from '../src/report.mjs';
+import { makeProject } from '../src/spec/model.mjs';
+import { attributeCommits } from '../src/git/attribution.mjs';
+import { traceEntity } from '../src/trace.mjs';
+import {
+  addManualLink,
+  httpError,
+  listProjects,
+  relativeToApp,
+  resolveProject,
+  saveProject,
+} from '../src/projects.mjs';
+import {
+  createDoc,
+  discardDraft,
+  homePayload,
+  listDocs,
+  promoteDraft,
+  projectPayload,
+  readDoc,
+  saveDraft,
+  seedFromDoc,
+} from '../src/workspace.mjs';
+import {
+  createIdea as createV2Idea,
+  createProject as createV2Project,
+  createProjectFromGithub as createV2ProjectFromGithub,
+  createProjectFromIdea as createV2ProjectFromIdea,
+  findProjectByGithub as findV2ProjectByGithub,
+  listIdeas as listV2Ideas,
+  listProjects as listV2Projects,
+  markIdeaTransferred as markV2IdeaTransferred,
+  projectPayload as v2Payload,
+  readIdea as readV2Idea,
+  readProject as readV2Project,
+  saveAnswers as saveV2Answers,
+  saveArchitecture as saveV2Architecture,
+  saveClarify as saveV2Clarify,
+  saveFramework as saveV2Framework,
+  saveGithub as saveV2Github,
+  saveIdeaAnalysis as saveV2IdeaAnalysis,
+  saveProject as saveV2Project,
+  saveTasks as saveV2Tasks,
+  setStep as setV2Step,
+} from '../src/v2/store.mjs';
+import {
+  ensureProjectGithubFresh,
+  ensureWebhookForDoc,
+  githubSyncState,
+  startAutoSync,
+  syncAll as syncAllGithub,
+  syncProjectByRepo,
+} from '../src/v2/sync.mjs';
+import {
+  clearGithubToken,
+  createIssue as createGithubIssue,
+  createRepo as createGithubRepo,
+  getRepoExtras as getGithubRepoExtras,
+  githubError,
+  githubStatus,
+  getRepo as getGithubRepo,
+  listUserRepos as listGithubRepos,
+  publicBaseUrl,
+  putFile as putGithubFile,
+  repoNameFrom,
+  saveGithubToken,
+  syncRepo as syncGithubRepo,
+  webhookSecret,
+} from '../src/v2/github.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const APP = join(HERE, '..');
+const PUBLIC = join(APP, 'public');
+const VERSION = '1.0.0';
+const BODY_LIMIT = 8 * 1024 * 1024;
+const JOB_TTL = 60 * 60 * 1000;
+
+// AI 生成可能超过 Cloudflare 的 100 秒响应上限，所以走「后台任务 + 轮询」：
+// POST 立即返回 job id，生成在服务端继续跑，客户端短请求轮询结果。
+const jobs = new Map();
+let jobSeq = 0;
+
+function startJob(kind, task) {
+  const id = 'job_' + Date.now().toString(36) + '_' + (jobSeq += 1);
+  const job = { id, kind, status: 'running', startedAt: Date.now(), finishedAt: null, result: null, error: null };
+  jobs.set(id, job);
+  task()
+    .then((result) => {
+      job.status = 'done';
+      job.result = result;
+      job.finishedAt = Date.now();
+    })
+    .catch((err) => {
+      job.status = 'error';
+      job.error = { message: String((err && err.message) || err), detail: err && err.detail };
+      job.finishedAt = Date.now();
+    });
+  return job;
+}
+
+function readJob(id) {
+  const job = jobs.get(id);
+  if (!job) throw httpError(404, '任务不存在：' + id);
+  if (job.finishedAt && Date.now() - job.finishedAt > JOB_TTL) {
+    jobs.delete(id);
+    throw httpError(410, '任务结果已过期');
+  }
+  return {
+    id: job.id,
+    kind: job.kind,
+    status: job.status,
+    elapsedMs: (job.finishedAt || Date.now()) - job.startedAt,
+    result: job.result,
+    error: job.error,
+  };
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+// ── .env：零依赖解析，只补空缺，不覆盖已注入的环境变量 ──────────────
+function loadDotEnv() {
+  const path = join(APP, '.env');
+  try {
+    const text = readFileSync(path, 'utf8');
+    for (const raw of text.split('\n')) {
+      const line = raw.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq < 0) continue;
+      const key = line.slice(0, eq).trim();
+      let value = line.slice(eq + 1).trim();
+      if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+        value = value.slice(1, -1);
+      }
+      if (key && process.env[key] === undefined) process.env[key] = value;
+    }
+  } catch {
+    /* 没有 .env 就只依赖真实环境变量 */
+  }
+}
+
+loadDotEnv();
+
+// ── AI 生成层：懒加载，模块没就绪时服务照常提供只读能力 ────────────
+let aiModulePromise = null;
+function loadAi() {
+  if (!aiModulePromise) {
+    aiModulePromise = import('../src/ai/index.mjs').catch((err) => ({ __error: err }));
+  }
+  return aiModulePromise;
+}
+
+async function requireAi() {
+  const mod = await loadAi();
+  if (mod.__error) {
+    aiModulePromise = null; // 模块可能刚刚落地，下次请求重新尝试加载
+    throw httpError(503, 'AI 生成层未就绪', String((mod.__error && mod.__error.message) || mod.__error));
+  }
+  return mod;
+}
+
+function aiConfigured() {
+  return Boolean(process.env.DEEPSEEK_API_KEY);
+}
+
+// v4 工作区的 AI 能力（澄清追问 / 需求画像 / 框架 / 进度建议）。
+let v2AiPromise = null;
+function loadV2Ai() {
+  if (!v2AiPromise) {
+    v2AiPromise = import('../src/ai/v2.mjs').catch((err) => ({ __error: err }));
+  }
+  return v2AiPromise;
+}
+
+async function requireV2Ai() {
+  const mod = await loadV2Ai();
+  if (mod.__error) {
+    v2AiPromise = null;
+    throw httpError(503, 'AI 能力尚未就绪', String((mod.__error && mod.__error.message) || mod.__error));
+  }
+  return mod;
+}
+
+async function requireV2Doc(id) {
+  if (!id) throw httpError(400, '缺少 project 参数');
+  const doc = await readV2Project(id);
+  if (!doc) throw httpError(404, '项目不存在：' + id);
+  return doc;
+}
+
+async function requireV2Idea(id) {
+  if (!id) throw httpError(400, '缺少 idea 参数');
+  const idea = await readV2Idea(id);
+  if (!idea) throw httpError(404, '想法不存在：' + id);
+  return idea;
+}
+
+// ── 应答工具 ──────────────────────────────────────────────────────
+function send(res, status, body, type) {
+  res.writeHead(status, {
+    'Content-Type': type || 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
+function sendJson(res, status, value) {
+  send(res, status, JSON.stringify(value));
+}
+
+function readRawBody(req, limit = 2 * 1024 * 1024) {
+  return new Promise((resolveBody, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(httpError(413, '请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolveBody(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function readBody(req) {
+  return new Promise((resolveBody, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > BODY_LIMIT) {
+        reject(httpError(413, '请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw.trim()) return resolveBody({});
+      try {
+        resolveBody(JSON.parse(raw));
+      } catch {
+        reject(httpError(400, '请求体不是合法 JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function projectMeta(project) {
+  return {
+    id: project.id,
+    source: project.source,
+    file: relativeToApp(project.file),
+    ai: project.source === 'generated',
+  };
+}
+
+// ── 图谱：一次把所有边算出来，前端只负责渲染 ─────────────────────
+function buildGraph(seed) {
+  const project = makeProject(seed);
+  const report = buildReport(seed);
+  const attribution = attributeCommits(project);
+  const covered = new Set(project.evidence.flatMap((e) => e.accepts || []));
+
+  const scenarios = project.scenarios.map((s) => ({
+    ...s,
+    acceptanceIds: (s.then || []).map((a) => a.id),
+    contractIds: project.contracts.filter((c) => (c.scenarios || []).includes(s.id)).map((c) => c.id),
+  }));
+
+  const contracts = project.contracts.map((c) => ({
+    ...c,
+    taskIds: project.tasks.filter((t) => (t.contractIds || []).includes(c.id)).map((t) => t.id),
+    scenarioTitles: (c.scenarios || []).map((sid) => project.scenarioIndex.get(sid)?.title || sid),
+  }));
+
+  const tasks = project.tasks.map((t) => ({
+    ...t,
+    evidenceIds: project.evidence.filter((e) => e.task === t.id).map((e) => e.id),
+    commitShas: attribution.rows.filter((r) => r.taskId === t.id && r.confidence === 1).map((r) => r.sha),
+    contractIds: t.contractIds || [],
+  }));
+
+  const modules = project.modules.map((m) => ({
+    ...m,
+    scenarioIds: project.scenarios.filter((s) => s.module === m.id).map((s) => s.id),
+    taskIds: project.tasks.filter((t) => t.module === m.id).map((t) => t.id),
+  }));
+
+  const acceptances = project.acceptances.map((a) => ({
+    ...a,
+    covered: covered.has(a.id),
+    evidenceIds: project.evidence.filter((e) => (e.accepts || []).includes(a.id)).map((e) => e.id),
+  }));
+
+  const evidence = project.evidence.map((e) => ({
+    ...e,
+    taskTitle: project.taskIndex.get(e.task)?.title || null,
+  }));
+
+  return {
+    project: project.project,
+    integrity: report.integrity,
+    check: report.check,
+    stats: report.stats,
+    modules,
+    scenarios,
+    acceptances,
+    contracts,
+    tasks,
+    evidence,
+    commits: attribution.rows,
+    attribution: {
+      total: attribution.total,
+      attributed: attribution.attributed,
+      orphaned: attribution.orphaned,
+      rate: attribution.rate,
+      orphans: attribution.orphans,
+      rule: attribution.rule,
+    },
+  };
+}
+
+// ── API 路由 ─────────────────────────────────────────────────────
+function renderProjectReadme(doc) {
+  const summary = doc.clarify && doc.clarify.summary ? doc.clarify.summary : {};
+  const framework = doc.framework || {};
+  const lines = [
+    '# ' + doc.project.name,
+    '',
+    '> ' + doc.project.idea,
+    '',
+    '## 由织序 Weft 管理',
+    '',
+    '- 当前步骤：' + doc.project.step,
+    '- 需求画像：' + (summary.goal || '待补充'),
+    '- 模块：' + (framework.modules || []).length + ' 个',
+    '- 接口：' + (framework.interfaces || []).length + ' 个',
+    '- 任务：' + (framework.tasks || []).length + ' 个',
+    '',
+    '<!-- 这个仓库由织序 Weft 创建，项目信息会随 Weft 同步。 -->',
+    '',
+  ];
+  return lines.join('\n');
+}
+
+async function bootstrapGithubProject(doc, { privateRepo = true } = {}) {
+  const status = await githubStatus();
+  if (!status.connected) return { github: null, error: null };
+  try {
+    const repo = await createGithubRepo({
+      name: repoNameFrom(doc.project.name, 'loom-' + doc.project.id.slice(0, 8)),
+      privateRepo,
+      description: doc.project.idea,
+    });
+    doc.github = repo;
+    await saveV2Github(doc, repo);
+    void ensureWebhookForDoc(doc).catch(() => {});
+    try {
+      await putGithubFile(repo.fullName, 'README.md', renderProjectReadme(doc), 'chore: init from Weft');
+    } catch {
+      /* README 推送失败不阻塞建仓 */
+    }
+    return { github: doc.github, error: null };
+  } catch (err) {
+    return { github: null, error: err.message };
+  }
+}
+
+async function handleApi(req, res, url) {
+  const path = url.pathname;
+  const method = req.method;
+
+  // GitHub Webhook：不依赖门户 session，用 HMAC 校验（网关只放行这一个路径）。
+  if (path === '/api/github/webhook' && method === 'POST') {
+    const raw = await readRawBody(req);
+    const secret = await webhookSecret();
+    const signature = String(req.headers['x-hub-signature-256'] || '');
+    const expected = 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex');
+    const ok = signature.length === expected.length && timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+    if (!ok) return sendJson(res, 401, { error: 'bad signature' });
+    let payload = null;
+    try { payload = JSON.parse(raw.toString('utf8')); } catch { return sendJson(res, 400, { error: 'bad payload' }); }
+    const fullName = payload && payload.repository && payload.repository.full_name;
+    if (fullName) void syncProjectByRepo(fullName);
+    return sendJson(res, 202, { ok: true, event: req.headers['x-github-event'] || '' });
+  }
+
+  // ── v5 想法验证区 + 设置 ─────────────────────────────────────────
+  if (path === '/api/v2/ideas' && method === 'GET') {
+    return sendJson(res, 200, { ideas: await listV2Ideas() });
+  }
+
+  if (path === '/api/v2/ideas' && method === 'POST') {
+    const body = await readBody(req);
+    const idea = await createV2Idea({ idea: body.idea, name: body.name });
+    return sendJson(res, 201, { ok: true, idea: { id: idea.id, name: idea.name, idea: idea.idea, status: idea.status } });
+  }
+
+  if (path === '/api/v2/idea' && method === 'GET') {
+    const idea = await requireV2Idea(url.searchParams.get('id'));
+    return sendJson(res, 200, { idea, analysis: idea.analysis });
+  }
+
+  if (path === '/api/v2/ideas/analyze' && method === 'POST') {
+    const body = await readBody(req);
+    const idea = await requireV2Idea(body.idea);
+    const ai = await requireV2Ai();
+    const job = startJob('v2:idea', async () => {
+      const res = await ai.validateIdea({ idea: idea.idea, name: idea.name });
+      await saveV2IdeaAnalysis(idea.id, res.analysis);
+      return { analysis: res.analysis };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/ideas/transfer' && method === 'POST') {
+    const body = await readBody(req);
+    const idea = await requireV2Idea(body.idea);
+    if (!idea.analysis) throw httpError(409, '先完成想法验证，再转入主工作区');
+    if (idea.projectId) throw httpError(409, '这个想法已经转入主工作区：' + idea.projectId);
+    const doc = await createV2ProjectFromIdea(idea);
+    await markV2IdeaTransferred(idea.id, doc.project.id);
+    const boot = await bootstrapGithubProject(doc);
+    return sendJson(res, 201, {
+      ok: true,
+      project: { id: doc.project.id, name: doc.project.name, step: doc.project.step },
+      github: boot.github,
+      githubError: boot.error,
+    });
+  }
+
+  if (path === '/api/v2/github/repos' && method === 'GET') {
+    const status = await githubStatus();
+    if (!status.connected) return sendJson(res, 200, { connected: false, login: null, repos: [] });
+    const repos = await listGithubRepos();
+    const out = [];
+    for (const repo of repos) {
+      const existing = await findV2ProjectByGithub(repo.fullName);
+      out.push({ ...repo, projectId: existing ? existing.project.id : null });
+    }
+    return sendJson(res, 200, { connected: true, login: status.login, repos: out });
+  }
+
+  async function importGithubOne(fullName) {
+    const existing = await findV2ProjectByGithub(fullName);
+    if (existing) return { skipped: true, fullName, projectId: existing.project.id, name: existing.project.name };
+    const [owner, repo] = fullName.split('/');
+    if (!owner || !repo) throw httpError(400, '仓库格式应为 owner/repo');
+    const [synced, extras] = await Promise.all([
+      syncGithubRepo({ owner, repo }),
+      getGithubRepoExtras(fullName),
+    ]);
+    const doc = await createV2ProjectFromGithub({
+      ...synced,
+      fullName,
+      languages: extras.languages,
+      folders: extras.folders,
+    });
+    void ensureWebhookForDoc(doc).catch(() => {});
+    return { skipped: false, fullName, projectId: doc.project.id, name: doc.project.name };
+  }
+
+  if (path === '/api/v2/github/import' && method === 'POST') {
+    const body = await readBody(req);
+    const fullName = String(body.repo || '').trim().replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, '');
+    if (!/^[^/]+\/[^/]+$/.test(fullName)) throw httpError(400, '仓库格式应为 owner/repo');
+    const result = await importGithubOne(fullName);
+    return sendJson(res, result.skipped ? 200 : 201, { ok: true, ...result });
+  }
+
+  if (path === '/api/v2/github/import-all' && method === 'POST') {
+    const body = await readBody(req);
+    const includePrivate = body.includePrivate !== false;
+    const includeForks = body.includeForks !== false;
+    const job = startJob('v2:import-all', async () => {
+      const all = await listGithubRepos();
+      const targets = all.filter((r) => !r.archived && (includePrivate || !r.private) && (includeForks || !r.fork));
+      const imported = [];
+      const skipped = [];
+      const failed = [];
+      for (let i = 0; i < targets.length; i += 3) {
+        const chunk = targets.slice(i, i + 3);
+        await Promise.all(chunk.map(async (repo) => {
+          try {
+            const result = await importGithubOne(repo.fullName);
+            if (result.skipped) skipped.push({ fullName: repo.fullName, projectId: result.projectId });
+            else imported.push({ fullName: repo.fullName, projectId: result.projectId, name: result.name });
+          } catch (err) {
+            failed.push({ fullName: repo.fullName, error: err.message });
+          }
+        }));
+      }
+      return { total: targets.length, imported, skipped, failed };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/settings' && method === 'GET') {
+    const github = await githubStatus();
+    if (github.connected) github.webhookUrl = publicBaseUrl() + '/api/github/webhook';
+    return sendJson(res, 200, { github });
+  }
+
+  if (path === '/api/v2/settings/github' && method === 'POST') {
+    const body = await readBody(req);
+    const github = await saveGithubToken(body.token);
+    return sendJson(res, 200, { ok: true, github });
+  }
+
+  if (path === '/api/v2/settings/github' && method === 'DELETE') {
+    return sendJson(res, 200, { ok: true, github: await clearGithubToken() });
+  }
+
+  // ── v4 工作台：澄清 → 框架 → 架构 → 进度 ─────────────────────────
+  if (path === '/api/v2/home' && method === 'GET') {
+    return sendJson(res, 200, { projects: await listV2Projects() });
+  }
+
+  if (path === '/api/v2/projects' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await createV2Project({ idea: body.idea, name: body.name });
+    const boot = await bootstrapGithubProject(doc, { privateRepo: body.private !== false });
+    return sendJson(res, 201, {
+      ok: true,
+      project: { id: doc.project.id, name: doc.project.name, step: doc.project.step },
+      github: boot.github,
+      githubError: boot.error,
+    });
+  }
+
+  if (path === '/api/v2/project' && method === 'GET') {
+    const doc = await requireV2Doc(url.searchParams.get('id'));
+    if (doc.github) ensureProjectGithubFresh(doc.project.id).catch(() => {});
+    return sendJson(res, 200, v2Payload(doc));
+  }
+
+  if (path === '/api/v2/project/github' && method === 'GET') {
+    const doc = await requireV2Doc(url.searchParams.get('id'));
+    if (doc.github) ensureProjectGithubFresh(doc.project.id).catch(() => {});
+    return sendJson(res, 200, { github: doc.github, sync: githubSyncState() });
+  }
+
+  if (path === '/api/v2/github/status' && method === 'GET') {
+    return sendJson(res, 200, { github: await githubStatus(), sync: githubSyncState() });
+  }
+
+  if (path === '/api/v2/github/sync-all' && method === 'POST') {
+    const job = startJob('v2:sync-all', () => syncAllGithub('manual'));
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/clarify/ask' && method === 'POST') {
+    const body = await readBody(req);
+    let doc = await requireV2Doc(body.project);
+    const hasAnswers = Array.isArray(body.answers) && body.answers.length > 0;
+    if (hasAnswers) doc = await saveV2Answers(doc, body.answers);
+    const round = hasAnswers ? doc.clarify.round + 1 : doc.clarify.round;
+    const ai = await requireV2Ai();
+    const job = startJob('v2:clarify', async () => {
+      const res = await ai.askClarify({ idea: doc.project.idea, name: doc.project.name, round, previous: doc.clarify.qa });
+      const fresh = await requireV2Doc(doc.project.id);
+      const done = Boolean(res.done) || round > 3 || !Array.isArray(res.questions) || res.questions.length === 0;
+      fresh.clarify.round = round;
+      fresh.clarify.questions = done ? [] : res.questions;
+      fresh.clarify.status = done ? 'ready' : 'asking';
+      await saveV2Project(fresh);
+      return { questions: done ? [] : res.questions, done, note: res.note || '', round };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/clarify/summary' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const ai = await requireV2Ai();
+    const job = startJob('v2:summary', async () => {
+      const res = await ai.summarize({ idea: doc.project.idea, name: doc.project.name, qa: doc.clarify.qa });
+      const fresh = await requireV2Doc(doc.project.id);
+      fresh.clarify.summary = res.summary;
+      fresh.clarify.status = 'ready';
+      await saveV2Project(fresh);
+      return { summary: res.summary };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/clarify/save-summary' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    await saveV2Clarify(doc, { summary: body.summary });
+    return sendJson(res, 200, { ok: true, ...v2Payload(await requireV2Doc(doc.project.id)) });
+  }
+
+  if (path === '/api/v2/clarify/confirm' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    doc.clarify.status = 'confirmed';
+    await saveV2Project(doc);
+    const next = await setV2Step(doc, 'framework');
+    return sendJson(res, 200, { ok: true, ...v2Payload(next) });
+  }
+
+  if (path === '/api/v2/framework/generate' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const ai = await requireV2Ai();
+    const job = startJob('v2:framework', async () => {
+      const res = await ai.generateFramework({ idea: doc.project.idea, summary: doc.clarify.summary, instruction: body.instruction || '' });
+      const fresh = await requireV2Doc(doc.project.id);
+      await saveV2Framework(fresh, res.framework);
+      return { framework: (await requireV2Doc(doc.project.id)).framework };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/framework/refine' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const ai = await requireV2Ai();
+    const job = startJob('v2:refine', async () => {
+      const res = await ai.refineFramework({
+        idea: doc.project.idea,
+        summary: doc.clarify.summary,
+        framework: body.framework || doc.framework,
+        instruction: body.instruction || '',
+      });
+      const fresh = await requireV2Doc(doc.project.id);
+      await saveV2Framework(fresh, res.framework);
+      return { framework: (await requireV2Doc(doc.project.id)).framework };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/framework/save' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    await saveV2Framework(doc, body.framework || {});
+    return sendJson(res, 200, { ok: true, ...v2Payload(await requireV2Doc(doc.project.id)) });
+  }
+
+  if (path === '/api/v2/framework/confirm' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    doc.framework.status = 'confirmed';
+    await saveV2Project(doc);
+    const next = await setV2Step(doc, 'architecture');
+    return sendJson(res, 200, { ok: true, ...v2Payload(next) });
+  }
+
+  if (path === '/api/v2/architecture/generate' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const ai = await requireV2Ai();
+    const job = startJob('v2:architecture', async () => {
+      const res = await ai.generateArchitecture({
+        idea: doc.project.idea,
+        summary: doc.clarify.summary,
+        framework: doc.framework,
+        instruction: body.instruction || '',
+      });
+      const fresh = await requireV2Doc(doc.project.id);
+      await saveV2Architecture(fresh, res.architecture);
+      return { architecture: (await requireV2Doc(doc.project.id)).architecture };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/architecture/refine' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const ai = await requireV2Ai();
+    const job = startJob('v2:architecture-refine', async () => {
+      const res = await ai.refineArchitecture({
+        idea: doc.project.idea,
+        summary: doc.clarify.summary,
+        framework: doc.framework,
+        architecture: body.architecture || doc.architecture,
+        instruction: body.instruction || '',
+      });
+      const fresh = await requireV2Doc(doc.project.id);
+      await saveV2Architecture(fresh, res.architecture);
+      return { architecture: (await requireV2Doc(doc.project.id)).architecture };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/v2/architecture/save' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    await saveV2Architecture(doc, body.architecture || {});
+    return sendJson(res, 200, { ok: true, ...v2Payload(await requireV2Doc(doc.project.id)) });
+  }
+
+  if (path === '/api/v2/architecture/confirm' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    doc.architecture.status = 'confirmed';
+    await saveV2Project(doc);
+    let warning = null;
+    if (!doc.github) {
+      const status = await githubStatus();
+      if (status.connected) {
+        try {
+          const repo = await createGithubRepo({ name: repoNameFrom(doc.project.name, 'loom-' + doc.project.id.slice(0, 8)), privateRepo: true, description: doc.project.idea });
+          doc.github = repo;
+          await saveV2Github(doc, repo);
+          void ensureWebhookForDoc(doc).catch(() => {});
+          try {
+            await putGithubFile(repo.fullName, 'README.md', renderProjectReadme(doc), 'chore: init from Weft');
+          } catch {
+            /* 不阻塞 */
+          }
+        } catch (err) {
+          warning = '仓库没有创建成功：' + err.message;
+        }
+      }
+    }
+    const next = await setV2Step(doc, 'progress');
+    return sendJson(res, 200, { ok: true, githubWarning: warning, ...v2Payload(next) });
+  }
+
+  if (path === '/api/v2/project/github/create' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    if (doc.github) return sendJson(res, 409, { error: '这个项目已经关联仓库：' + doc.github.fullName });
+    const repo = await createGithubRepo({
+      name: repoNameFrom(body.name || doc.project.name, 'loom-' + doc.project.id.slice(0, 8)),
+      privateRepo: body.private !== false,
+      description: doc.project.idea,
+    });
+    const next = await saveV2Github(doc, repo);
+    return sendJson(res, 200, { ok: true, github: next.github });
+  }
+
+  if (path === '/api/v2/project/github/link' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const fullName = String(body.repo || '').trim().replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, '');
+    if (!/^[^/]+\/[^/]+$/.test(fullName)) throw httpError(400, '仓库格式应为 owner/repo');
+    const repo = await getGithubRepo(fullName);
+    const next = await saveV2Github(doc, repo);
+    return sendJson(res, 200, { ok: true, github: next.github });
+  }
+
+  if (path === '/api/v2/project/github/sync' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    if (!doc.github) throw httpError(400, '这个项目还没有关联仓库');
+    const repo = await syncGithubRepo(doc.github);
+    const next = await saveV2Github(doc, repo);
+    return sendJson(res, 200, { ok: true, github: next.github });
+  }
+
+  if (path === '/api/v2/project/github/issues' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    if (!doc.github) throw httpError(400, '这个项目还没有关联仓库');
+    const created = [];
+    for (const task of doc.framework.tasks || []) {
+      if (task.issue) continue;
+      const issue = await createGithubIssue(doc.github.fullName, {
+        title: task.title,
+        body: '来自 Weft 任务 ' + task.id + '：' + task.title + (task.note ? '\n\n' + task.note : ''),
+      });
+      task.issue = issue.number;
+      created.push({ taskId: task.id, number: issue.number, url: issue.url });
+    }
+    await saveV2Project(doc);
+    return sendJson(res, 200, { ok: true, created, tasks: doc.framework.tasks });
+  }
+
+  if (path === '/api/v2/progress/save' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const next = await saveV2Tasks(doc, body.tasks || []);
+    return sendJson(res, 200, { ok: true, ...v2Payload(next) });
+  }
+
+  if (path === '/api/v2/progress/advice' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireV2Doc(body.project);
+    const ai = await requireV2Ai();
+    const job = startJob('v2:advice', async () => {
+      const github = doc.github ? {
+        repo: doc.github.fullName,
+        commits: (doc.github.commits || []).slice(0, 5),
+        pulls: (doc.github.pulls || []).slice(0, 5),
+      } : null;
+      const res = await ai.adviseProgress({ idea: doc.project.idea, summary: doc.clarify.summary, framework: doc.framework, github });
+      const fresh = await requireV2Doc(doc.project.id);
+      fresh.progress.advice = { at: new Date().toISOString(), items: res.advice.items || [], risks: res.advice.risks || [] };
+      await saveV2Project(fresh);
+      return { advice: fresh.progress.advice };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  // ── v3 工作区：主页 + 四阶段（基准版 / 修改版） ──────────────────
+  if (path === '/api/home' && method === 'GET') {
+    return sendJson(res, 200, homePayload(await listDocs()));
+  }
+
+  if (path === '/api/project' && method === 'GET') {
+    const doc = await requireDoc(url.searchParams.get('id'));
+    return sendJson(res, 200, projectPayload(doc));
+  }
+
+  if (path === '/api/project/draft' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireDoc(body.project);
+    await saveDraft(doc, body.node, body.draft);
+    return sendJson(res, 200, { ok: true, ...projectPayload(doc) });
+  }
+
+  if (path === '/api/project/discard' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireDoc(body.project);
+    await discardDraft(doc, body.node);
+    return sendJson(res, 200, { ok: true, ...projectPayload(doc) });
+  }
+
+  if (path === '/api/project/promote' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireDoc(body.project);
+    await promoteDraft(doc, body.node);
+    return sendJson(res, 200, { ok: true, ...projectPayload(doc) });
+  }
+
+  if (path === '/api/project/refine' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await requireDoc(body.project);
+    const node = String(body.node || '');
+    if (!['node1', 'node2', 'node3', 'node4'].includes(node)) throw httpError(400, '未知阶段：' + node);
+    const fresh0 = await requireDoc(doc.project.id);
+    const nodes = ['node1', 'node2', 'node3', 'node4'];
+    const index = nodes.indexOf(node);
+    if (index > 0 && !fresh0.stages[nodes[index - 1]].baseline) {
+      throw httpError(409, '上一阶段还没有基准版，先把它定下来');
+    }
+    if (body.draft) await saveDraft(fresh0, node, body.draft);
+    let fresh = await requireDoc(doc.project.id);
+    // 没有修改版时，AI 可以基于基准版（或空模板）直接产出一份修改版。
+    if (!fresh.stages[node].draft) {
+      await saveDraft(fresh, node, fresh.stages[node].baseline || {});
+      fresh = await requireDoc(doc.project.id);
+    }
+    const currentDraft = fresh.stages[node].draft;
+    if (!currentDraft) throw httpError(409, '请先创建修改版，再让 AI 完善');
+    const mod = await requireAi();
+    if (typeof mod.refineStage !== 'function') throw httpError(503, 'AI 精修能力尚未就绪');
+    const seed = seedFromDoc(fresh);
+    const idea = fresh.project.idea || seed.node1.idea || '';
+    const instruction = typeof body.instruction === 'string' ? body.instruction.trim().slice(0, 500) : '';
+    const job = startJob('refine:' + node, async () => {
+      const result = await mod.refineStage({ node, idea, seed, draft: currentDraft, instruction });
+      const latest = await requireDoc(doc.project.id);
+      await saveDraft(latest, node, result.draft);
+      return { node, draft: result.draft, usage: result.usage, model: result.model };
+    });
+    return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+  }
+
+  if (path === '/api/projects' && method === 'POST') {
+    const body = await readBody(req);
+    const doc = await createDoc({ idea: body.idea, name: body.name });
+    return sendJson(res, 201, { ok: true, project: { id: doc.project.id, name: doc.project.name } });
+  }
+
+  if (path === '/api/projects' && method === 'GET') {
+    return sendJson(res, 200, await listProjects());
+  }
+
+  if (path === '/api/report' && method === 'GET') {
+    const project = await resolveProject(url.searchParams.get('project'));
+    return sendJson(res, 200, { ...buildReport(project.seed), meta: projectMeta(project) });
+  }
+
+  if (path === '/api/graph' && method === 'GET') {
+    const project = await resolveProject(url.searchParams.get('project'));
+    return sendJson(res, 200, { ...buildGraph(project.seed), meta: projectMeta(project) });
+  }
+
+  if (path === '/api/trace' && method === 'GET') {
+    const project = await resolveProject(url.searchParams.get('project'));
+    const id = url.searchParams.get('id');
+    if (!id) throw httpError(400, '缺少 id 参数');
+    const entity = traceEntity(makeProject(project.seed), id);
+    if (!entity) throw httpError(404, '图谱中找不到：' + id);
+    return sendJson(res, 200, { ...entity, meta: projectMeta(project) });
+  }
+
+  if (path === '/api/check' && method === 'GET') {
+    const project = await resolveProject(url.searchParams.get('project'));
+    const report = buildReport(project.seed);
+    return sendJson(res, report.check.ok ? 200 : 422, {
+      ok: report.check.ok,
+      ...report.check,
+      integrity: report.integrity,
+      project: report.project.id,
+      meta: projectMeta(project),
+    });
+  }
+
+  if (path === '/api/attribution/link' && method === 'POST') {
+    const body = await readBody(req);
+    const project = await resolveProject(body.project || url.searchParams.get('project'));
+    const result = await addManualLink({
+      projectId: project.id,
+      sha: body.sha,
+      task: body.task,
+      reason: body.reason,
+      by: body.by,
+    });
+    const report = buildReport((await resolveProject(project.id)).seed);
+    return sendJson(res, 200, { ok: true, link: result.link, attribution: report.attribution });
+  }
+
+  if (path === '/api/ai/jobs' && method === 'POST') {
+    const body = await readBody(req);
+    const kind = String(body.kind || '').trim();
+    requireIdea(body.idea);
+    const mod = await requireAi();
+    const idea = String(body.idea).trim();
+    if (kind === 'idea') {
+      const job = startJob(kind, () => mod.generateNode1({ idea }));
+      return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+    }
+    if (kind === 'scenarios') {
+      if (!body.node1) throw httpError(400, '缺少 node1');
+      const job = startJob(kind, () => mod.generateNode2({ idea, node1: body.node1 }));
+      return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+    }
+    if (kind === 'contracts') {
+      if (!body.node1 || !body.node2) throw httpError(400, '缺少 node1 / node2');
+      const job = startJob(kind, () => mod.generateNode3({ idea, node1: body.node1, node2: body.node2 }));
+      return sendJson(res, 202, { ok: true, job: readJob(job.id) });
+    }
+    throw httpError(400, '未知任务类型：' + kind);
+  }
+
+  if (path.startsWith('/api/ai/jobs/') && method === 'GET') {
+    const id = path.slice('/api/ai/jobs/'.length);
+    return sendJson(res, 200, { ok: true, job: readJob(id) });
+  }
+
+  if (path === '/api/ai/status' && method === 'GET') {
+    const mod = await loadAi();
+    if (mod.__error) {
+      aiModulePromise = null;
+      return sendJson(res, 200, { configured: false, model: null, error: 'AI 生成层未就绪' });
+    }
+    return sendJson(res, 200, { ...mod.aiStatus(), keyPresent: aiConfigured() });
+  }
+
+  if (path === '/api/ai/idea' && method === 'POST') {
+    const body = await readBody(req);
+    requireIdea(body.idea);
+    const mod = await requireAi();
+    const result = await mod.generateNode1({ idea: String(body.idea).trim() });
+    return sendJson(res, 200, { ok: true, stage: 'node1', ...result });
+  }
+
+  if (path === '/api/ai/scenarios' && method === 'POST') {
+    const body = await readBody(req);
+    requireIdea(body.idea);
+    if (!body.node1) throw httpError(400, '缺少 node1（先做节点一）');
+    const mod = await requireAi();
+    const result = await mod.generateNode2({ idea: String(body.idea).trim(), node1: body.node1 });
+    return sendJson(res, 200, { ok: true, stage: 'node2', ...result });
+  }
+
+  if (path === '/api/ai/contracts' && method === 'POST') {
+    const body = await readBody(req);
+    requireIdea(body.idea);
+    if (!body.node1 || !body.node2) throw httpError(400, '缺少 node1 / node2（先做前两关）');
+    const mod = await requireAi();
+    const result = await mod.generateNode3({ idea: String(body.idea).trim(), node1: body.node1, node2: body.node2 });
+    return sendJson(res, 200, { ok: true, stage: 'node3', ...result });
+  }
+
+  throw httpError(404, '未知接口：' + path);
+}
+
+async function requireDoc(id) {
+  if (!id) throw httpError(400, '缺少 project 参数');
+  const doc = await readDoc(id);
+  if (!doc) throw httpError(404, '项目不存在：' + id);
+  return doc;
+}
+
+function requireIdea(idea) {
+  if (!idea || typeof idea !== 'string' || idea.trim().length < 8) {
+    throw httpError(400, '请用一句话说清「要做成什么」（至少 8 个字）');
+  }
+}
+
+// ── 静态资源 ─────────────────────────────────────────────────────
+async function serveStatic(req, res, url) {
+  const path = url.pathname === '/' ? '/index.html' : url.pathname;
+  const file = resolve(PUBLIC, '.' + path);
+  if (file !== resolve(PUBLIC) && !file.startsWith(resolve(PUBLIC) + sep)) {
+    throw httpError(403, 'forbidden');
+  }
+  try {
+    const body = await readFile(file);
+    return send(res, 200, body, MIME[extname(file)] || 'application/octet-stream');
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    // 前端是单页应用：未知路径回落到 index.html
+    if (!extname(path)) {
+      const html = await readFile(join(PUBLIC, 'index.html'));
+      return send(res, 200, html, MIME['.html']);
+    }
+    throw httpError(404, 'not found: ' + path);
+  }
+}
+
+// ── 服务 ─────────────────────────────────────────────────────────
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://127.0.0.1');
+  try {
+    if (url.pathname === '/healthz') {
+      return sendJson(res, 200, { ok: true, app: 'weft', version: VERSION, ai: { configured: aiConfigured() } });
+    }
+    if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
+    return await serveStatic(req, res, url);
+  } catch (err) {
+    const status = Number(err && err.status) || 500;
+    const payload = { error: String((err && err.message) || err) };
+    if (err && err.detail) payload.detail = err.detail;
+    if (status >= 500) console.error('[weft]', req.method, url.pathname, err);
+    return sendJson(res, status, payload);
+  }
+});
+
+server.requestTimeout = 300000;
+server.headersTimeout = 60000;
+
+export function startServer() {
+  const port = Number(process.env.PORT || 3410);
+  const host = process.env.HOST || '127.0.0.1';
+  const interval = Number(process.env.LOOM_GITHUB_SYNC_MS || 60 * 1000);
+  startAutoSync(interval > 0 ? interval : 60 * 1000);
+  server.listen(port, host, () => {
+    console.log('织序 Weft  http://' + host + ':' + port);
+    console.log('  /api/report   四关判据与进度');
+    console.log('  /api/graph    规格图谱与追溯');
+    console.log('  /api/ai/*     DeepSeek 生成层' + (aiConfigured() ? '' : '（未配置 key）'));
+    console.log('  /healthz      健康检查');
+  });
+  return server;
+}
+
+if (process.argv[1] && process.argv[1].endsWith('server/index.mjs')) startServer();

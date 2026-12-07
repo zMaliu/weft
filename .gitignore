@@ -1,0 +1,13 @@
+node_modules/
+.DS_Store
+*.log
+.env
+data/runtime/*.json
+!data/runtime/.gitkeep
+data/projects/*.json
+!data/projects/.gitkeep
+data/v2/projects/*.json
+!data/v2/projects/.gitkeep
+data/v2/ideas/*.json
+!data/v2/ideas/.gitkeep
+data/v2/settings.json

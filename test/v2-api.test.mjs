@@ -1,0 +1,133 @@
+// v4 API：创建 → 澄清保存 → 框架保存/确认 → 进度保存（AI 动作单独由 v2-ai 测试覆盖）
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+let server;
+let base;
+let dir;
+
+test.before(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'loom-v2-api-'));
+  process.env.LOOM_V2_DATA_DIR = join(dir, 'projects');
+  process.env.LOOM_V2_IDEA_DIR = join(dir, 'ideas');
+  process.env.LOOM_V2_SETTINGS = join(dir, 'settings.json');
+  delete process.env.GITHUB_TOKEN;
+  process.env.PORT = '0';
+  process.env.HOST = '127.0.0.1';
+  const mod = await import('../server/index.mjs');
+  server = mod.startServer();
+  await new Promise((resolve) => { if (server.listening) return resolve(); server.once('listening', resolve); });
+  base = 'http://127.0.0.1:' + server.address().port;
+});
+
+test.after(async () => {
+  if (server) {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+  if (dir) await rm(dir, { recursive: true, force: true });
+});
+
+const get = async (path) => {
+  const res = await fetch(base + path);
+  return { status: res.status, body: await res.json() };
+};
+const post = async (path, body) => {
+  const res = await fetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  return { status: res.status, body: await res.json() };
+};
+
+test('v4 主页为空 → 创建项目 → 读取项目', async () => {
+  const empty = await get('/api/v2/home');
+  assert.equal(empty.status, 200);
+  assert.deepEqual(empty.body.projects, []);
+
+  const created = await post('/api/v2/projects', { idea: '做一个社区花店的预订与自提小程序', name: '花店预订' });
+  assert.equal(created.status, 201);
+  const id = created.body.project.id;
+  const one = await get('/api/v2/project?id=' + id);
+  assert.equal(one.status, 200);
+  assert.equal(one.body.project.step, 'clarify');
+  assert.equal(one.body.clarify.status, 'asking');
+});
+
+test('v4 流程：澄清摘要 → 确认 → 框架保存/确认 → 进度保存', async () => {
+  const created = await post('/api/v2/projects', { idea: '做一个自由摄影师的档期与选片工具' });
+  const id = created.body.project.id;
+
+  const summary = await post('/api/v2/clarify/save-summary', {
+    project: id,
+    summary: { users: '自由摄影师', goal: '管档期与选片', inScope: ['档期'], outOfScope: ['修图'], constraints: [], success: [] },
+  });
+  assert.equal(summary.status, 200);
+  assert.equal(summary.body.clarify.summary.users, '自由摄影师');
+
+  const confirmed = await post('/api/v2/clarify/confirm', { project: id });
+  assert.equal(confirmed.status, 200);
+  assert.equal(confirmed.body.project.step, 'framework');
+
+  const saved = await post('/api/v2/framework/save', {
+    project: id,
+    framework: {
+      modules: [{ id: 'M1', name: '档期', responsibility: '维护拍摄档期' }],
+      tech: [{ name: 'Node', why: '简单' }],
+      interfaces: [{ name: '查询档期', module: 'M1', method: 'GET', path: '/slots' }],
+      tasks: [{ title: '档期页', module: 'M1', status: 'todo' }],
+    },
+  });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.framework.tasks.length, 1);
+
+  const frameworkConfirmed = await post('/api/v2/framework/confirm', { project: id });
+  assert.equal(frameworkConfirmed.body.project.step, 'architecture');
+
+  const architecture = await post('/api/v2/architecture/save', {
+    project: id,
+    architecture: {
+      layers: [{ name: '界面', responsibility: '页面', folders: ['src/pages'] }],
+      folders: [{ path: 'src/pages', purpose: '页面' }],
+      decisions: [{ question: '存储？', choice: 'JSON', why: '先跑通' }],
+    },
+  });
+  assert.equal(architecture.status, 200);
+
+  const architectureConfirmed = await post('/api/v2/architecture/confirm', { project: id });
+  assert.equal(architectureConfirmed.body.project.step, 'progress');
+
+  const progress = await post('/api/v2/progress/save', {
+    project: id,
+    tasks: [{ ...saved.body.framework.tasks[0], status: 'blocked', blocker: '等设计稿' }],
+  });
+  assert.equal(progress.status, 200);
+  assert.equal(progress.body.stats.blocked, 1);
+
+  const home = await get('/api/v2/home');
+  assert.ok(home.body.projects.some((p) => p.id === id));
+});
+
+test('v4 未知项目：404', async () => {
+  const res = await get('/api/v2/project?id=p_00000000');
+  assert.equal(res.status, 404);
+});
+
+test('v5 想法验证：创建 → 未分析不能转入；设置默认未连接 GitHub', async () => {
+  const created = await post('/api/v2/ideas', { idea: '做一个帮小区邻居团购的小程序', name: '邻里团购' });
+  assert.equal(created.status, 201);
+  const id = created.body.idea.id;
+  const one = await get('/api/v2/idea?id=' + id);
+  assert.equal(one.status, 200);
+  assert.equal(one.body.analysis, null);
+
+  const transfer = await post('/api/v2/ideas/transfer', { idea: id });
+  assert.equal(transfer.status, 409);
+
+  const settings = await get('/api/v2/settings');
+  assert.equal(settings.status, 200);
+  assert.equal(settings.body.github.connected, false);
+
+  const gh = await post('/api/v2/project/github/create', { project: 'p_00000000' });
+  assert.equal(gh.status, 404);
+});

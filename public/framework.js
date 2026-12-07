@@ -1,0 +1,252 @@
+// v4 框架步骤：四个折叠区（模块 / 技术 / 接口 / 任务），行内编辑，AI 生成 / 完善。
+import { api, esc, clone, emptyLine, splitList, showToast } from './lib.js';
+
+function moduleNameById(framework, id) {
+  const found = (framework.modules || []).find((m) => m.id === id);
+  return found ? found.name : (id || '');
+}
+
+function sectionItems(framework, group) {
+  if (group === 'modules') return Array.isArray(framework.modules) ? framework.modules : [];
+  if (group === 'tech') return Array.isArray(framework.tech) ? framework.tech : [];
+  if (group === 'interfaces') return Array.isArray(framework.interfaces) ? framework.interfaces : [];
+  return Array.isArray(framework.tasks) ? framework.tasks : [];
+}
+
+function rowTitle(framework, group, item) {
+  if (group === 'interfaces') return item.name || '未命名接口';
+  return item.name || item.title || '未命名';
+}
+
+function rowDesc(framework, group, item) {
+  if (group === 'modules') return item.responsibility || '';
+  if (group === 'tech') return item.why || '';
+  if (group === 'interfaces') {
+    const head = (item.method || 'GET') + ' ' + (item.path || '');
+    const detail = item.request || item.response || '';
+    return head + (detail ? ' · ' + detail : '');
+  }
+  return moduleNameById(framework, item.module) + ' · ' + (item.estimate || 0) + ' 点';
+}
+
+function moduleOptions(framework, selected) {
+  return (framework.modules || []).map((m) =>
+    '<option value="' + esc(m.id) + '"' + (m.id === selected ? ' selected' : '') + '>' + esc(m.id + ' ' + m.name) + '</option>').join('');
+}
+
+function editForm(framework, group, item, index) {
+  if (group === 'modules') {
+    return '<div class="frame-edit" hidden>' +
+      '<label class="edit-field"><span class="field-label mono">名称</span><input class="line-input" data-f="name" value="' + esc(item.name || '') + '"></label>' +
+      '<label class="edit-field"><span class="field-label mono">职责</span><input class="line-input" data-f="responsibility" value="' + esc(item.responsibility || '') + '"></label>' +
+      '<label class="edit-field"><span class="field-label mono">不做什么</span><input class="line-input" data-f="outOfScope" value="' + esc((item.outOfScope || []).join('，')) + '" placeholder="逗号分隔"></label>' +
+      '<div class="edit-actions"><button type="button" class="btn btn--text" data-save-row>完成</button></div>' +
+    '</div>';
+  }
+  if (group === 'tech') {
+    return '<div class="frame-edit" hidden>' +
+      '<label class="edit-field"><span class="field-label mono">名称</span><input class="line-input" data-f="name" value="' + esc(item.name || '') + '"></label>' +
+      '<label class="edit-field"><span class="field-label mono">为什么</span><input class="line-input" data-f="why" value="' + esc(item.why || '') + '"></label>' +
+      '<div class="edit-actions"><button type="button" class="btn btn--text" data-save-row>完成</button></div>' +
+    '</div>';
+  }
+  return '<div class="frame-edit" hidden>' +
+    '<label class="edit-field"><span class="field-label mono">名称</span><input class="line-input" data-f="name" value="' + esc(item.name || '') + '"></label>' +
+    '<div class="edit-inline">' +
+      '<label class="edit-field"><span class="field-label mono">方法</span><select class="line-select" data-f="method">' +
+        ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => '<option' + (m === item.method ? ' selected' : '') + '>' + m + '</option>').join('') +
+      '</select></label>' +
+      '<label class="edit-field"><span class="field-label mono">路径</span><input class="line-input" data-f="path" value="' + esc(item.path || '') + '"></label>' +
+    '</div>' +
+    '<label class="edit-field"><span class="field-label mono">模块</span><select class="line-select" data-f="module">' + moduleOptions(framework, item.module) + '</select></label>' +
+    '<label class="edit-field"><span class="field-label mono">请求</span><input class="line-input" data-f="request" value="' + esc(item.request || '') + '"></label>' +
+    '<label class="edit-field"><span class="field-label mono">返回</span><input class="line-input" data-f="response" value="' + esc(item.response || '') + '"></label>' +
+    '<div class="edit-actions"><button type="button" class="btn btn--text" data-save-row>完成</button></div>' +
+  '</div>';
+}
+
+function rowHTML(framework, group, item, index, readonly) {
+  const editable = !readonly && group !== 'tasks';
+  return '<div class="frame-row" data-group="' + group + '" data-index="' + index + '">' +
+    '<div class="frame-row-view">' +
+      '<span class="frame-name">' + esc(rowTitle(framework, group, item)) + '</span>' +
+      '<span class="frame-desc">' + esc(rowDesc(framework, group, item)) + '</span>' +
+      (editable ? '<button type="button" class="btn btn--text" data-edit>编辑</button>' : '') +
+    '</div>' +
+    (editable ? editForm(framework, group, item, index) : '') +
+  '</div>';
+}
+
+function groupHTML(framework, group, title, open, readonly) {
+  const items = sectionItems(framework, group);
+  return '<details class="frame-group"' + (open ? ' open' : '') + ' data-group="' + group + '">' +
+    '<summary><span class="frame-group-title">' + title + '</span><span class="frame-group-count mono">' + items.length + '</span></summary>' +
+    '<div class="frame-list">' +
+      (items.length ? items.map((item, i) => rowHTML(framework, group, item, i, readonly)).join('') : '<p class="empty-line">暂无。</p>') +
+    '</div>' +
+  '</details>';
+}
+
+function frameworkBody(data) {
+  const framework = data.framework || {};
+  const readonly = framework.status === 'confirmed';
+  return '<section class="pane framework-pane">' +
+    '<div class="frame-sections">' +
+      groupHTML(framework, 'modules', '模块', true, readonly) +
+      groupHTML(framework, 'tech', '技术', false, readonly) +
+      groupHTML(framework, 'interfaces', '接口', false, readonly) +
+      groupHTML(framework, 'tasks', '任务', false, true) +
+    '</div>' +
+    (readonly
+      ? '<p class="quiet">框架已确认。</p>'
+      : '<div class="pane-actions">' +
+          '<button type="button" class="btn btn--primary" data-action="refine">AI 完善</button>' +
+          '<button type="button" class="btn" data-action="confirm">确认框架</button>' +
+          '<button type="button" class="btn btn--text" data-action="more" aria-expanded="false">更多</button>' +
+        '</div>' +
+        '<div class="more-menu" hidden>' +
+          '<button type="button" class="btn btn--text" data-action="save">保存草稿</button>' +
+          '<button type="button" class="btn btn--text" data-action="regenerate">重新生成</button>' +
+        '</div>') +
+  '</section>';
+}
+
+function emptyBody(data) {
+  const framework = data.framework || {};
+  const any = ['modules', 'tech', 'interfaces', 'tasks'].some((k) => (framework[k] || []).length);
+  const readonly = framework.status === 'confirmed';
+  return '<section class="pane empty-pane">' +
+    '<div class="pane-actions">' +
+      (readonly ? '' : '<button type="button" class="btn btn--primary" data-action="generate">AI 生成框架</button>') +
+    '</div>' +
+  '</section>';
+}
+
+export function createFrameworkStep(ctx) {
+  const data = ctx.data();
+  const framework = data.framework || {};
+  const readonly = framework.status === 'confirmed';
+  const any = ['modules', 'tech', 'interfaces', 'tasks'].some((k) => (framework[k] || []).length);
+
+  function html() {
+    if (!any) return emptyBody(data);
+    return frameworkBody(data);
+  }
+
+  function setRowView(row, group, item) {
+    const name = row.querySelector('.frame-name');
+    const desc = row.querySelector('.frame-desc');
+    const frameworkNow = ctx.data().framework;
+    if (name) name.textContent = rowTitle(frameworkNow, group, item);
+    if (desc) desc.textContent = rowDesc(frameworkNow, group, item);
+  }
+
+  function bind(root) {
+    if (ctx.job()) {
+      root.querySelectorAll('button, input, select').forEach((el) => { el.disabled = true; });
+    }
+    const liveFramework = ctx.data().framework;
+
+    root.querySelectorAll('.frame-row').forEach((row) => {
+      const group = row.getAttribute('data-group');
+      const index = Number(row.getAttribute('data-index'));
+      const editBtn = row.querySelector('[data-edit]');
+      const form = row.querySelector('.frame-edit');
+      if (editBtn && form) {
+        editBtn.addEventListener('click', () => {
+          const isHidden = form.hasAttribute('hidden');
+          if (isHidden) form.removeAttribute('hidden'); else form.setAttribute('hidden', '');
+          editBtn.textContent = isHidden ? '收起' : '编辑';
+        });
+      }
+      const saveBtn = row.querySelector('[data-save-row]');
+      if (saveBtn && form) {
+        saveBtn.addEventListener('click', () => {
+          const item = sectionItems(liveFramework, group)[index];
+          if (!item) return;
+          form.querySelectorAll('[data-f]').forEach((input) => {
+            const field = input.getAttribute('data-f');
+            if (field === 'outOfScope') item.outOfScope = splitList(input.value);
+            else item[field] = input.value.trim();
+          });
+          form.setAttribute('hidden', '');
+          if (editBtn) editBtn.textContent = '编辑';
+          setRowView(row, group, item);
+        });
+      }
+    });
+
+    const actions = {
+      async generate() {
+        const result = await ctx.runJob({
+          label: 'AI 正在搭框架',
+          start: () => api('/api/v2/framework/generate', { method: 'POST', body: { project: ctx.id } }),
+        });
+        if (!result) return;
+        await ctx.refresh();
+      },
+      async refine() {
+        const result = await ctx.runJob({
+          label: 'AI 正在完善框架',
+          start: () => api('/api/v2/framework/refine', {
+            method: 'POST',
+            body: { project: ctx.id, framework: ctx.data().framework },
+          }),
+        });
+        if (!result) return;
+        await ctx.refresh();
+      },
+      async save() {
+        const button = root.querySelector('[data-action="save"]');
+        if (button) button.disabled = true;
+        try {
+          await api('/api/v2/framework/save', { method: 'POST', body: { project: ctx.id, framework: ctx.data().framework } });
+          await ctx.refresh();
+        } catch (err) {
+          if (button) button.disabled = false;
+          ctx.showError(err);
+        }
+      },
+      async confirm() {
+        const button = root.querySelector('[data-action="confirm"]');
+        if (button) { button.disabled = true; button.textContent = '确认中…'; }
+        try {
+          await api('/api/v2/framework/save', { method: 'POST', body: { project: ctx.id, framework: ctx.data().framework } });
+          const res = await api('/api/v2/framework/confirm', { method: 'POST', body: { project: ctx.id } });
+          if (res && res.githubError) showToast('GitHub：' + res.githubError, 'bad');
+          await ctx.refresh();
+          ctx.goStep('architecture');
+        } catch (err) {
+          if (button) { button.disabled = false; button.textContent = '确认框架'; }
+          ctx.showError(err);
+        }
+      },
+      async regenerate() {
+        const result = await ctx.runJob({
+          label: 'AI 正在重新搭框架',
+          start: () => api('/api/v2/framework/generate', { method: 'POST', body: { project: ctx.id } }),
+        });
+        if (!result) return;
+        await ctx.refresh();
+      },
+    };
+
+    root.querySelectorAll('[data-action]').forEach((btn) => {
+      const action = btn.getAttribute('data-action');
+      if (action === 'more') {
+        btn.addEventListener('click', () => {
+          const menu = root.querySelector('.more-menu');
+          if (!menu) return;
+          const hidden = menu.hasAttribute('hidden');
+          if (hidden) menu.removeAttribute('hidden'); else menu.setAttribute('hidden', '');
+          btn.setAttribute('aria-expanded', hidden ? 'true' : 'false');
+        });
+        return;
+      }
+      if (!actions[action]) return;
+      btn.addEventListener('click', () => actions[action]());
+    });
+  }
+
+  return { html, bind };
+}

@@ -1,0 +1,187 @@
+// v5 架构步骤：分层 / 目录 / 决策 三个折叠区，可字段级编辑。
+import { api, esc, splitList, showToast } from './lib.js';
+
+function layerRows(arch) {
+  return Array.isArray(arch.layers) ? arch.layers : [];
+}
+function folderRows(arch) {
+  return Array.isArray(arch.folders) ? arch.folders : [];
+}
+function decisionRows(arch) {
+  return Array.isArray(arch.decisions) ? arch.decisions : [];
+}
+
+function layerIntro(item) {
+  return item.responsibility || '';
+}
+
+function rowHTML(group, item, index, readonly) {
+  let name = '';
+  let desc = '';
+  let tags = '';
+  let form = '';
+  if (group === 'layers') {
+    name = item.name || '未命名分层';
+    desc = layerIntro(item);
+    tags = (item.folders || []).map((f) => '<span class="mini-tag mono">' + esc(f) + '</span>').join('');
+    form = '<div class="frame-edit" hidden>' +
+      '<label class="edit-field"><span class="field-label mono">名称</span><input class="line-input" data-f="name" value="' + esc(item.name || '') + '"></label>' +
+      '<label class="edit-field"><span class="field-label mono">职责</span><input class="line-input" data-f="responsibility" value="' + esc(item.responsibility || '') + '"></label>' +
+      '<label class="edit-field"><span class="field-label mono">目录</span><input class="line-input" data-f="folders" value="' + esc((item.folders || []).join('，')) + '" placeholder="逗号分隔"></label>' +
+      '<div class="edit-actions"><button type="button" class="btn btn--text" data-save-row>完成</button></div>' +
+    '</div>';
+  } else if (group === 'folders') {
+    name = item.path || '未命名目录';
+    desc = item.purpose || '';
+    form = '<div class="frame-edit" hidden>' +
+      '<label class="edit-field"><span class="field-label mono">路径</span><input class="line-input" data-f="path" value="' + esc(item.path || '') + '"></label>' +
+      '<label class="edit-field"><span class="field-label mono">用途</span><input class="line-input" data-f="purpose" value="' + esc(item.purpose || '') + '"></label>' +
+      '<div class="edit-actions"><button type="button" class="btn btn--text" data-save-row>完成</button></div>' +
+    '</div>';
+  } else {
+    name = item.question || '未命名决策';
+    desc = [item.choice, item.why].filter(Boolean).join(' · ');
+    form = '<div class="frame-edit" hidden>' +
+      '<label class="edit-field"><span class="field-label mono">问题</span><input class="line-input" data-f="question" value="' + esc(item.question || '') + '"></label>' +
+      '<label class="edit-field"><span class="field-label mono">选择</span><input class="line-input" data-f="choice" value="' + esc(item.choice || '') + '"></label>' +
+      '<label class="edit-field"><span class="field-label mono">为什么</span><input class="line-input" data-f="why" value="' + esc(item.why || '') + '"></label>' +
+      '<div class="edit-actions"><button type="button" class="btn btn--text" data-save-row>完成</button></div>' +
+    '</div>';
+  }
+  return '<div class="frame-row" data-group="' + group + '" data-index="' + index + '">' +
+    '<div class="frame-row-view">' +
+      '<span class="frame-name">' + esc(name) + '</span>' +
+      '<span class="frame-desc">' + esc(desc) + '</span>' +
+      (tags ? '<span class="mini-tags">' + tags + '</span>' : '') +
+      (readonly ? '' : '<button type="button" class="btn btn--text" data-edit>编辑</button>') +
+    '</div>' +
+    (readonly ? '' : form) +
+  '</div>';
+}
+
+function groupHTML(arch, group, title, open, readonly) {
+  const items = group === 'layers' ? layerRows(arch) : group === 'folders' ? folderRows(arch) : decisionRows(arch);
+  return '<details class="frame-group"' + (open ? ' open' : '') + ' data-group="' + group + '">' +
+    '<summary><span class="frame-group-title">' + title + '</span><span class="frame-group-count mono">' + items.length + '</span></summary>' +
+    '<div class="frame-list">' +
+      (items.length ? items.map((item, i) => rowHTML(group, item, i, readonly)).join('') : '<p class="empty-line">暂无。</p>') +
+    '</div>' +
+  '</details>';
+}
+
+export function createArchitectureStep(ctx) {
+  const data = ctx.data();
+  const arch = data.architecture || {};
+  const readonly = arch.status === 'confirmed';
+  const hasContent = ['layers', 'folders', 'decisions'].some((key) => (arch[key] || []).length);
+
+  function html() {
+    if (!hasContent) {
+      return '<section class="pane empty-pane">' +
+        '<div class="pane-actions">' +
+          (readonly ? '' : '<button type="button" class="btn btn--primary" data-action="generate">AI 生成架构</button>') +
+        '</div>' +
+      '</section>';
+    }
+    return '<section class="pane architecture-pane">' +
+      '<div class="frame-sections">' +
+        groupHTML(arch, 'layers', '分层', true, readonly) +
+        groupHTML(arch, 'folders', '目录', false, readonly) +
+        groupHTML(arch, 'decisions', '决策', false, readonly) +
+      '</div>' +
+      (readonly
+        ? '<p class="quiet">架构已确认。</p>'
+        : '<div class="pane-actions">' +
+            '<button type="button" class="btn btn--primary" data-action="refine">AI 完善</button>' +
+            '<button type="button" class="btn" data-action="confirm">确认架构</button>' +
+          '</div>') +
+    '</section>';
+  }
+
+  function rowViewText(group, item) {
+    if (group === 'layers') return { name: item.name || '', desc: item.responsibility || '' };
+    if (group === 'folders') return { name: item.path || '', desc: item.purpose || '' };
+    return { name: item.question || '', desc: [item.choice, item.why].filter(Boolean).join(' · ') };
+  }
+
+  function bind(root) {
+    if (ctx.job()) {
+      root.querySelectorAll('button, input').forEach((el) => { el.disabled = true; });
+    }
+    const live = ctx.data().architecture;
+
+    root.querySelectorAll('.frame-row').forEach((row) => {
+      const group = row.getAttribute('data-group');
+      const index = Number(row.getAttribute('data-index'));
+      const editBtn = row.querySelector('[data-edit]');
+      const form = row.querySelector('.frame-edit');
+      if (editBtn && form) {
+        editBtn.addEventListener('click', () => {
+          const hidden = form.hasAttribute('hidden');
+          if (hidden) form.removeAttribute('hidden'); else form.setAttribute('hidden', '');
+          editBtn.textContent = hidden ? '收起' : '编辑';
+        });
+      }
+      const saveBtn = row.querySelector('[data-save-row]');
+      if (saveBtn && form) {
+        saveBtn.addEventListener('click', () => {
+          const list = group === 'layers' ? layerRows(live) : group === 'folders' ? folderRows(live) : decisionRows(live);
+          const item = list[index];
+          if (!item) return;
+          form.querySelectorAll('[data-f]').forEach((input) => {
+            const field = input.getAttribute('data-f');
+            if (field === 'folders') item.folders = splitList(input.value);
+            else item[field] = input.value.trim();
+          });
+          form.setAttribute('hidden', '');
+          if (editBtn) editBtn.textContent = '编辑';
+          const view = row.querySelector('.frame-row-view');
+          const name = view.querySelector('.frame-name');
+          const desc = view.querySelector('.frame-desc');
+          const text = rowViewText(group, item);
+          if (name) name.textContent = text.name;
+          if (desc) desc.textContent = text.desc;
+        });
+      }
+    });
+
+    async function generate() {
+      const result = await ctx.runJob({
+        label: 'AI 正在搭架构',
+        start: () => api('/api/v2/architecture/generate', { method: 'POST', body: { project: ctx.id } }),
+      });
+      if (result) await ctx.refresh();
+    }
+    async function refine() {
+      const result = await ctx.runJob({
+        label: 'AI 正在完善架构',
+        start: () => api('/api/v2/architecture/refine', { method: 'POST', body: { project: ctx.id, architecture: ctx.data().architecture } }),
+      });
+      if (result) await ctx.refresh();
+    }
+    async function confirm() {
+      const btn = root.querySelector('[data-action="confirm"]');
+      if (btn) { btn.disabled = true; btn.textContent = '确认中…'; }
+      try {
+        await api('/api/v2/architecture/save', { method: 'POST', body: { project: ctx.id, architecture: ctx.data().architecture } });
+        const res = await api('/api/v2/architecture/confirm', { method: 'POST', body: { project: ctx.id } });
+        const warning = res && (res.githubWarning || res.githubError);
+        if (warning) showToast('GitHub：' + warning, 'bad');
+        await ctx.refresh();
+        ctx.goStep('progress');
+      } catch (err) {
+        if (btn) { btn.disabled = false; btn.textContent = '确认架构'; }
+        ctx.showError(err);
+      }
+    }
+
+    const actions = { generate, refine, confirm };
+    root.querySelectorAll('[data-action]').forEach((btn) => {
+      const action = btn.getAttribute('data-action');
+      if (!actions[action]) return;
+      btn.addEventListener('click', () => actions[action]());
+    });
+  }
+
+  return { html, bind };
+}
