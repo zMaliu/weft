@@ -29,7 +29,7 @@ test('备份脚本校验 SHA256、权限并拒绝仓库内输出目录', async (
   }
   assert.equal((await stat(output)).mode & 0o777, 0o700);
   assert.equal((await stat(join(output, 'data/v2/settings.json'))).mode & 0o777, 0o600);
-  const rejected = spawnSync(process.execPath, [script, '--out', resolve('data/v2/agent')], { encoding: 'utf8' });
+  const rejected = spawnSync(process.execPath, [script, '--out', resolve('data/v2/agent')], { encoding: 'utf8', env: { ...process.env, WEFT_BACKUP_SOURCE: source } });
   assert.notEqual(rejected.status, 0);
   await rm(root, { recursive: true, force: true });
 });

@@ -12,8 +12,8 @@ const outIndex = args.indexOf('--out');
 const defaultOut = join(mlserver, 'deploy', 'backups', 'loom-' + new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14));
 const output = resolve(outIndex >= 0 ? args[outIndex + 1] || '' : process.env.LOOM_BACKUP_DIR || defaultOut);
 const appRoot = resolve(source, 'apps/loom');
-const appOutput = resolve(output, 'apps', 'loom');
-if (!isAbsolute(output) || output === appRoot || output.startsWith(appRoot + sep) || appRoot.startsWith(output + sep)) {
+if (!isAbsolute(output) || [app, appRoot].some(root =>
+  output === root || output.startsWith(root + sep) || root.startsWith(output + sep))) {
   throw new Error('备份输出必须位于 apps/loom 仓库之外');
 }
 
