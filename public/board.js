@@ -69,7 +69,7 @@ export function boardHTML(data,s){
     '</div></details>'+
     (canPlan?'<input type="file" accept="application/json,text/csv,.json,.csv" data-board-file hidden><button class="btn btn--primary" data-task="new">新建工作项</button>':'')+'</header>'+
     (canPlan&&data.github?.fullName&&s.issueImport?issueImportHTML(s.issueImport,data.framework.modules):'')+
-    '<form data-board-filter><input name="search" value="'+esc(s.search||'')+'" placeholder="搜索标题、编号或负责人"><select name="sprint" aria-label="迭代"><option value="">所有迭代</option>'+options([...new Set(tasks.map(t=>t.sprint).filter(Boolean))],s.sprint)+'</select>'+
+    '<form data-board-filter><input name="search" value="'+esc(s.search||'')+'" placeholder="搜索标题、编号或负责人"><select name="sprint" aria-label="迭代"><option value="">所有迭代</option>'+options([...new Set([...plans.filter(p=>p.kind==='sprint').map(p=>p.name),...tasks.map(t=>t.sprint).filter(Boolean)])],s.sprint)+'</select>'+
     '<select name="milestone" aria-label="里程碑"><option value="">所有里程碑</option>'+options([...new Set(tasks.map(t=>t.milestone).filter(Boolean))],s.milestone)+'</select>'+
     '<select name="release" aria-label="发布"><option value="">所有发布</option>'+options([...new Set(tasks.map(t=>t.release).filter(Boolean))],s.release)+'</select><button class="btn">筛选</button></form>'+
     '<div class="board-rank"><button class="btn" data-board-backlog aria-pressed="'+Boolean(s.backlog)+'">未排期工作</button>'+(s.backlog?'<span>'+matched.length+' 项未排期</span>':'')+
@@ -84,6 +84,7 @@ export function boardHTML(data,s){
     '<details '+(s.planOpen?'open':'')+' data-roadmap><summary>迭代、里程碑与发布计划</summary>'+roadmap(plans,tasks,s,canPlan)+
     '<h4>工作项分组</h4>'+Object.entries(kinds).map(([kind,label])=>'<h5>'+label+'</h5><ul>'+grouped(kind)+'</ul>').join('')+'</details>'+
     '<details><summary>'+(s.sprint?'迭代燃尽与完成点数':'项目剩余点数')+'</summary>'+historyChart(s.sprint?(board.history||[]).filter(h=>Object.hasOwn(h.sprint||{},s.sprint)).map(h=>({day:h.day,...h.sprint[s.sprint]})):(board.history||[]))+'</details>'+
+    '<details><summary>迭代交付速度</summary>'+sprintVelocityHTML(plans)+'</details>'+
     '<details><summary>项目动态与收件箱</summary>'+(inbox.length?'<ul>'+inbox.slice(0,20).map(e=>'<li><button type="button" class="btn btn--text" data-task="'+esc(e.task)+'">'+esc(e.task)+' · '+esc(e.text||e.title)+'</button></li>').join('')+'</ul><button class="btn" data-board-read>标记为已读</button>':'')+
     '<ul>'+activity.slice(0,30).map(e=>'<li>'+esc(e.actor)+' · '+esc(e.task)+' · '+esc(e.text||states[e.status]||e.status)+' <small>'+esc(e.at?.slice(0,16).replace('T',' '))+'</small></li>').join('')+'</ul></details></section>';
 }
@@ -93,6 +94,7 @@ function roadmap(plans,tasks,s,canEdit){
     const related=tasks.filter(t=>t[p.kind]===p.name),done=related.filter(t=>t.status==='done').length;
     return '<li><strong>'+esc(kinds[p.kind])+' · '+esc(p.name)+'</strong> <span>'+esc(planStatus[p.status])+' · '+esc(p.target||'未设日期')+
       ' · '+done+'/'+related.length+' 项完成</span>'+(p.status==='done'&&done<related.length?'<p role="status">存在未完成的工作项，请复核计划。</p>':'')+
+      (p.status==='done'&&p.completion?'<p>完成时记录 '+Number(p.completion.items)+' 项 · '+Number(p.completion.points)+' 点</p>':'')+
       (p.summary?'<p>'+esc(p.summary)+'</p>':'')+(canEdit?'<button class="btn btn--text" data-plan-edit="'+esc(JSON.stringify([p.kind,p.name]))+'">编辑</button>':'')+'</li>';
   }).join('')+'</ul>'+
     (canEdit?'<form class="board-editor" data-plan-save><label>类型<select name="kind" '+(row?'disabled':'')+'>'+Object.entries(kinds).map(([k,n])=>'<option value="'+k+'" '+(row?.kind===k?'selected':'')+'>'+n+'</option>').join('')+'</select></label>'+
@@ -101,6 +103,20 @@ function roadmap(plans,tasks,s,canEdit){
     '<label>状态<select name="status">'+Object.entries(planStatus).map(([k,n])=>'<option value="'+k+'" '+(row?.status===k?'selected':'')+'>'+n+'</option>').join('')+'</select></label>'+
     '<label class="board-wide">目标或发布说明<textarea name="summary" maxlength="4000">'+esc(row?.summary||'')+'</textarea></label><button class="btn">'+(row?'保存计划':'创建计划')+'</button>'+
     (row?'<button type="button" class="btn" data-plan-edit="">取消编辑</button>':'')+'</form>':'');
+}
+function sprintVelocityHTML(plans){
+  const done=plans.filter(plan=>plan.kind==='sprint'&&plan.status==='done');
+  const dated=done.filter(plan=>plan.completedAt&&Number.isSafeInteger(plan.completion?.points)&&plan.completion.points>=0&&
+    Number.isSafeInteger(plan.completion?.items)&&plan.completion.items>0).sort((a,b)=>b.completedAt.localeCompare(a.completedAt));
+  const recent=dated.slice(0,6);
+  if(!recent.length)return '<p>完成一次迭代后会显示当时交付的工作项和点数。</p>';
+  const average=recent.reduce((points,plan)=>points+plan.completion.points,0)/recent.length;
+  const max=Math.max(1,...recent.map(plan=>plan.completion.points));
+  return '<p>最近 '+recent.length+' 次迭代平均 '+average.toFixed(1)+' 点。以负责人将迭代标为完成时的记录为准。</p>'+
+    (done.length>dated.length?'<p>'+Number(done.length-dated.length)+' 次旧迭代缺少完成时的点数，未计入。</p>':'')+
+    '<ol class="board-history">'+recent.map(plan=>'<li><span>'+esc(plan.name)+'</span><progress aria-label="迭代完成点数" max="'+max+'" value="'+
+      plan.completion.points+'"></progress><span>'+plan.completion.points+' 点 · '+plan.completion.items+' 项 · <time>'+
+      esc(plan.completedAt.slice(0,10))+'</time></span></li>').join('')+'</ol>';
 }
 function historyChart(rows){
   const recent=rows.slice(-20);

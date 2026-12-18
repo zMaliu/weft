@@ -57,6 +57,25 @@ test('开发交接绑定已确认基线，远端 PR 状态回写保留任务证�
   assert.equal(taskEvidence({...doc,github:{fullName:'other/repo'}},task).reviews.length,0);
 });
 
+test('迭代完成时记录点数与工作项，后续重估不改变原记录',async()=>{
+  const {project}=await createProject({idea:'核对迭代历史统计和重开后的完成口径'});
+  const write=body=>updateProject(project.id,d=>{updateBoard(d,body,owner);});
+  await updateProject(project.id,d=>{d.framework.modules=[{id:'M1',name:'交付'}];});
+  const plan={kind:'sprint',name:'S1'};
+  await write({plan:{...plan,status:'active'}});
+  await write({items:[{id:'T1',module:'M1',title:'交付',sprint:'S1',status:'done',estimate:3}]});
+  const closed=(await write({plan:{...plan,status:'done'}})).board.plans[0];
+  assert.ok(closed.completedAt);
+  assert.deepEqual(closed.completion,{items:1,points:3});
+  await write({items:[{id:'T1',estimate:8}]});
+  const amended=(await write({plan:{...plan,summary:'保留原统计'}})).board.plans[0];
+  assert.equal(amended.completedAt,closed.completedAt);
+  assert.deepEqual(amended.completion,closed.completion);
+  assert.equal((await write({plan:{...plan,status:'active'}})).board.plans[0].completion,undefined);
+  await write({plan:{...plan,status:'done'}});
+  assert.deepEqual((await readProject(project.id)).board.plans[0].completion,{items:1,points:8});
+});
+
 test('计划接口拒绝旧版本并保持已录入的发布说明',async()=>{
   const a=await createProject({idea:'给软件团队验证路线图版本冲突'});
   const project=a.project.id;

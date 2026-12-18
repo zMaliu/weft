@@ -55,6 +55,18 @@ test('过期基线在总览、看板和审核中可见，旧审核无法从界�
   assert.doesNotMatch(render(),/data-action="merge-review"/);
 });
 
+test('迭代速度使用完成时的点数，明确不计算旧迭代',()=>{
+  const data={project:{},access:{role:'member'},team:{},framework:{tasks:[],modules:[]},board:{activity:[],plans:[
+    {kind:'sprint',name:'第一轮',status:'done',completedAt:'2026-12-01',completion:{items:1,points:3}},
+    {kind:'sprint',name:'第二轮',status:'done',completedAt:'2026-12-15',completion:{items:2,points:8}},
+    {kind:'sprint',name:'旧迭代',status:'done',completedAt:'2026-11-10'},
+    {kind:'release',name:'发布',status:'done',completedAt:'2026-12-10',completion:{items:9,points:30}},
+  ]}};
+  const html=boardHTML(data,{});
+  assert.match(html,/迭代交付速度[\s\S]*最近 2 次迭代平均 5\.5 点[\s\S]*1 次旧迭代缺少完成时的点数[\s\S]*第二轮[\s\S]*8 点/);
+  assert.match(html,/<select name="sprint"[^>]*>[\s\S]*?<option\s*>旧迭代<\/option><\/select>/);
+});
+
 test('基线提示只预填空闲会话，保留草稿和待回答的问题',()=>{
   function fixture(state){
     const message={value:state.draft||'',focus(){}};

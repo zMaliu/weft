@@ -155,8 +155,14 @@ export function updatePlan(doc,row,actor){
   const tasks=doc.framework.tasks.filter(t=>t[kind]===name);
   if(status==='done'&&plan.status!=='done'&&(!tasks.length||tasks.some(t=>t.status!=='done')))throw Object.assign(new Error('完成计划前请关联工作项并完成验收'),{status:409});
   Object.assign(plan,{status,start,target,summary:safeText(summary),updatedAt:date()});
-  if(status==='done'&&!plan.completedAt)plan.completedAt=plan.updatedAt;
-  if(status!=='done')delete plan.completedAt;
+  if(status==='done'&&!plan.completedAt){
+    plan.completedAt=plan.updatedAt;
+    plan.completion={items:tasks.length,points:tasks.reduce((sum,task)=>sum+task.estimate,0)};
+  }
+  if(status!=='done'){
+    delete plan.completedAt;
+    delete plan.completion;
+  }
   board.rev=(board.rev||0)+1;
   board.activity=[...board.activity,{id:randomUUID(),at:plan.updatedAt,actor,plan:name,kind,status,text:'更新'+({sprint:'迭代',milestone:'里程碑',release:'发布'})[kind]+' '+safeText(name),mentions:[]}].slice(-500);
 }
