@@ -95,6 +95,13 @@ test('双登录 HTTP：门户管理员可读自己的项目，GitHub 成员仍�
     assert.equal((await api('/api/v2/agent/threads/t_'+other.project.id.slice(2),{cookie})).status,403);
     assert.equal((await api('/api/v2/settings/model-usage',{cookie})).status,403);
     assert.equal((await api('/api/v2/settings/model-usage',{cookie:portal})).status,200);
+    const usageOverview='/api/v2/settings/model-usage/overview?days=7';
+    assert.equal((await api(usageOverview)).status,401);
+    assert.equal((await api(usageOverview,{cookie})).status,403);
+    const report=await api(usageOverview,{cookie:portal});
+    assert.equal(report.status,200);
+    assert.equal((await report.json()).days.length,7);
+    assert.equal((await api('/api/v2/settings/model-usage/overview?days=1000',{cookie:portal})).status,422);
     assert.equal((await api('/api/v2/agent/threads/t_'+project.slice(2),{cookie}).then(r=>r.json())).modelUsage.today.totalTokens,0);
     const saved=await api(board+'?project='+project,{cookie}).then(r=>r.json());
     assert.equal((await api(board,{cookie,body:{project,expectedRev:saved.rev,items:[{id:'T1',title:'成员修改'}]}})).status,200);

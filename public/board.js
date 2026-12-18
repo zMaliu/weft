@@ -1,6 +1,7 @@
 import {api,esc,downloadText} from './lib.js';
 import {bindDeliveryJobs,deliveryJobsPanel} from './delivery-jobs.js';
 import {importWorkItemsCSV,exportWorkItemsCSV} from './work-items-csv.js';
+import {issueImportHTML,bindIssueImport} from './issue-import.js';
 const states={todo:'待办',doing:'进行中',blocked:'阻塞',done:'完成'};
 const types=['Epic','Story','Task','Bug'];
 const kinds={sprint:'迭代',milestone:'里程碑',release:'发布'};
@@ -43,6 +44,8 @@ export function boardHTML(data,s){
   const card=t=>'<button class="board-card" data-task="'+esc(t.id)+'"><small>'+esc(t.type||'Task')+' · '+esc(t.priority)+' · '+esc(t.id)+'</small><strong>'+esc(t.title)+'</strong><span>'+esc(t.assignee||'未分配')+(t.dependsOn?.length?' · '+t.dependsOn.length+' 项依赖':'')+(t.due&&t.due<day&&t.status!=='done'?' · 已逾期':'')+'</span></button>';
   const selectedIndex=tasks.findIndex(t=>t.id===selected?.id);
   const handoff=selected?.id?'<section class="board-delivery"><h4>开发交接</h4>'+
+    (selected.issue&&/^[a-z0-9_-]+\/[a-z0-9_.-]+$/i.test(data.github?.fullName||'')?
+      '<p><a href="https://github.com/'+esc(data.github.fullName)+'/issues/'+Number(selected.issue)+'" target="_blank" rel="noopener">GitHub Issue #'+Number(selected.issue)+' ↗</a></p>':'')+
     (data.delivery?.baseline?'<button class="btn" data-handoff>下载开发说明</button>':'<p>确认开发基线后可下载开发说明。</p>')+
     (selected.pull?'<p>'+(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(selected.pull.repo)?'<a href="https://github.com/'+esc(selected.pull.repo)+'/pull/'+Number(selected.pull.number)+'" target="_blank" rel="noopener">PR #'+Number(selected.pull.number)+' ↗</a>':'PR #'+Number(selected.pull.number))+
       ' · '+esc(({open:'待审核',merged:'已合并',closed:'已关闭'})[selected.pull.state])+' · '+esc(selected.pull.sha.slice(0,7))+
@@ -55,9 +58,11 @@ export function boardHTML(data,s){
   return '<section class="board"><header><div><span class="eyebrow">项目协作</span><h2>工作项与交付计划</h2></div>'+
     '<details class="row-menu board-files"><summary>导入与导出</summary><div class="row-menu-list">'+
     '<button type="button" data-board-export>导出 JSON</button><button type="button" data-board-csv>导出 CSV</button>'+
-    (canPlan?'<button type="button" data-board-template>下载 CSV 模板</button><button type="button" data-board-import>导入 JSON 或 CSV</button>':'')+
+    (canPlan?'<button type="button" data-board-template>下载 CSV 模板</button><button type="button" data-board-import>导入 JSON 或 CSV</button>'+
+      (data.github?.fullName&&!data.github.repoMissing?'<button type="button" data-open-issues>从 GitHub 导入 Issue</button>':''):'')+
     '</div></details>'+
     (canPlan?'<input type="file" accept="application/json,text/csv,.json,.csv" data-board-file hidden><button class="btn btn--primary" data-task="new">新建工作项</button>':'')+'</header>'+
+    (canPlan&&data.github?.fullName&&s.issueImport?issueImportHTML(s.issueImport,data.framework.modules):'')+
     '<form data-board-filter><input name="search" value="'+esc(s.search||'')+'" placeholder="搜索标题、编号或负责人"><select name="sprint" aria-label="迭代"><option value="">所有迭代</option>'+options([...new Set(tasks.map(t=>t.sprint).filter(Boolean))],s.sprint)+'</select>'+
     '<select name="milestone" aria-label="里程碑"><option value="">所有里程碑</option>'+options([...new Set(tasks.map(t=>t.milestone).filter(Boolean))],s.milestone)+'</select>'+
     '<select name="release" aria-label="发布"><option value="">所有发布</option>'+options([...new Set(tasks.map(t=>t.release).filter(Boolean))],s.release)+'</select><button class="btn">筛选</button></form>'+
@@ -96,6 +101,7 @@ function historyChart(rows){
   return '<ol class="board-history">'+recent.map(h=>'<li><time>'+esc(h.day)+'</time><progress aria-label="剩余点数" max="'+max+'" value="'+(Number(h.left)||0)+'"></progress><span>'+Number(h.left)+' 点 · 已完成 '+Number(h.done)+'/'+Number(h.total)+(h.points!=null?' · '+Number(h.points)+' 点':'')+'</span></li>').join('')+'</ol>';
 }
 export function bindBoard(root,data,s,{paint,save,error,signal,initialDeliveryJobs}){
+  bindIssueImport(root,data,s,{paint,save,signal});
   let initial=Array.isArray(initialDeliveryJobs)&&initialDeliveryJobs.length<20
     ?initialDeliveryJobs.filter(row=>row.taskId===s.selected):null;
   bindDeliveryJobs(root,data.project.id,data.access,{

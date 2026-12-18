@@ -16,7 +16,8 @@ import {updateBoard} from '../src/v2/planning.mjs';
 import {collaborationOverview,readMentionsThrough} from '../src/v2/collaboration.mjs';
 import {searchKinds,searchWorkspace} from '../src/v2/search.mjs';
 import {reviewContext} from '../src/v2/review-context.mjs';
-import { meterFor, modelUsage, withModelScope } from './model-usage.mjs';
+import { meterFor, modelUsage, withModelScope, workspaceModelUsage } from './model-usage.mjs';
+import { importIssues, previewIssueImport } from '../src/v2/issue-import.mjs';
 import { modelMeter } from '../src/ai/meter.mjs';
 import {setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
 import {checkBranch,runSnapshot} from '../src/v2/checks.mjs';
@@ -1100,6 +1101,17 @@ async function handleApi(req, res, url) {
     return sendJson(res,200,projectPayloadFor(next,projectAccess(next,req)));
   }
 
+  if(path==='/api/v2/project/github/issues/import'&&['GET','POST'].includes(method)){
+    const body=method==='POST'?await readBody(req):{};
+    const {doc,access}=await requireProject(req,body.project||url.searchParams.get('project')||url.searchParams.get('id'),'owner');
+    if(method==='GET'){
+      const page=Number(url.searchParams.get('page')||1);
+      return sendJson(res,200,await previewIssueImport(doc,access,page));
+    }
+    const next=await importIssues({doc,accessFor:live=>projectAccess(live,req),repo:body.repo,module:body.module,numbers:body.numbers,expectedRev:body.expectedRev});
+    return sendJson(res,200,projectPayloadFor(next,projectAccess(next,req)));
+  }
+
   if(path==='/api/v2/project/task-delivery'&&['GET','POST'].includes(method)){
     const body=method==='POST'?await readBody(req):{};
     const {doc,access}=await requireProject(req,body.project||url.searchParams.get('project'));
@@ -1264,7 +1276,9 @@ async function handleApi(req, res, url) {
     }
     if (!['push', 'pull_request', 'issues'].includes(event)) return sendJson(res, 202, { ok: true, event, ignored: true });
     const fullName = payload && payload.repository && payload.repository.full_name;
-    if (fullName) void syncProjectByRepo(fullName,event==='pull_request'&&Number.isSafeInteger(payload.number)?payload.number:undefined);
+    if (fullName) void syncProjectByRepo(fullName,
+      event==='pull_request'&&Number.isSafeInteger(payload.number)?payload.number:undefined,
+      event==='issues'&&Number.isSafeInteger(payload.issue?.number)?payload.issue.number:undefined);
     return sendJson(res, 202, { ok: true, event });
   }
 
@@ -1460,6 +1474,11 @@ async function handleApi(req, res, url) {
   }
   if(path==='/api/v2/settings/backup'&&method==='GET')return sendJson(res,200,backupStatus());
   if(path==='/api/v2/settings/model-usage'&&method==='GET')return sendJson(res,200,await modelUsage('workspace'));
+  if(path==='/api/v2/settings/model-usage/overview'&&method==='GET'){
+    const days=Number(url.searchParams.get('days')||30);
+    if(![7,30].includes(days))throw httpError(422,'用量视图支持最近 7 天或 30 天');
+    return sendJson(res,200,await workspaceModelUsage(days));
+  }
 
   if (path === '/api/v2/settings/github' && method === 'POST') {
     const body = await readBody(req);
@@ -1543,7 +1562,9 @@ async function handleApi(req, res, url) {
     req.agentSignal?.throwIfAborted();
     await deleteGithubRepo(fullName);
     const next = await updateV2Project(doc.project.id, (current) => {
+      if(current.github?.fullName!==fullName)throw httpError(409,'仓库关联已变化，请刷新项目');
       current.github = null;
+      for(const task of current.framework.tasks)task.issue=0;
       current.workspace = { enabled: false, status: 'not_initialized', branch: '', dirty: false, ahead: 0, behind: 0, syncedAt: null, message: '' };
       current.reviews = [];
     });
@@ -1810,6 +1831,9 @@ async function handleApi(req, res, url) {
     }
     const next = await updateV2Project(doc.project.id, (current) => {
       if (current.github?.fullName !== repo.fullName) {
+        if(current.github?.fullName?.toLowerCase()!==repo.fullName.toLowerCase()){
+          for(const task of current.framework.tasks)task.issue=0;
+        }
         current.team.members = [];
         current.team.owner = repo.owner;
         current.team.ownerLogin = repo.owner;

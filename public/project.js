@@ -388,7 +388,7 @@ export async function mount(root, ctx) {
     if(S.board&&!S.panel){
       bindBoard(root.querySelector('#board-root'),S.data,S.boardState,{
         signal:ctx.signal,initialDeliveryJobs,
-        paint:()=>{syncUrl();paint();},
+        paint:()=>{syncUrl();paint();return root.querySelector('#board-root');},
         save:data=>{S.data=data;initialDeliveryJobs=null;S.error=null;if(S.boardState.selected==='new')S.boardState.selected='';syncUrl();paint();},
         error:message=>showToast(message,'bad'),
       });

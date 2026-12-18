@@ -2,7 +2,7 @@
 // 并在打开项目时做 stale-while-revalidate。
 
 import { createProjectFromGithub, deleteProject, findProjectByGithub, listGithubProjectDocs, readProject, updateProject, projectMember, projectOwnerLogin, v2Error, V2_DIR } from './store.mjs';
-import { ensureWebhook, getPullRequest, getRepoExtras, githubStatus, listIssues, listRepoCollaborators, listUserRepos, syncBranches, syncRepo } from './github.mjs';
+import { ensureWebhook, getIssueByNumber, getPullRequest, getRepoExtras, githubStatus, listIssues, listRepoCollaborators, listUserRepos, syncBranches, syncRepo } from './github.mjs';
 import {setTaskPull} from './handoff.mjs';
 import { syncWorkspace } from './workspace.mjs';
 import { copyFile, mkdir, chmod } from 'node:fs/promises';
@@ -90,11 +90,16 @@ export async function syncTaskPulls(doc,number){
   });
 }
 
-async function updateTasksFromIssues(doc) {
+async function updateTasksFromIssues(doc,number) {
   const { fullName } = doc.github;
   let issues;
   try {
-    issues = await listIssues(fullName);
+    if(number&&doc.framework.tasks.length){
+      if(!doc.framework.tasks.some(task=>task.issue===number))return doc;
+      const issue=await getIssueByNumber(fullName,number);
+      if(!issue)return doc;
+      issues=[issue];
+    }else issues=await listIssues(fullName);
   } catch {
     return doc;
   }
@@ -146,7 +151,7 @@ export async function syncProjectTeam(doc) {
   });
 }
 
-async function syncOne(doc,number) {
+async function syncOne(doc,number,issueNumber) {
   if (doc.project.archived) return doc.github;
   const previousFullName = doc.github.fullName;
   try {
@@ -175,7 +180,7 @@ async function syncOne(doc,number) {
       }
     });
     if (latest.project.archived || latest.github?.fullName !== repo.fullName) return latest.github;
-    const updated = await syncTaskPulls(await updateTasksFromIssues(latest),number);
+    const updated = await syncTaskPulls(await updateTasksFromIssues(latest,issueNumber),number);
     if (!updated.project.archived && updated.github?.fullName === repo.fullName) {
       const lastTeamSync = Date.parse(updated.team.githubSyncedAt || '') || 0;
       if (Date.now() - lastTeamSync > 5 * 60 * 1000) await syncProjectTeam(updated).catch(() => {});
@@ -231,11 +236,11 @@ async function syncOne(doc,number) {
   }
 }
 
-export async function syncProjectByRepo(fullName,number) {
+export async function syncProjectByRepo(fullName,number,issueNumber) {
   const doc = await findProjectByGithub(fullName);
   if (!doc) return null;
   try {
-    return await syncOne(doc,number);
+    return await syncOne(doc,number,issueNumber);
   } catch {
     return null;
   }

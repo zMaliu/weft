@@ -2105,6 +2105,15 @@ html[data-theme="dark"] .btn--primary:hover:not(:disabled) {
 .board-editor label { display:grid; gap:4px; font-size:13px; }
 .board details { border-top:1px solid var(--line); padding:10px 0; }
 .board-history { list-style:none; padding:0; }
+.board-issue { display:flex; align-items:start; gap:8px; padding:5px 0; overflow-wrap:anywhere; }
+.board-issue small { color:var(--muted); }
+.usage-table { overflow-x:auto; margin:14px 0; }
+.usage-table table { width:100%; border-collapse:collapse; font-size:13px; text-align:left; }
+.usage-table caption { text-align:left; font-weight:600; padding-bottom:8px; }
+.usage-table th, .usage-table td { padding:8px; border-bottom:1px solid var(--line); }
+.usage-table small { color:var(--muted); }
+.board [data-issue-form] { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; margin:14px 0; }
+.board [data-issue-form] fieldset { min-width:0; border:1px solid var(--line); }
 .board-history li { display:grid; grid-template-columns:auto minmax(30px,1fr) auto; gap:10px; align-items:center; font-size:12px; padding:4px 0; }
 .board-history progress { width:100%; accent-color:var(--teal); }
 .board-rank,.board-delivery form { display:flex; gap:8px; align-items:end; flex-wrap:wrap; }

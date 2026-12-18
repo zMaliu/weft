@@ -24,7 +24,7 @@ export async function* decodeSSE(stream){
 export async function agentModel(options){
   const cfg=deepseekConfig();
   if(!cfg.configured)throw Object.assign(new Error('未配置 AI 模型'),{status:503});
-  return meteredModel(report=>streamModel(options,cfg,report),{signal:options.signal,source:'conversation'});
+  return meteredModel(report=>streamModel(options,cfg,report),{signal:options.signal,source:'conversation',model:cfg.model});
 }
 
 async function streamModel({messages,tools,signal,delta},cfg,report){

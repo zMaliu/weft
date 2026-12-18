@@ -118,7 +118,7 @@ export async function deleteRepo(fullName) {
   return { deleted: true, fullName };
 }
 
-async function ghFetch(path, { token, method = 'GET', body } = {}) {
+async function ghFetch(path, { token, method = 'GET', body, page = false } = {}) {
   const auth = token || (await githubToken());
   if (!auth) throw githubError(400, '还没有连接 GitHub');
   const res = await fetch(GITHUB_API_BASE + path, {
@@ -131,6 +131,7 @@ async function ghFetch(path, { token, method = 'GET', body } = {}) {
       'Content-Type': 'application/json',
     },
     body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(20000),
   });
   const text = await res.text();
   let data = null;
@@ -139,7 +140,7 @@ async function ghFetch(path, { token, method = 'GET', body } = {}) {
     const message = (data && data.message) || ('GitHub HTTP ' + res.status);
     throw githubError(res.status === 401 || res.status === 403 ? 401 : (res.status === 404 ? 404 : 400), message, data);
   }
-  return data;
+  return page ? {data, hasNext:/;\s*rel="next"/.test(res.headers.get('link')||'')} : data;
 }
 
 export async function verifyToken(token) {
@@ -209,6 +210,45 @@ export async function listIssues(fullName) {
       user: String((x.user && x.user.login) || ''),
       updatedAt: x.updated_at || null,
     }));
+}
+
+const issuePath=fullName=>{
+  if(!/^[a-z0-9_-]+\/[a-z0-9_.-]+$/i.test(fullName)||['.','..'].includes(fullName.split('/')[1])){
+    throw githubError(422,'GitHub 仓库名无效');
+  }
+  return '/repos/'+fullName+'/issues';
+};
+
+export async function listOpenIssuePage(fullName,page) {
+  const {data,hasNext}=await ghFetch(issuePath(fullName)+'?state=open&sort=updated&per_page=30&page='+page,{page:true});
+  return {issues:(Array.isArray(data)?data:[]).filter(issue=>!issue?.pull_request&&issue?.state==='open'&&
+    Number.isSafeInteger(issue.number)&&issue.number>0&&typeof issue.title==='string'),hasNext};
+}
+
+export async function getIssueByNumber(fullName,number) {
+  if(!Number.isSafeInteger(number)||number<1)throw githubError(422,'Issue 编号无效');
+  const issue=await ghFetch(issuePath(fullName)+'/'+number);
+  return issue?.number===number&&!issue.pull_request&&['open','closed'].includes(issue.state)?issue:null;
+}
+
+export async function openIssuesByNumber(fullName,numbers) {
+  const out=[];
+  for(let i=0;i<numbers.length;i+=5){
+    const rows=await Promise.all(numbers.slice(i,i+5).map(async number=>{
+      try{
+        const issue=await getIssueByNumber(fullName,number);
+        if(!issue||issue.state!=='open'||typeof issue.title!=='string'||!issue.title.trim()){
+          throw githubError(409,'Issue #'+number+' 已关闭或不可导入，请返回列表刷新');
+        }
+        return issue;
+      }catch(error){
+        if(error.status===404)throw githubError(409,'Issue #'+number+' 已不存在，请返回列表刷新');
+        throw error;
+      }
+    }));
+    out.push(...rows);
+  }
+  return out;
 }
 
 export async function commitFiles(fullName, files, message, branch = 'main') {

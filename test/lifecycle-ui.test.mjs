@@ -5,6 +5,8 @@ import { overviewHTML } from '../public/overview.js';
 import { runtimeHTML } from '../public/runtime.js';
 import { createClarifyStep } from '../public/clarify.js';
 import {agentHTML} from '../public/agent.js';
+import {issueImportHTML} from '../public/issue-import.js';
+import {modelUsageOverview} from '../public/model-usage.js';
 
 test('项目会话优先，仍提供手动进入阶段的入口', () => {
   const html = overviewHTML({ project: { step: 'framework' }, access: { role: 'owner' } }, { focus: 'architecture' });
@@ -58,4 +60,23 @@ test('会话显示回答记录与删除影响，预览文本按纯文本处理',
   assert.match(owner,/owner\/repo[\s\S]*停止预览/);
   assert.match(owner,/value="approved" disabled>确认删除/);
   assert.doesNotMatch(view('member'),/data-agent-approval/);
+});
+
+test('Issue 列表限制重复选择，用量报告区分未计价及已删除项目',()=>{
+  const html=issueImportHTML({page:1,module:'M1',selected:[43],listing:{hasNext:false,issues:[
+    {number:42,title:'<危险标签>',taskId:'T42'},{number:43,title:'准备演示'}
+  ]}},[{id:'M1',name:'首页'}]);
+  assert.match(html,/value="42" disabled/);
+  assert.match(html,/value="43" checked/);
+  assert.match(html,/&lt;危险标签&gt; <small>已关联 T42/);
+  assert.match(html,/data-issue-page="2" disabled/);
+  const report=modelUsageOverview({length:7,limit:10000,pricingConfigured:false,scopeCount:2,
+    days:[{day:'2026-12-18',totalTokens:5000,cost:{nanoByCurrency:{USD:1540000}}}],scopes:[
+      {name:'示例',scope:'p_aabbccdd',available:true,totalTokens:100,calls:1,cost:{unpricedCalls:1}},
+      {name:'已移除的项目或想法',scope:'p_aabbccde',available:false,totalTokens:80,calls:1}
+    ]});
+  assert.match(report,/href="#\/p\/p_aabbccdd"/);
+  assert.doesNotMatch(report,/href="#\/p\/p_aabbccde"/);
+  assert.match(report,/USD 0\.00154/);
+  assert.match(report,/1 次未计价/);
 });

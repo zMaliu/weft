@@ -1,6 +1,6 @@
 // v6 设置：GitHub 授权 + 自动同步状态 / 立即同步。
 import { api, esc, emptyLine, errorLine, fmtWhen, pollJob, showToast, skeleton } from './lib.js';
-import { usageHTML } from './agent.js';
+import { modelUsageOverview } from './model-usage.js';
 
 function shortError(message) {
   const text = String(message || '操作失败').replace(/\s+/g, ' ').trim();
@@ -19,6 +19,28 @@ export async function mountSettings(root, ctx) {
   let loaded = false;
   let backup=null;
   let modelUsage=null;
+  let usageDays=30;
+  let usageLoading=false;
+  let usageError='';
+
+  function usageHTML(){
+    return '<section class="settings-section" aria-labelledby="settings-usage-title"><div class="settings-head"><h2 class="settings-title" id="settings-usage-title">工作台模型用量</h2></div>'+
+      '<p class="settings-note">汇总项目、想法和未归类调用。只有工作台管理员可以查看。</p>'+
+      '<label>统计范围 <select aria-label="统计范围" data-usage-days '+(usageLoading?'disabled':'')+'><option value="7" '+(usageDays===7?'selected':'')+
+      '>最近 7 天</option><option value="30" '+(usageDays===30?'selected':'')+'>最近 30 天</option></select></label>'+
+      (usageLoading?'<p role="status">正在读取用量…</p>':usageError?'<p role="alert">'+esc(usageError)+'</p><button type="button" class="btn" data-usage-retry>重试</button>':
+        modelUsage?modelUsageOverview(modelUsage):'')+'</section>';
+  }
+
+  async function loadUsage({render=true}={}){
+    usageLoading=true;
+    usageError='';
+    if(render)paint();
+    try{
+      modelUsage=await api('/api/v2/settings/model-usage/overview?days='+usageDays,{signal:ctx.signal,timeout:12000});
+    }catch(e){if(!ctx.signal?.aborted)usageError=e.message;}
+    finally{usageLoading=false;if(render&&!ctx.signal?.aborted){paint();container.querySelector('[data-usage-days]')?.focus();}}
+  }
 
   function backupHTML(){
     if(!backup)return '';
@@ -74,9 +96,9 @@ export async function mountSettings(root, ctx) {
             '<div class="pane-actions"><button type="submit" class="btn btn--primary" id="connect-btn">连接</button></div>' +
             '<div id="settings-error"></div>' +
           '</form>') +
-    '</section>'+backupHTML()+(modelUsage?'<section class="settings-section"><h2 class="settings-title">工作台模型用量</h2>'+
-      '<p class="settings-note">这里显示未归入项目或想法的调用。项目和想法的用量可在各自的会话顶部查看。</p>'+
-      usageHTML(modelUsage,'工作台')+'</section>':'');
+    '</section>'+backupHTML()+usageHTML();
+    container.querySelector('[data-usage-days]').onchange=e=>{usageDays=Number(e.target.value);void loadUsage();};
+    container.querySelector('[data-usage-retry]')?.addEventListener('click',()=>void loadUsage());
 
     const form = container.querySelector('#github-form');
     if (form) {
@@ -145,13 +167,12 @@ export async function mountSettings(root, ctx) {
 
   async function load() {
     try {
-      const [res,backupState,usageState] = await Promise.all([
+      const [res,backupState] = await Promise.all([
         api('/api/v2/github/status', { signal: ctx.signal }),
         api('/api/v2/settings/backup',{signal:ctx.signal,timeout:6000}).catch(()=>null),
-        api('/api/v2/settings/model-usage',{signal:ctx.signal,timeout:6000}).catch(()=>null),
+        loadUsage({render:false}),
       ]);
       backup=backupState;
-      modelUsage=usageState;
       github = (res && res.github) || { connected: false };
       sync = (res && res.sync) || null;
       error = null;

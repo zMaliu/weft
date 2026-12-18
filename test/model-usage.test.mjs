@@ -7,13 +7,74 @@ import {join} from 'node:path';
 import {startServer} from '../server/index.mjs';
 import {AGENT_DIR,createProject,updateProject} from '../src/v2/store.mjs';
 import {chat} from '../src/ai/client.mjs';
-import {modelUsage,withModelScope} from '../server/model-usage.mjs';
+import {modelUsage,withModelScope,workspaceModelUsage} from '../server/model-usage.mjs';
 
 const wait=()=>new Promise(resolve=>setTimeout(resolve,10));
 const usage={prompt_tokens:3000,completion_tokens:1000,total_tokens:4000};
 const sse=delta=>new Response('data: '+JSON.stringify({choices:[{delta,finish_reason:delta.tool_calls?'tool_calls':'stop'}],usage})+'\n\ndata: [DONE]\n\n');
 const localModel='http://127.0.0.1:1';
 const key='fixture-model-key-no-external-calls';
+
+test('汇总项目和旧计数，按调用当时的价格估算，缺资料的调用显示未计价',async()=>{
+  const doc=await createProject({idea:'验证全工作台汇总及费用计算',name:'费用测试项目'});
+  const scope=doc.project.id;
+  const {day}=await modelUsage(scope);
+  await updateProject(scope,p=>{p.usage={day,tokens:900,limit:10000};});
+  const env={DEEPSEEK_BASE:localModel,DEEPSEEK_API_KEY:key,DEEPSEEK_MODEL:'usage-fixture',
+    LOOM_MODEL_PRICE_MODEL:'usage-fixture',LOOM_MODEL_PRICE_CURRENCY:'USD',LOOM_MODEL_PRICE_INPUT:'2',
+    LOOM_MODEL_PRICE_OUTPUT:'4',LOOM_MODEL_PRICE_CACHED_INPUT:'0.5'};
+  const prior=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));
+  Object.assign(process.env,env);
+  const original=globalThis.fetch;
+  let round=0;
+  globalThis.fetch=(url,opts)=>String(url)===localModel+'/chat/completions'?
+    Promise.resolve(Response.json({choices:[{message:{content:'{}'}}],usage:++round===1?
+      {...usage,prompt_cache_hit_tokens:2000,prompt_cache_miss_tokens:1000}:usage})):original(url,opts);
+  try{
+    const before=await workspaceModelUsage(7);
+    await withModelScope(scope,()=>chat({messages:[]}));
+    await withModelScope(scope,()=>chat({messages:[]}));
+    process.env.LOOM_MODEL_PRICE_INPUT='10';
+    const report=await workspaceModelUsage(7);
+    assert.equal(report.days.length,7);
+    assert.equal(report.days[0].totalTokens,before.days[0].totalTokens+8000);
+    const project=report.scopes.find(s=>s.scope===scope);
+    assert.equal(project.name,'费用测试项目');
+    assert.equal(project.totalTokens,8900);
+    assert.equal(project.legacyTokens,900);
+    assert.deepEqual(project.cost,{pricedCalls:1,unpricedCalls:1,nanoByCurrency:{USD:7000000}});
+  }finally{
+    globalThis.fetch=original;
+    for(const [name,value] of Object.entries(prior))if(value===undefined)delete process.env[name];else process.env[name]=value;
+  }
+});
+
+test('同一 UTC 日不同项目共用全工作台额度，达到上限只允许先发起的一次调用',async()=>{
+  const one=await createProject({idea:'用于测试全站额度的第一个项目'});
+  const two=await createProject({idea:'用于测试全站额度的第二个项目'});
+  const {days}=await workspaceModelUsage(7);
+  const env={DEEPSEEK_BASE:localModel,DEEPSEEK_API_KEY:key,LOOM_WORKSPACE_DAILY_TOKENS:String(days[0].totalTokens+4)};
+  const prior=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));
+  Object.assign(process.env,env);
+  const original=globalThis.fetch;
+  let calls=0;
+  globalThis.fetch=async(url,opts)=>{
+    if(String(url)!==localModel+'/chat/completions')return original(url,opts);
+    calls++;
+    await wait();
+    return Response.json({choices:[{message:{content:'{}'}}],usage:{prompt_tokens:2,completion_tokens:2,total_tokens:4}});
+  };
+  try{
+    const results=await Promise.allSettled([one,two].map(p=>withModelScope(p.project.id,()=>chat({messages:[]}))));
+    assert.equal(results[0].status,'fulfilled');
+    assert.equal(results[1].reason.code,'MODEL_DAILY_LIMIT');
+    assert.equal(calls,1);
+    assert.equal((await workspaceModelUsage(7)).days[0].totalTokens,days[0].totalTokens+4);
+  }finally{
+    globalThis.fetch=original;
+    for(const [name,value] of Object.entries(prior))if(value===undefined)delete process.env[name];else process.env[name]=value;
+  }
+});
 
 test('统一计量会话、旧入口生成、工具子调用与校验重试，达到额度后保留运行',async()=>{
   const original=globalThis.fetch;

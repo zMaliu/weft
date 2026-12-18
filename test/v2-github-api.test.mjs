@@ -19,6 +19,8 @@ let moveBaseDuringCheck = false;
 let includeAutomaticFixture = false;
 let reviewVerdict='needs_work';
 let mergedHead;
+let externalIssueState='open',beforeIssueDetail;
+const externalIssue={number:21,state:'open',title:'接入交付日报',body:'显示当天已完成的任务'};
 const recoveryHead='e'.repeat(40);
 const gh = createServer((req, res) => {
   const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
@@ -104,6 +106,18 @@ const gh = createServer((req, res) => {
   }
   const issues = String(req.url).match(/^\/repos\/tester\/([^/?]+)\/issues/);
   const issuesRepo = issues ? issues[1] : '';
+  if(issuesRepo==='review-demo'&&req.method==='GET'&&url.searchParams.get('sort')==='updated'&&url.searchParams.get('state')==='open'){
+    if(url.searchParams.get('page')==='2')return send(200,[{...externalIssue,number:22,title:'第二页'}]);
+    res.setHeader('Link','<http://127.0.0.1/unused?page=2>; rel="next"');
+    return send(200,[externalIssue,{...externalIssue,number:20,pull_request:{}}]);
+  }
+  if(issuesRepo==='review-demo'&&req.method==='GET'&&url.pathname.endsWith('/21')){
+    const done=()=>send(200,{...externalIssue,state:externalIssueState});
+    if(beforeIssueDetail)return void beforeIssueDetail().then(done,()=>send(500,{}));
+    return done();
+  }
+  if(issuesRepo==='review-demo'&&req.method==='GET'&&url.pathname.endsWith('/22'))return send(404,{message:'Not found'});
+  if(issuesRepo==='review-demo'&&req.method==='GET'&&url.pathname.endsWith('/20'))return send(200,{...externalIssue,number:20,pull_request:{}});
   if (issues) {
     if (req.method === 'GET') return send(200, issuesRepo === 'demo2' ? [] : [{ number: 1, title: '初始化仓库', state: demoIssueState, html_url: 'https://github.com/tester/demo/issues/1', user: { login: 'tester' }, updated_at: '2026-01-02T00:00:00Z' }]);
     return send(201, { number: 10, title: '新 issue', html_url: 'https://github.com/tester/demo/issues/10' });
@@ -320,6 +334,25 @@ test('仓库定时同步默认不会导入新仓库，显式开启后仍可自�
   }
 });
 
+test('改绑仓库保留项目工作项，但清除旧仓库的 Issue 编号',async()=>{
+  const {createProject,updateProject}=await import('../src/v2/store.mjs');
+  const started=await createProject({idea:'验证更换仓库时工作项保持独立'});
+  const id=started.project.id;
+  await updateProject(id,doc=>{
+    doc.github={owner:'tester',repo:'original-issue-source'};
+    doc.framework.modules=[{id:'M1',name:'交付'}];
+    doc.framework.tasks=[{id:'T1',title:'完成复核',module:'M1',issue:21}];
+  });
+  const linked=await post('/api/v2/project/github/link',{project:id,repo:'tester/replacement-issue-source'});
+  assert.equal(linked.status,200);
+  const {body}=await get('/api/v2/project?id='+id);
+  assert.equal(body.github.fullName,'tester/replacement-issue-source');
+  assert.equal(body.framework.tasks[0].issue,0);
+  assert.equal(body.framework.tasks[0].title,'完成复核');
+  const {deleteProject}=await import('../src/v2/store.mjs');
+  await deleteProject(id);
+});
+
 test('Webhook：ping 事件通过 HMAC 校验后正常忽略', async () => {
   const gh = await import('../src/v2/github.mjs');
   const secret = await gh.webhookSecret();
@@ -464,6 +497,47 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
     assert.equal((await act(member, updates, { project: id, tasks: [{ id: 'T1', assignee: 'colleague' }] })).status, 403);
     assert.equal((await act(member, '/api/v2/framework/save', { project: id, framework })).status, 403);
     assert.equal((await act(member, '/api/v2/project/reopen-stage', { project: id, stage: 'clarify' })).status, 403);
+
+    const issueRoute='/api/v2/project/github/issues/import';
+    const preview=await act(owner,issueRoute+'?project='+id);
+    assert.equal(preview.status,200);
+    assert.equal(preview.body.hasNext,true);
+    assert.deepEqual(preview.body.issues,[{number:21,title:'接入交付日报',taskId:null}]);
+    assert.equal((await act(owner,issueRoute+'?project='+id+'&page=2')).body.hasNext,false);
+    assert.equal((await act(member,issueRoute+'?project='+id)).status,403);
+    const issueInput={project:id,repo:'tester/review-demo',module:'M2',expectedRev:preview.body.rev,numbers:[21]};
+    assert.equal((await act(member,issueRoute,issueInput)).status,403);
+    assert.equal((await act(owner,issueRoute,{...issueInput,repo:'tester/another'})).status,409);
+    assert.equal((await act(owner,issueRoute,{...issueInput,numbers:[21,22]})).status,409);
+    assert.equal((await act(owner,issueRoute,{...issueInput,numbers:[20]})).status,409);
+    externalIssueState='closed';
+    assert.equal((await act(owner,issueRoute,issueInput)).status,409);
+    externalIssueState='open';
+    assert.ok(!(await act(owner,read)).body.framework.tasks.some(t=>t.issue===21));
+    beforeIssueDetail=async()=>{
+      const changed=await act(owner,updates,{project:id,tasks:[{id:'T2',note:'并发编辑保留'}]});
+      assert.equal(changed.status,200);
+    };
+    try{assert.equal((await act(owner,issueRoute,issueInput)).status,409);}
+    finally{beforeIssueDetail=null;}
+    const fresh=await act(owner,issueRoute+'?project='+id);
+    const importedIssue=await act(owner,issueRoute,{...issueInput,expectedRev:fresh.body.rev});
+    assert.equal(importedIssue.status,200,JSON.stringify(importedIssue.body.error));
+    const item=importedIssue.body.framework.tasks.find(t=>t.issue===21);
+    assert.equal(item.title,'接入交付日报');
+    assert.equal(item.module,'M2');
+    assert.equal(item.status,'todo');
+    assert.equal(item.note,'显示当天已完成的任务');
+    assert.equal(importedIssue.body.framework.tasks.find(t=>t.id==='T2').note,'并发编辑保留');
+    const repeated=await act(owner,issueRoute+'?project='+id);
+    assert.equal(repeated.body.issues[0].taskId,item.id);
+    assert.equal((await act(owner,issueRoute,{...issueInput,expectedRev:repeated.body.rev})).status,409);
+    externalIssueState='closed';
+    try{
+      const {syncProjectByRepo}=await import('../src/v2/sync.mjs');
+      await syncProjectByRepo('tester/review-demo',undefined,21);
+      assert.equal((await act(owner,read)).body.framework.tasks.find(t=>t.id===item.id).status,'done');
+    }finally{externalIssueState='open';}
 
     const diffPath = '/api/v2/project/review/diff?id=' + id + '&pr=7';
     assert.equal((await act(member, diffPath)).status, 403);

@@ -30,6 +30,9 @@ export function normalizeUsage(usage) {
     promptTokens: Number(u.prompt_tokens) || 0,
     completionTokens: Number(u.completion_tokens) || 0,
     totalTokens: Number(u.total_tokens) || 0,
+    ...(Number.isSafeInteger(u.prompt_cache_hit_tokens)&&u.prompt_cache_hit_tokens>=0&&
+      Number.isSafeInteger(u.prompt_cache_miss_tokens)&&u.prompt_cache_miss_tokens>=0&&
+      u.prompt_cache_hit_tokens+u.prompt_cache_miss_tokens===u.prompt_tokens?{cachedTokens:u.prompt_cache_hit_tokens}:{}),
   };
 }
 
@@ -82,7 +85,7 @@ export async function chat(options) {
       model: cfg.model,
     });
   }
-  return meteredModel(report=>requestChat(options,cfg,report),{signal:options.signal,source:options.source||'generation'});
+  return meteredModel(report=>requestChat(options,cfg,report),{signal:options.signal,source:options.source||'generation',model:cfg.model});
 }
 
 async function requestChat({ messages, signal },cfg,report) {
