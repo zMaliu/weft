@@ -195,3 +195,46 @@ test('PR 同步核对已批准的源提交与目标分支，保留人工决定�
     if(oldToken===undefined)delete process.env.GITHUB_TOKEN;else process.env.GITHUB_TOKEN=oldToken;
   }
 });
+
+test('框架 PR 同步保留最新提交并区分外部合并和 Weft 审批',async()=>{
+  const {project:{id}}=await createProject({idea:'跟踪项目的首个框架 PR'});
+  const repo='example/scaffold',url='https://github.com/'+repo+'/pull/7',head='a'.repeat(40),latest='b'.repeat(40);
+  let doc=await updateProject(id,d=>{
+    d.github={owner:'example',repo:'scaffold'};
+    d.scaffold={status:'pr_open',branch:'weft/scaffold',pr:7,prUrl:url,commit:head};
+  });
+  const token=process.env.GITHUB_TOKEN,net=globalThis.fetch;
+  let state='open',merged=false,requests=0;
+  process.env.GITHUB_TOKEN='fixture-only';
+  globalThis.fetch=(address,options)=>{
+    if(new URL(address).pathname!=='/repos/'+repo+'/pulls/7')return net(address,options);
+    requests++;
+    return Promise.resolve(Response.json({number:7,state,merged,html_url:url,merged_at:'2026-12-15T12:30:00Z',
+      head:{ref:'weft/scaffold',sha:latest},base:{ref:'main',sha:head}}));
+  };
+  try{
+    doc=(await syncTaskPulls(doc)).doc;
+    assert.equal(doc.github.pulls[0].headSha,latest);
+    assert.equal(doc.scaffold.commit,head);
+    state='closed';
+    doc=(await syncTaskPulls(doc)).doc;
+    assert.equal(doc.scaffold.status,'closed');
+    assert.equal(doc.github.pulls.length,0);
+    state='open';
+    doc=(await syncTaskPulls(doc)).doc;
+    assert.equal(doc.scaffold.status,'pr_open');
+    state='closed';merged=true;
+    doc=(await syncTaskPulls(doc)).doc;
+    assert.equal(doc.scaffold.status,'merged');
+    assert.equal(doc.github.pulls.length,0);
+    assert.equal(doc.reviews.length,0);
+    assert.equal(doc.reviewAudit?.length||0,0);
+    doc=await updateProject(id,d=>{d.github.repo='replacement';d.scaffold.status='pr_open';});
+    const next=await syncTaskPulls(doc);
+    assert.equal(requests,4);
+    assert.equal(next.doc.scaffold.status,'pr_open');
+  }finally{
+    globalThis.fetch=net;
+    if(token===undefined)delete process.env.GITHUB_TOKEN;else process.env.GITHUB_TOKEN=token;
+  }
+});

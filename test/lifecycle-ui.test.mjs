@@ -5,6 +5,8 @@ import { overviewHTML } from '../public/overview.js';
 import { runtimeHTML,runtimeTargets } from '../public/runtime.js';
 import { createClarifyStep } from '../public/clarify.js';
 import { createArchitectureStep } from '../public/architecture.js';
+import { createTeamPanel } from '../public/team.js';
+import {openPullTarget} from '../public/scaffold.js';
 import {agentHTML,bindAgent} from '../public/agent.js';
 import {boardHTML} from '../public/board.js';
 import {createProgressStep,pullSyncNotice} from '../public/progress.js';
@@ -25,7 +27,7 @@ test('项目会话优先，仍提供手动进入阶段的入口', () => {
 
 test('总览说明框架生成的前置条件，负责人可从接口阶段为导入仓库创建框架 PR',()=>{
   const data={project:{step:'architecture',origin:{kind:'github'}},access:{role:'owner'}};
-  assert.match(overviewHTML(data),/data-generate-scaffold disabled[\s\S]*先在团队与仓库中关联 GitHub/);
+  assert.match(overviewHTML(data),/data-generate-scaffold disabled[\s\S]*先在「团队与权限」中关联 GitHub[\s\S]*data-scaffold-team/);
   data.github={fullName:'fixture/web-app'};
   assert.match(overviewHTML(data),/data-generate-scaffold disabled[\s\S]*确认需求、功能、接口和架构/);
   data.delivery={baseline:{}};
@@ -33,12 +35,60 @@ test('总览说明框架生成的前置条件，负责人可从接口阶段为�
   assert.match(overviewHTML(data),/data-generate-scaffold>按需求生成初版框架/);
   assert.match(architecture(),/data-action="scaffold">生成初版代码框架/);
   data.scaffold={status:'pr_open',pr:5,prUrl:'https://github.com/fixture/web-app/pull/5'};
-  assert.match(overviewHTML(data),/查看初始框架 PR #5/);
+  assert.match(overviewHTML(data),/在 GitHub 打开 PR #5/);
   assert.doesNotMatch(architecture(),/data-force/);
   data.scaffold.status='closed';
   assert.match(architecture(),/初版框架 PR 已关闭[\s\S]*data-force="1"/);
   data.access.role='member';
   assert.doesNotMatch(architecture(),/data-force/);
+});
+
+test('框架交付卡使用当前 PR 提交，旧仓库或关闭 PR 不提供检查入口',()=>{
+  const stale='a'.repeat(40),fresh='b'.repeat(40);
+  const data={project:{step:'progress'},access:{role:'owner'},github:{fullName:'fixture/web',
+    pulls:[{number:12,state:'open',head:'weft/scaffold',headSha:fresh}]},
+    scaffold:{status:'pr_open',pr:12,commit:stale,prUrl:'https://github.com/fixture/web/pull/12'}};
+  let html=overviewHTML(data);
+  assert.match(html,/初版框架 · 待审核[\s\S]*bbbbbbbbbbbb[\s\S]*data-scaffold-review[\s\S]*data-scaffold-preview/);
+  assert.doesNotMatch(html,/aaaaaaaaaaaa/);
+  assert.deepEqual(openPullTarget(data,12,fresh),{pr:12,commit:fresh,branch:'weft/scaffold'});
+  assert.equal(openPullTarget(data,12,stale),null);
+  assert.doesNotMatch(overviewHTML({...data,access:{role:'member'}}),/data-scaffold-preview/);
+  data.scaffold.prUrl='https://github.com/fixture/old/pull/12';
+  assert.match(overviewHTML(data),/来自先前关联的仓库/);
+  assert.doesNotMatch(overviewHTML(data),/data-scaffold-preview/);
+  data.scaffold.prUrl='https://github.com/fixture/web/pull/12';
+  data.github.pulls[0].state='closed';
+  assert.doesNotMatch(overviewHTML(data),/data-scaffold-preview/);
+});
+
+test('未启用工作区时展示所选框架 PR，旧链接需显式选择新目标',()=>{
+  const sha='b'.repeat(40),old='a'.repeat(40);
+  const data={project:{},access:{role:'owner'},github:{fullName:'fixture/web',defaultBranch:'main',
+    pulls:[{number:12,state:'open',head:'weft/scaffold',headSha:sha}]}};
+  const state={selection:'pr:12:'+sha,requested:{number:12,head:'weft/scaffold',headSha:sha}};
+  assert.match(runtimeHTML(data,state),/PR #12 · weft\/scaffold[\s\S]*启用并同步工作区[\s\S]*选中的 PR 提交/);
+  data.workspace={enabled:true};
+  const html=runtimeHTML(data,{staleLink:{pr:12,commit:old}});
+  assert.match(html,/找不到链接中的 PR 提交[\s\S]*请选择当前版本[\s\S]*data-runtime-action="start" disabled/);
+  assert.doesNotMatch(html,/data-check-form/);
+});
+
+test('团队面板向项目负责人和管理员提供关联已有仓库的入口',()=>{
+  const data={project:{},team:{members:[]},framework:{modules:[]},access:{canManageTeam:true}};
+  const render=(workspaceAdmin=true)=>createTeamPanel({data:()=>data,workspaceAdmin:()=>workspaceAdmin}).html();
+  assert.match(render(),/data-team-repo[\s\S]*关联已有仓库/);
+  assert.doesNotMatch(render(false),/data-team-repo/);
+  data.project.archived=true;
+  assert.doesNotMatch(render(),/data-team-repo/);
+});
+
+test('项目成员第一次进入时可以确认分工，且不会被团队检查拦住',()=>{
+  const data={project:{step:'progress'},team:{githubSyncedAt:'2026-12-18T00:00:00Z'},
+    access:{role:'member',login:'fixture'},github:{fullName:'fixture/web'}};
+  assert.match(overviewHTML(data),/可查看负责人分配的职责和编辑权限[\s\S]*data-team-review/);
+  assert.match(overviewHTML(data),/data-open-stage="progress"/);
+  assert.doesNotMatch(overviewHTML(data,{teamVisited:true}),/data-team-review/);
 });
 
 test('过期基线在总览、看板和审核中可见，旧审核无法从界面批准',()=>{

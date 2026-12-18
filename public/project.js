@@ -12,6 +12,7 @@ import {agentHTML,agentView,bindAgent,connectAgent,paintAgentProgress} from './a
 import {boardHTML,bindBoard} from './board.js';
 import {overviewHTML} from './overview.js';
 import {openChangeHistory} from './change-history.js';
+import {openPullTarget,scaffoldDelivery} from './scaffold.js';
 
 function stepStatus(data, key) {
   if (!data) return '';
@@ -68,7 +69,10 @@ export async function mount(root, ctx) {
   };
   let destroyed = false;
   let connection;
-  let initialDeliveryJobs;
+  let initialDeliveryJobs,settingsRequest;
+  const teamVisitKey='weft:team-reviewed:'+id;
+  let teamVisited=false;
+  try { teamVisited=!ctx.auth.user&&localStorage.getItem(teamVisitKey)==='1'; } catch { /* storage unavailable */ }
   let stepCleanup = null;
   function runStepCleanup() {
     if (typeof stepCleanup === 'function') {
@@ -96,7 +100,16 @@ export async function mount(root, ctx) {
       return;
     }
     if (S.runtime && !S.panel) {
-      try { history.replaceState(null, '', '#/p/' + encodeURIComponent(id) + '?view=runtime'); } catch { /* ignore */ }
+      const params=new URLSearchParams({view:'runtime'});
+      const target=S.runtimeState.requested;
+      if(target&&S.runtimeState.selection==='pr:'+target.number+':'+target.headSha){
+        params.set('pr',target.number);
+        params.set('commit',target.headSha);
+      }else if(S.runtimeState.staleLink){
+        params.set('pr',S.runtimeState.staleLink.pr);
+        params.set('commit',S.runtimeState.staleLink.commit);
+      }
+      try { history.replaceState(null, '', '#/p/' + encodeURIComponent(id) + '?'+params); } catch { /* ignore */ }
       return;
     }
     if (S.overview && !S.panel) {
@@ -115,6 +128,7 @@ export async function mount(root, ctx) {
     if (destroyed || S.job || (S.step === key && !S.panel && !S.overview && !S.runtime && !S.board) || !allowedKeys().includes(key)) return;
     stopAgentConnection();
     S.step = key;
+    if(key==='progress')loadRepositorySettings();
     S.agent.focus = key;
     S.board = false;
     S.runtime = false;
@@ -149,14 +163,17 @@ export async function mount(root, ctx) {
     root.querySelector('[data-board-open]')?.focus();
   }
 
-  function goRuntime(target) {
+  function goRuntime(target, {verified=false}={}) {
     if (destroyed || S.job || S.runtimeState.busy) return;
     stopAgentConnection();
     if(target?.pr&&/^[a-f0-9]{40}$/.test(target.commit||'')){
-      S.runtimeState.requested={number:target.pr,head:target.branch,headSha:target.commit};
-      S.runtimeState.selection='pr:'+target.pr+':'+target.commit;
+      const live=verified?target:openPullTarget(S.data,target.pr,target.commit);
+      S.runtimeState.staleLink=live?null:{pr:target.pr,commit:target.commit};
+      S.runtimeState.requested=live?{number:live.pr,head:live.branch,headSha:live.commit}:null;
+      S.runtimeState.selection=live?'pr:'+live.pr+':'+live.commit:'';
     }else if(target?.branch){
       S.runtimeState.selection='branch:'+target.branch;
+      S.runtimeState.staleLink=null;
     }
     S.board = false;
     S.runtime = true;
@@ -172,6 +189,7 @@ export async function mount(root, ctx) {
   async function runtimeAction(action) {
     const state = S.runtimeState;
     if (state.busy) return;
+    if (state.staleLink && ['start','restart'].includes(action)) return;
     const selection=runtimeTargets(S.data,state);
     const key=root.querySelector('[data-runtime-target]')?.value||selection.selected;
     const target=selection.targets.get(key);
@@ -199,6 +217,7 @@ export async function mount(root, ctx) {
       }
     } catch (error) {
       state.error = error.message;
+      if((action==='enable'||action==='sync')&&error.data?.workspace) S.data.workspace=error.data.workspace;
       if(action==='restart'){
         try{state.preview=(await api(path+query,{signal:ctx.signal})).preview;}catch{}
       }
@@ -208,6 +227,18 @@ export async function mount(root, ctx) {
       state.activity='';
       if(!destroyed)paint();
     }
+  }
+
+  function openReview(pr){
+    if(S.job||!allowedKeys().includes('progress'))return;
+    S.progressView='code';
+    if(S.step==='progress'&&!S.overview&&!S.runtime&&!S.board&&!S.panel){syncUrl();paint();}
+    else goStep('progress');
+    const card=root.querySelector('.pr-card[data-pr="'+Number(pr)+'"]');
+    const receipt=root.querySelector('[data-merged-pr="'+Number(pr)+'"]');
+    if(card)card.querySelector('.pr-title')?.focus();
+    else if(receipt){receipt.closest('details').open=true;receipt.querySelector('a')?.focus();}
+    else showToast('该 PR 已不在当前审核列表中。');
   }
 
   function stepCtx() {
@@ -223,13 +254,19 @@ export async function mount(root, ctx) {
       taskEdits: () => S.taskEdits,
       setProgressView: (value) => { S.progressView = value; syncUrl(); paint(); root.querySelector('[data-progress-view]')?.focus(); },
       closeTeam: () => {
-        try { localStorage.setItem(teamVisitKey(), '1'); } catch { /* storage unavailable */ }
-        if (S.panel === 'onboarding' && ctx.auth.user) {
-          api('/api/v2/project/team/acknowledge', { method: 'POST', body: { project: id } }).catch(() => {});
+        if(S.panel==='onboarding'){
+          teamVisited=true;
+          if(!ctx.auth.user){
+            try { localStorage.setItem(teamVisitKey, '1'); } catch { /* storage unavailable */ }
+          }else{
+            api('/api/v2/project/team/acknowledge',{method:'POST',signal:ctx.signal,body:{project:id}})
+              .then(({access})=>{if(S.data?.access)S.data.access.teamReviewed=access.teamReviewed;}).catch(()=>{});
+          }
         }
         S.panel = '';
         paint();
-        root.querySelector('[aria-current="step"]')?.focus();
+        root.querySelector('[aria-current="step"],[aria-current="page"]')?.focus();
+        void connection?.refresh().catch(()=>{});
       },
       taskFilter: () => S.taskFilter,
       setTaskFilter: (value) => { S.taskFilter = value; syncUrl(); },
@@ -241,7 +278,7 @@ export async function mount(root, ctx) {
       goStep,
       goOverview,
       openApproval:approvalId=>{S.agent.focusApproval=approvalId;goOverview();},
-      openPreview:goRuntime,
+      openPreview:target=>goRuntime(target,{verified:true}),
       runJob: async ({ label, start, timeout = 360000 }) => {
         if (S.job) return null;
         S.job = { label, elapsed: 0 };
@@ -340,7 +377,7 @@ export async function mount(root, ctx) {
         '<button type="button" data-web-runtime' + (S.runtime ? ' aria-current="page"' : '') + '>Web 运行</button><button type="button" data-board-open' + (S.board ? ' aria-current="page"' : '') + '>协作看板</button></div>' +
         stepNav(S.data, S.step, allowedKeys(), Boolean(S.job), !S.overview && !S.runtime && !S.board) + '</div>') +
       jobHTML + errorHTML +
-      (S.board && !S.panel ? '<div id="board-root">' + boardHTML(S.data,S.boardState) + '</div>' : S.runtime && !S.panel ? '<div id="runtime-root">' + runtimeHTML(S.data, S.runtimeState) + '</div>' : S.overview && !S.panel ? '<section id="overview-root">' + overviewHTML(S.data, S.agent, agentHTML(S.agent,S.data)) + '</section>' : '<section class="step-root" id="step-root"></section>') + '</div>';
+      (S.board && !S.panel ? '<div id="board-root">' + boardHTML(S.data,S.boardState) + '</div>' : S.runtime && !S.panel ? '<div id="runtime-root">' + runtimeHTML(S.data, S.runtimeState) + '</div>' : S.overview && !S.panel ? '<section id="overview-root">' + overviewHTML(S.data,{...S.agent,teamVisited},agentHTML(S.agent,S.data)) + '</section>' : '<section class="step-root" id="step-root"></section>') + '</div>';
     root.querySelector('[data-overview]')?.addEventListener('click', goOverview);
     root.querySelector('[data-board-open]')?.addEventListener('click',()=>goBoard());
     root.querySelector('[data-web-runtime]')?.addEventListener('click', goRuntime);
@@ -457,6 +494,17 @@ export async function mount(root, ctx) {
       }
       picker?.addEventListener('change',event=>{
         S.runtimeState.selection=event.target.value;
+        const {pr,branch,commit}=target();
+        if(pr)S.runtimeState.requested={number:pr,head:branch,headSha:commit};
+        syncUrl();
+        if(S.runtimeState.staleLink){
+          S.runtimeState.staleLink=null;
+          S.runtimeState.error='';
+          syncUrl();
+          paint();
+          root.querySelector('[data-runtime-target]')?.focus();
+          return;
+        }
         const restart=root.querySelector('[data-runtime-action="restart"]');
         if(restart)restart.textContent=targets.current!==event.target.value?'切换版本并运行':target().pr?'重新运行此提交':'运行最新代码';
         void refreshChecks();
@@ -470,19 +518,19 @@ export async function mount(root, ctx) {
       const overviewRoot = root.querySelector('#overview-root');
       bindAgent(overviewRoot,S.agent,S.data,{view:chatView,signal:ctx.signal,refresh:async()=>connection?.refresh(),
         error:message=>showToast(message,'bad'),notify:showToast,openTask:task=>goBoard(false,task),openPreview:goRuntime,
-        openReview:pr=>{
-          if(S.job||!allowedKeys().includes('progress'))return;
-          S.progressView='code';
-          goStep('progress');
-          const card=root.querySelector('.pr-card[data-pr="'+Number(pr)+'"]');
-          const receipt=root.querySelector('[data-merged-pr="'+Number(pr)+'"]');
-          if(card)card.querySelector('.pr-title')?.focus();
-          else if(receipt){receipt.closest('details').open=true;receipt.querySelector('a')?.focus();}
-          else showToast('该 PR 已不在当前审核列表中。');
-        }});
+        openReview});
+      overviewRoot.querySelector('[data-scaffold-review]')?.addEventListener('click',()=>{
+        const target=scaffoldDelivery(S.data)?.target;
+        if(target)openReview(target.pr);
+      });
+      overviewRoot.querySelector('[data-scaffold-preview]')?.addEventListener('click',()=>{
+        const target=scaffoldDelivery(S.data)?.target;
+        if(target)goRuntime(target);
+      });
       overviewRoot.querySelector('[data-affected-work]')?.addEventListener('click',()=>goBoard(true));
       overviewRoot.querySelectorAll('[data-open-stage]').forEach(b=>b.onclick=()=>goStep(b.dataset.openStage));
-      overviewRoot.querySelector('[data-team-review]')?.addEventListener('click',()=>{S.panel='team';paint();});
+      overviewRoot.querySelector('[data-team-review]')?.addEventListener('click',()=>{S.panel='onboarding';paint();root.querySelector('[data-team-close]')?.focus();});
+      overviewRoot.querySelector('[data-scaffold-team]')?.addEventListener('click',()=>{S.panel='team';paint();root.querySelector('[data-team-repo]')?.focus();});
       overviewRoot.querySelectorAll('[data-history-rev]').forEach(b=>b.onclick=()=>{
         const rev=Number(b.dataset.historyRev),expectedRev=S.data.delivery?.rev;
         const canRestore=S.data.access.role==='owner'&&rev!==expectedRev&&!S.data.project.archived;
@@ -543,15 +591,21 @@ export async function mount(root, ctx) {
     if (bars.length) bars[bars.length - 1].classList.add('is-sticky');
   }
 
+  function loadRepositorySettings(){
+    if(settingsRequest||S.settings||S.data?.github||!ctx.auth.workspaceAdmin)return;
+    settingsRequest=api('/api/v2/settings',{signal:ctx.signal,timeout:8000}).then(settings=>{
+      S.settings=settings;
+      if(!destroyed&&S.step==='progress'&&!S.overview&&!S.runtime&&!S.board&&!S.panel){
+        root.querySelector('#github-card')?.dispatchEvent(new Event('weft:settings'));
+      }
+    }).catch(()=>{}).finally(()=>{settingsRequest=null;});
+  }
+
   async function loadData() {
-    const [data, settingsRes] = await Promise.all([
-      api('/api/v2/project?id=' + encodeURIComponent(id), { signal: ctx.signal,timeout:12000,retryRead:true }),
-      api('/api/v2/settings', { signal: ctx.signal,timeout:8000 }).catch(() => null),
-    ]);
+    const data = await api('/api/v2/project?id=' + encodeURIComponent(id), { signal: ctx.signal,timeout:12000,retryRead:true });
     if (!data || !data.project) throw new Error('项目不存在');
     S.data = data;
     initialDeliveryJobs = data.deliveryJobs;
-    S.settings = settingsRes || null;
     const requested = S.step || ctx.params?.get('step');
     if (!S.dataLoaded) S.overview = !ctx.params?.has('step') || ctx.params?.get('view') === 'overview';
     const wanted = requested ? normalizeStep(requested) : normalizeStep(data.project.step);
@@ -563,6 +617,16 @@ export async function mount(root, ctx) {
 
   await loadData();
   if (destroyed) return;
+  if(S.runtime){
+    const pr=Number(ctx.params?.get('pr')),commit=ctx.params?.get('commit');
+    const target=Number.isSafeInteger(pr)&&pr>0&&/^[a-f0-9]{40}$/.test(commit||'')?openPullTarget(S.data,pr,commit):null;
+    if(target){
+      S.runtimeState.requested={number:pr,head:target.branch,headSha:commit};
+      S.runtimeState.selection='pr:'+pr+':'+commit;
+    }else if(Number.isSafeInteger(pr)&&pr>0&&/^[a-f0-9]{40}$/.test(commit||'')){
+      S.runtimeState.staleLink={pr,commit};
+    }
+  }
   ctx.setTitle(S.data.project.name || '项目');
   ctx.setHeader('<div class="header-inner header-inner--project">' +
     '<a class="back-link" href="#/">← 工作台</a><span class="header-spacer"></span>' +
@@ -579,6 +643,7 @@ export async function mount(root, ctx) {
     if (notice) { sessionStorage.removeItem('loom:notice'); showToast(notice, 'bad'); }
   } catch { /* ignore */ }
   paint();
+  if(S.step==='progress'&&!S.overview&&!S.runtime&&!S.board)loadRepositorySettings();
   function stopAgentConnection(){
     connection?.close();
     connection=null;

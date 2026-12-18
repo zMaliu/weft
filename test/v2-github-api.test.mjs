@@ -12,6 +12,7 @@ let demoIssueState = 'open';
 let demo2Missing = false;
 let webhookRegistered = false;
 let includeCollaborator = true;
+let holdRoster;
 let reviewCheck = 'success';
 let reviewHead = 'a'.repeat(40);
 let reviewBase = 'b'.repeat(40);
@@ -29,6 +30,10 @@ const gh = createServer((req, res) => {
   if (!(req.headers.authorization || '').startsWith('Bearer test-token')) return send(401, { message: 'Bad credentials' });
   if (req.url === '/user') return send(200, { login: 'tester', id: 7 });
   if (/^\/repos\/tester\/[^/]+\/collaborators\?/.test(req.url)) {
+    if(holdRoster&&req.url.startsWith('/repos/tester/slow-roster/')){
+      holdRoster.calls++;
+      return holdRoster.ready.then(()=>send(200,[{login:'tester',id:7},{login:'colleague',id:8}]));
+    }
     return send(200, [{ login: 'tester', id: 7 }, ...(includeCollaborator ? [{ login: 'colleague', id: 8 }] : [])]);
   }
   if (req.url === '/repos/tester/review-demo/pulls/7') {
@@ -353,12 +358,47 @@ test('改绑仓库保留项目工作项，但清除旧仓库的 Issue 编号',as
   });
   const linked=await post('/api/v2/project/github/link',{project:id,repo:'tester/replacement-issue-source'});
   assert.equal(linked.status,200);
+  assert.equal(linked.body.team.ownerLogin,'tester');
+  assert.ok(linked.body.team.members.some(row=>row.login==='colleague'));
   const {body}=await get('/api/v2/project?id='+id);
   assert.equal(body.github.fullName,'tester/replacement-issue-source');
   assert.equal(body.framework.tasks[0].issue,0);
   assert.equal(body.framework.tasks[0].title,'完成复核');
   const {deleteProject}=await import('../src/v2/store.mjs');
   await deleteProject(id);
+});
+
+test('GitHub 首次预填协作者在后台进行，项目总览立即可读',async()=>{
+  const {createProject,readProject,updateProject,deleteProject}=await import('../src/v2/store.mjs');
+  const {project:{id}}=await createProject({idea:'验证缓慢的协作者同步不影响进入项目'});
+  await updateProject(id,d=>{
+    d.github={owner:'tester',repo:'slow-roster',syncedAt:new Date().toISOString()};
+    d.team.ownerLogin='tester';
+  });
+  let release;
+  holdRoster={calls:0,ready:new Promise(r=>{release=r;})};
+  try{
+    const response=await fetch(base+'/api/v2/project?id='+id,{signal:AbortSignal.timeout(3000)});
+    assert.equal(response.status,200);
+    assert.equal((await response.json()).team.githubSyncedAt,null);
+    const next=await get('/api/v2/project?id='+id);
+    assert.equal(next.status,200);
+    for(let i=0;i<80&&!holdRoster.calls;i++)await new Promise(r=>setTimeout(r,20));
+    assert.equal(holdRoster.calls,1);
+    release();
+    let team;
+    for(let i=0;i<80;i++){
+      team=(await readProject(id)).team;
+      if(team.githubSyncedAt)break;
+      await new Promise(r=>setTimeout(r,20));
+    }
+    assert.ok(team.githubSyncedAt);
+    assert.deepEqual(team.members.map(row=>row.login),['tester','colleague']);
+  }finally{
+    release();
+    holdRoster=null;
+    await deleteProject(id);
+  }
 });
 
 test('Webhook：ping 事件通过 HMAC 校验后正常忽略', async () => {

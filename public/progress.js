@@ -793,6 +793,12 @@ export function createProgressStep(ctx) {
 
   function bind(root) {
     stepRoot = root;
+    const repositoryCard=root.querySelector('#github-card');
+    repositoryCard?.addEventListener('weft:settings',()=>{
+      if(github)return;
+      repositoryCard.innerHTML=githubHTML(github,sync,connected(),tasks,taskEdits.size>0,owner,ctx.workspaceAdmin());
+      bindGithubActions(repositoryCard);
+    });
     root.querySelector('[data-progress-view]')?.addEventListener('change', (event) => ctx.setProgressView(event.target.value));
     root.querySelector('[data-action="task-framework"]')?.addEventListener('click', () => ctx.goStep('framework'));
     async function loadWorkspaceFiles(selectedPath = '') {
@@ -1103,7 +1109,8 @@ export function createProgressStep(ctx) {
           const data=await api('/api/v2/project/review/checks?'+new URLSearchParams({id:ctx.id,pr}),{signal:ctx.signal});
           if(!result.isConnected)return;
           const project=ctx.data();
-          const canCheck=owner&&!project.project.archived&&data.prState==='open'&&project.workspace?.enabled;
+          const canVerify=owner&&!project.project.archived&&data.prState==='open';
+          const canCheck=canVerify&&project.workspace?.enabled;
           const command=latest?.command||(project.scaffold?.pr===pr?project.scaffold.testCommand:tasks.find(t=>t.aiRun?.pr===pr)?.aiRun?.testCommand);
           const githubChecks=data.items.length?'<ul>'+data.items.map(item=>'<li>'+esc(item.name)+' · '+esc(item.conclusion||item.status)+'</li>').join('')+'</ul>':
             '<p>GitHub 暂未报告检查。</p>';
@@ -1113,8 +1120,9 @@ export function createProgressStep(ctx) {
             (data.assessment?.reasons?.length?'<p>'+esc(data.assessment.reasons.join('。'))+'。</p>':'')+
             (latest&&latest.commit!==data.sha?'<p role="status">刚完成的检查属于此前的提交。请对当前提交重新运行。</p>':'')+
             (data.checking?'<p role="status">此项目已有隔离检查正在运行。</p>':'')+
-            (canCheck?'<button type="button" class="btn" data-preview-current-pr>在 Web 运行预览此提交</button>'+
-              checkFormHTML(command||'npm test'):owner&&!project.workspace?.enabled?'<p>在「Web 运行」启用工作区后，可以检查和预览这个 PR。</p>':'');
+            (canVerify?'<button type="button" class="btn" data-preview-current-pr>'+
+              (canCheck?'在 Web 运行预览此提交':'配置工作区以验证此提交')+'</button>':'')+
+            (canCheck?checkFormHTML(command||'npm test'):'');
           result.querySelector('[data-preview-current-pr]')?.addEventListener('click',()=>ctx.openPreview({pr,commit:data.sha,branch:data.branch}));
           if(canCheck)bindCheckForm(result,{project:ctx.id,target:()=>({pr,commit:data.sha}),signal:ctx.signal,refresh:load});
         }catch(e){if(result.isConnected)result.textContent=e.message;}

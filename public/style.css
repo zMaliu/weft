@@ -1740,6 +1740,10 @@ html[data-theme="dark"] {
 .desk-count { margin-right: auto; color: var(--muted); font: 10px var(--mono); }
 .desk-chat select { min-height: 38px; max-width: 140px; padding: 6px 26px 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink-soft); font-size: 11px; }
 .desk-delivery { display: flex; flex-wrap: wrap; gap: 8px; }
+.scaffold-receipt p { margin: 2px 0 6px; color: var(--muted); }
+.scaffold-receipt > a { justify-self: start; margin-top: 4px; font-size: 12px; }
+.team-link-repo { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.team-link-repo label { display: grid; flex: 1 1 12rem; gap: 5px; }
 .overview-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 28px; padding: clamp(20px, 4vw, 34px); border: 1px solid var(--line); border-left: 4px solid var(--work-accent); border-radius: 18px; background: var(--surface); color: var(--ink); }
 .overview-hero .eyebrow { color: var(--work-accent); }
 .overview-hero h2 { margin: 10px 0 8px; font: 500 clamp(1.7rem, 4vw, 2.8rem)/1.1 var(--serif); }

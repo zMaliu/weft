@@ -2,6 +2,7 @@ import { esc } from './lib.js';
 
 import { LIFECYCLE } from './lifecycle.js';
 import {baselineNotice,needsBaselineReview} from './delivery-review.js';
+import {scaffoldDelivery} from './scaffold.js';
 
 const STAGE_META = Object.entries(LIFECYCLE);
 
@@ -64,16 +65,28 @@ export function overviewHTML(data, agentState = {}, agentMarkup = '') {
     ...(syncIssue ? [{ title: '仓库同步需要关注', detail: data.github?.syncError || data.workspace?.message || '检查 GitHub 连接', kind: 'sync' }] : []),
   ];
   const scaffoldHint = project.archived ? '恢复项目后可以生成框架。'
-    : !data.github?.fullName ? '先在团队与仓库中关联 GitHub。'
+    : !data.github?.fullName ? '先在「团队与权限」中关联 GitHub 仓库。'
     : !data.delivery?.baseline ? '先确认需求、功能、接口和架构，建立开发基线。' : '';
-  const scaffoldAction = data.scaffold?.prUrl
-      ? '<a class="btn" href="' + esc(data.scaffold.prUrl) + '" target="_blank" rel="noopener">查看初始框架 PR #' + Number(data.scaffold.pr || 0) + '</a>'
+  const frameworkDelivery=scaffoldDelivery(data);
+  const scaffoldStatus={pr_open:'待审核',closed:'已关闭',merged:'已合并'};
+  const scaffoldAction = frameworkDelivery
+      ? '<div class="overview-goal scaffold-receipt"><small>初版框架 · '+esc(scaffoldStatus[frameworkDelivery.status]||'已生成')+'</small>'+
+        '<strong>PR #'+frameworkDelivery.number+(frameworkDelivery.target?' · <code>'+esc(frameworkDelivery.target.commit.slice(0,12))+'</code>':'')+'</strong>'+
+        (frameworkDelivery.target&&!project.archived&&data.access?.role==='owner'?'<p>可以检查和预览此提交，再决定是否合并。</p>'+
+          '<div class="desk-delivery"><button type="button" class="btn" data-scaffold-review>查看代码与审核</button>'+
+          '<button type="button" class="btn" data-scaffold-preview>验证此提交</button></div>':'')+
+        (frameworkDelivery.previousRepository?'<p>此框架记录来自先前关联的仓库。</p>':'')+
+        (frameworkDelivery.url ? '<a href="'+esc(frameworkDelivery.url)+'" target="_blank" rel="noopener">在 GitHub 打开 PR #'+frameworkDelivery.number+' ↗</a>':'')+'</div>'
     : data.access?.role === 'owner'
       ? '<button type="button" class="btn" data-generate-scaffold' + (scaffoldHint || agentState.busy ? ' disabled' : '') +
         (scaffoldHint ? ' aria-describedby="scaffold-hint"' : '') + '>按需求生成初版框架</button>' +
-        (scaffoldHint ? '<small id="scaffold-hint">' + esc(scaffoldHint) + '</small>' : '') : '';
-  const teamNudge = data.access?.role === 'owner' && data.access?.login && !data.access?.teamReviewed
-    ? '<section class="overview-team-nudge"><div><strong>确认项目团队</strong><p>已从 GitHub 预填仓库负责人和协作者，可稍后补充分工与模块权限。</p></div><button type="button" class="btn" data-team-review>检查团队</button></section>' : '';
+        (scaffoldHint ? '<small id="scaffold-hint">' + esc(scaffoldHint) + '</small>' : '')+
+        (!data.github&&!project.archived?'<button type="button" class="btn btn--text" data-scaffold-team>打开团队与权限</button>':'') : '';
+  const teamNudge = (data.access?.role === 'owner'||data.access?.login) && data.github && !project.archived && !data.access?.teamReviewed && !agentState.teamVisited
+    ? '<section class="overview-team-nudge"><div><strong>确认项目团队</strong><p>'+
+      (data.team?.githubSyncedAt?'已从 GitHub 预填负责人和协作者。':'仓库所有者为默认负责人，协作者名单同步后会显示。')+
+      (data.access?.role==='owner'?'可稍后补充分工与模块权限。':'可查看负责人分配的职责和编辑权限。')+
+      '</p></div><button type="button" class="btn" data-team-review>检查团队</button></section>' : '';
   const owner=data.access?.role==='owner';
   const busy=agentState.busy;
   const entries=data.dialogue||[];
@@ -131,7 +144,7 @@ export function overviewHTML(data, agentState = {}, agentMarkup = '') {
       '<article class="overview-card overview-alerts"><header><div><span class="eyebrow">需要关注</span><h3>风险与阻塞</h3></div><strong class="overview-total' + (alerts.length ? ' is-alert' : '') + '">' + alerts.length + '</strong></header>' +
         (alerts.length ? '<ul>' + alerts.slice(0, 4).map((alert) => '<li><span class="alert-dot alert-dot--' + alert.kind + '"></span><span><strong>' + esc(alert.title) + '</strong><small>' + esc(alert.detail) + '</small></span></li>').join('') + '</ul>' : '<p class="overview-empty">目前没有待处理的阻塞或同步问题。</p>') + '</article>' +
     '</section></details>' +
-    '<div class="desk-delivery">'+scaffoldAction +
+    scaffoldAction+'<div class="desk-delivery">' +
       (project.step === 'progress' ? '<button class="btn" type="button" data-delivery-view="tasks">开发任务</button><button class="btn" type="button" data-delivery-view="code">代码审核</button>' : '') +
       (data.github?.fullName ? '<button class="btn" type="button" data-delivery-view="runtime">Web 运行</button>' : '') + '</div></aside></div>';
 }

@@ -20,7 +20,7 @@ import {reviewContext} from '../src/v2/review-context.mjs';
 import { meterFor, modelUsage, withModelScope, workspaceModelUsage } from './model-usage.mjs';
 import { importIssues, previewIssueImport } from '../src/v2/issue-import.mjs';
 import { modelMeter } from '../src/ai/meter.mjs';
-import {appendReviewAudit as writeReviewAudit,recordReviewedMerge,reviewedMergeMatches,setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
+import {appendReviewAudit as writeReviewAudit,matchesScaffoldPull,recordReviewedMerge,reviewedMergeMatches,setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
 import {pullBaseline,reviewBlock,reviewScope} from '../src/v2/delivery-review.mjs';
 import {checkBranch,runSnapshot,validCheckCommand} from '../src/v2/checks.mjs';
 import {projectChecks,writeCheckEvidence,checkLog,checkSummary} from '../src/v2/check-evidence.mjs';
@@ -120,6 +120,7 @@ import {
   syncProjectByRepo,
   syncTaskPulls,
   syncProjectTeam,
+  refreshProjectTeam,
 } from '../src/v2/sync.mjs';
 import { deleteWorkspace, initializeEmptyRepository, listWorkspaceFiles, readWorkspaceFile, readWorkspaceBranchContext, syncWorkspace } from '../src/v2/workspace.mjs';
 import { getWorkspacePreview, proxyWorkspacePreview, startWorkspacePreview, stopWorkspacePreview } from '../src/v2/preview.mjs';
@@ -771,7 +772,7 @@ async function closeForProject(doc,body,req){
       if(task.aiRun?.pr===body.pr&&(!task.aiRun.repo||task.aiRun.repo===doc.github.fullName))task.aiRun.status='closed';
       if(task.pull?.repo===doc.github.fullName&&task.pull.number===body.pr)setTaskPull(task,doc.github.fullName,{...pr,state:'closed'});
     }
-    if(current.scaffold?.pr===body.pr)current.scaffold.status='closed';
+    if(matchesScaffoldPull(current.scaffold,doc.github.fullName,pr))current.scaffold.status='closed';
     current.github.pulls=current.github.pulls.filter(p=>p.number!==body.pr);
     appendReviewAudit(current,req,{id:'',pr:body.pr,commit:pr.headSha},'closed');
   });
@@ -1549,7 +1550,7 @@ async function handleApi(req, res, url) {
 
   if (path === '/api/v2/github/import' && method === 'POST') {
     const body = await readBody(req);
-    const fullName = String(body.repo || '').trim().replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, '');
+    const fullName = String(body.repo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\/$/, '');
     if (!/^[^/]+\/[^/]+$/.test(fullName)) throw httpError(400, '仓库格式应为 owner/repo');
     const result = await importGithubOne(fullName);
     return sendJson(res, result.skipped ? 200 : 201, { ok: true, ...result });
@@ -1703,15 +1704,14 @@ async function handleApi(req, res, url) {
   }
 
   if (path === '/api/v2/project' && method === 'GET') {
-    let { doc, access } = req.projectContext || await requireProject(req, url.searchParams.get('id'));
+    const { doc, access } = req.projectContext || await requireProject(req, url.searchParams.get('id'));
     if(url.searchParams.get('view')==='delivery-jobs'){
       return sendJson(res,200,{jobs:await visibleDeliveryJobs(req,doc,access,url.searchParams.get('task'))});
     }
-    if (doc.github && !doc.team.githubSyncedAt && access.role === 'owner') {
-      doc = await syncProjectTeam(doc).catch(() => doc);
-      access = projectAccess(doc, req);
-    }
     if (doc.github) ensureProjectGithubFresh(doc.project.id).catch(() => {});
+    if(doc.github&&!doc.team.githubSyncedAt&&!doc.project.archived&&access.role==='owner'){
+      refreshProjectTeam(doc).catch(()=>{});
+    }
     const deliveryJobs=await visibleDeliveryJobs(req,doc,access).catch(()=>null);
     return sendJson(res, 200, { ...projectPayloadFor(doc, access),checks:(await filterChecks(doc,{limit:20})).map(checkSummary), deliveryJobs });
   }
@@ -1938,14 +1938,17 @@ async function handleApi(req, res, url) {
 
   if (path === '/api/v2/project/github/link' && method === 'POST') {
     const body = await readBody(req);
-    const doc = await requireV2Doc(body.project);
+    const {doc} = await requireProject(req,body.project,'owner');
+    if(doc.project.archived)throw httpError(409,'归档项目只读');
     const fullName = String(body.repo || '').trim().replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, '');
-    if (!/^[^/]+\/[^/]+$/.test(fullName)) throw httpError(400, '仓库格式应为 owner/repo');
+    if (!/^[\w-]+\/[\w.-]+$/.test(fullName)||['.','..'].includes(fullName.split('/')[1])) throw httpError(400, '仓库格式应为 owner/repo');
     const repo = await getGithubRepo(fullName);
     if (githubOAuthRequired() && repo.owner.toLowerCase() !== req.actor.login.toLowerCase()) {
       throw httpError(403, '只能关联由当前 GitHub 账号拥有的仓库');
     }
     const next = await updateV2Project(doc.project.id, (current) => {
+      if(projectAccess(current,req).role!=='owner')throw httpError(403,'只有项目负责人可以关联仓库');
+      if(current.project.archived||current.github?.fullName!==doc.github?.fullName)throw httpError(409,'项目或仓库已变化，请刷新后重试');
       if (current.github?.fullName !== repo.fullName) {
         if(current.github?.fullName?.toLowerCase()!==repo.fullName.toLowerCase()){
           for(const task of current.framework.tasks)task.issue=0;
@@ -1959,8 +1962,9 @@ async function handleApi(req, res, url) {
       current.github = repo;
     });
     if(doc.github?.fullName!==repo.fullName)await stopWorkspacePreview(doc.project.id);
-    await syncProjectTeam(next).catch(() => {});
-    return sendJson(res, 200, { ok: true, github: next.github });
+    const updated=await refreshProjectTeam(next).catch(() => next);
+    void ensureProjectGithubFresh(doc.project.id).catch(()=>{});
+    return sendJson(res, 200, { ok: true, github: updated.github,team:updated.team });
   }
 
   if (path === '/api/v2/project/github/sync' && method === 'POST') {
@@ -2497,7 +2501,7 @@ async function handleApi(req, res, url) {
   if (path === '/api/v2/project/team/sync' && method === 'POST') {
     const body = await readBody(req);
     const { doc } = req.projectContext || await requireProject(req, body.project, 'owner');
-    const next = await syncProjectTeam(doc);
+    const next = await refreshProjectTeam(doc);
     return sendJson(res, 200, { ok: true, ...projectPayloadFor(next, projectAccess(next, req)) });
   }
 

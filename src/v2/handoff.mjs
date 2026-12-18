@@ -24,6 +24,13 @@ export function reviewedMergeMatches(pr,review){
     /^[a-f0-9]{40}$/i.test(review.commit)&&pr.headSha===review.commit&&pr.base===review.base);
 }
 
+export function matchesScaffoldPull(scaffold,repo,pr){
+  return Boolean(scaffold?.pr&&scaffold.pr===pr.number&&scaffold.branch===pr.head&&
+    (scaffold.prUrl
+      ? scaffold.prUrl.toLowerCase()===('https://github.com/'+repo+'/pull/'+pr.number).toLowerCase()
+      : scaffold.commit===pr.headSha));
+}
+
 export function recordReviewedMerge(doc,review,pr,actor,{observed=false}={}){
   if(!reviewedMergeMatches(pr,review)||review.status==='merged')return false;
   const at=new Date().toISOString();
@@ -40,8 +47,7 @@ export function recordReviewedMerge(doc,review,pr,actor,{observed=false}={}){
     if(matchesRun&&(matchesPull||!task.pull)){task.aiRun.status='merged';task.status='done';}
   }
   const scaffold=doc.scaffold;
-  if(scaffold?.pr===pr.number&&(scaffold.commit===pr.headSha||
-    scaffold.status==='pr_open'&&scaffold.branch===pr.head&&scaffold.prUrl===pr.url&&Boolean(pr.url))){
+  if(matchesScaffoldPull(scaffold,repo,pr)){
     scaffold.status='merged';
     scaffold.mergedAt=review.mergedAt;
   }

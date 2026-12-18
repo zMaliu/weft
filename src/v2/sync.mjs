@@ -3,7 +3,7 @@
 
 import { createProjectFromGithub, deleteProject, findProjectByGithub, listGithubProjectDocs, readProject, updateProject, projectMember, projectOwnerLogin, v2Error, V2_DIR } from './store.mjs';
 import { ensureWebhook, getIssueByNumber, getPullRequest, getRepoExtras, githubStatus, listIssues, listRepoCollaborators, listUserRepos, syncBranches, syncRepo } from './github.mjs';
-import {canSyncApprovedReview,recordReviewedMerge,setTaskPull} from './handoff.mjs';
+import {canSyncApprovedReview,matchesScaffoldPull,recordReviewedMerge,setTaskPull} from './handoff.mjs';
 import { syncWorkspace } from './workspace.mjs';
 import { copyFile, mkdir, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -73,7 +73,10 @@ export async function syncTaskPulls(doc,number,{authorize}={}){
   const approvals=doc.reviews.filter(review=>canSyncApprovedReview(review)&&eligible(review.pr)&&
     !doc.reviews.some(other=>other.pr===review.pr&&other.status==='merged'&&other.commit===review.commit&&other.base===review.base));
   const linked=doc.framework.tasks.filter(t=>t.pull?.repo===repo&&(number?t.pull.number===number:t.pull.state==='open')).map(t=>t.pull.number);
-  const ids=[...new Set([...approvals.map(review=>review.pr),...linked])];
+  const scaffold=doc.scaffold;
+  const scaffoldPr=scaffold?.pr&&scaffold.status!=='merged'&&eligible(scaffold.pr)&&
+    (!scaffold.prUrl||scaffold.prUrl.toLowerCase()===('https://github.com/'+repo+'/pull/'+scaffold.pr).toLowerCase())?scaffold.pr:null;
+  const ids=[...new Set([...approvals.map(review=>review.pr),...linked,...(scaffoldPr?[scaffoldPr]:[])])];
   if(!ids.length)return {doc,pullSync};
   const updates=new Map();
   for(let i=0;i<ids.length;i+=6){
@@ -109,6 +112,24 @@ export async function syncTaskPulls(doc,number,{authorize}={}){
         if(task.aiRun.status!==status){task.aiRun.status=status;changed=true;}
       }
       if(JSON.stringify([task.pull,task.status])!==before)changed=true;
+    }
+    const framework=updates.get(scaffoldPr);
+    if(framework&&JSON.stringify(current.scaffold)===JSON.stringify(scaffold)&&matchesScaffoldPull(scaffold,repo,framework)){
+      const status=framework.merged?'merged':framework.state==='closed'?'closed':'pr_open';
+      if(status!==scaffold.status){
+        current.scaffold.status=status;
+        if(framework.merged&&framework.mergedAt)current.scaffold.mergedAt=framework.mergedAt;
+        changed=true;
+      }
+      const index=current.github.pulls.findIndex(row=>row.number===framework.number);
+      if(framework.state==='open'&&!framework.merged){
+        const {number,state,url,user,base,head,headSha,baseSha}=framework;
+        const item={number,title:framework.title||'初版 Web 框架',state,url:url||scaffold.prUrl,user,base,head,headSha,baseSha};
+        if(index<0){current.github.pulls.unshift(item);changed=true;}
+        else if(Object.keys(item).some(key=>current.github.pulls[index][key]!==item[key])){
+          Object.assign(current.github.pulls[index],item);changed=true;
+        }
+      }else if(index>=0){current.github.pulls.splice(index,1);changed=true;}
     }
     return changed;
   });
@@ -167,6 +188,7 @@ export async function syncProjectTeam(doc) {
   const collaborators = await listRepoCollaborators(fullName);
   return updateProject(doc.project.id, (current) => {
     if (current.github?.fullName !== fullName) throw v2Error(409, '仓库已更新，请重新同步团队');
+    if(current.project.archived)throw v2Error(409,'归档项目只读');
     const team = current.team;
     const owner = projectOwnerLogin(current);
     const ownerId = team.members.find((member) => member.login.toLowerCase() === owner)?.githubId;
@@ -185,6 +207,16 @@ export async function syncProjectTeam(doc) {
   });
 }
 
+const teamRefreshes=new Map();
+export function refreshProjectTeam(doc){
+  if(!doc.github)return Promise.reject(v2Error(400,'请先关联 GitHub 仓库'));
+  const key=doc.project.id+':'+doc.github.fullName;
+  if(!teamRefreshes.has(key)){
+    teamRefreshes.set(key,syncProjectTeam(doc).finally(()=>teamRefreshes.delete(key)));
+  }
+  return teamRefreshes.get(key);
+}
+
 async function syncOne(doc,number,issueNumber) {
   if (doc.project.archived) return doc.github;
   const previousFullName = doc.github.fullName;
@@ -198,7 +230,7 @@ async function syncOne(doc,number,issueNumber) {
     const {doc:updated} = await syncTaskPulls(await updateTasksFromIssues(latest,issueNumber),number);
     if (!updated.project.archived && updated.github?.fullName === repo.fullName) {
       const lastTeamSync = Date.parse(updated.team.githubSyncedAt || '') || 0;
-      if (Date.now() - lastTeamSync > 5 * 60 * 1000) await syncProjectTeam(updated).catch(() => {});
+      if (Date.now() - lastTeamSync > 5 * 60 * 1000) await refreshProjectTeam(updated).catch(() => {});
       await ensureWebhookFor(updated);
       if (updated.workspace?.enabled) {
         try {
@@ -413,7 +445,7 @@ export async function ensureProjectGithubFresh(projectId, maxAgeMs = 60 * 1000) 
 
 async function refreshIfStale(projectId, maxAgeMs) {
   const doc = await readProject(projectId);
-  if (!doc || !doc.github) return null;
+  if (!doc || !doc.github || doc.project.archived) return null;
   const syncedAt = doc.github.syncedAt ? Date.parse(doc.github.syncedAt) : 0;
   if (syncedAt && Date.now() - syncedAt < maxAgeMs) return null;
   try {
