@@ -251,13 +251,15 @@ export async function openIssuesByNumber(fullName,numbers) {
   return out;
 }
 
-export async function commitFiles(fullName, files, message, branch = 'main') {
+export async function commitFiles(fullName, files, message, branch = 'main', {beforeWrite,expectedBase} = {}) {
   const token = await githubToken();
   if (!token) throw githubError(400, '还没有连接 GitHub');
   if (!Array.isArray(files) || files.length === 0) throw githubError(400, '没有要提交的文件');
   const ref = await ghFetch('/repos/' + fullName + '/git/ref/heads/' + encodeURIComponent(branch), { token });
   const baseSha = ref.object.sha;
+  if(expectedBase&&baseSha!==expectedBase)throw githubError(409,'待提交分支的起点已变化');
   const baseCommit = await ghFetch('/repos/' + fullName + '/git/commits/' + baseSha, { token });
+  await beforeWrite?.();
   const tree = await ghFetch('/repos/' + fullName + '/git/trees', {
     token,
     method: 'POST',
@@ -266,11 +268,13 @@ export async function commitFiles(fullName, files, message, branch = 'main') {
       tree: files.map((f) => ({ path: f.path, mode: '100644', type: 'blob', content: f.content })),
     },
   });
+  await beforeWrite?.();
   const commit = await ghFetch('/repos/' + fullName + '/git/commits', {
     token,
     method: 'POST',
     body: { message, tree: tree.sha, parents: [baseSha] },
   });
+  await beforeWrite?.();
   await ghFetch('/repos/' + fullName + '/git/refs/heads/' + encodeURIComponent(branch), {
     token,
     method: 'PATCH',

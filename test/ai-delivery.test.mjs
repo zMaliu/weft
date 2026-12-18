@@ -7,10 +7,22 @@ import {createServer} from 'node:http';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {githubSessionCookie} from '../src/v2/auth.mjs';
 
 test('AI 返修保留失败的检查命令并记录最终 PR 提交',{skip:process.env.DOCKER_TEST!=='1'},async()=>{
+  await exerciseDelivery();
+});
+
+test('AI 交付中撤销成员授权，留下已创建的分支记录并停止后续 GitHub 写入',async()=>{
+  await exerciseDelivery({revoke:true});
+});
+
+async function exerciseDelivery({revoke=false}={}){
   const root=await mkdtemp(join(tmpdir(),'weft-ai-delivery-'));
-  let app,attempts=0,branch,sha;
+  let app,attempts=0,branch,sha,revokeGrant;
+  const writes=[];
+  const owner={id:7,login:'fixture',name:'负责人'};
+  const member={id:8,login:'collaborator',name:'开发成员'};
   const candidateSha='a'.repeat(40);
   const mock=createServer(async(req,res)=>{
     try{
@@ -20,14 +32,18 @@ test('AI 返修保留失败的检查命令并记录最终 PR 提交',{skip:proce
       const url=new URL(req.url,'http://127.0.0.1');
       const p=url.pathname.replace(/^\/repos\/fixture\/project/,'');
       let reply;
+      if(req.method!=='GET'&&p!=='/chat/completions')writes.push(p);
       if(p==='/chat/completions'){
         attempts++;
         if(attempts===2)assert.match(JSON.stringify(body.messages),/上次隔离检查失败/);
         reply={choices:[{message:{content:JSON.stringify({implementation:{summary:'更新合成示例状态',notes:'',
-          testCommand:attempts===1?'npm test':'',files:[{path:'value.mjs',content:'export const ready = '+(attempts===2)+';\n'}]}})}}]};
+          testCommand:!revoke&&attempts===1?'npm test':'',files:[{path:'value.mjs',content:'export const ready = '+(attempts===2)+';\n'}]}})}}]};
       }else if(p==='/git/trees/'+sha)reply={tree:['package.json','value.mjs','check.mjs'].map(path=>({path,type:'blob'}))};
       else if(p.startsWith('/git/ref/heads/'))reply={object:{sha}};
-      else if(p==='/git/commits/'+sha)reply={tree:{sha:'oldtree'}};
+      else if(p==='/git/commits/'+sha){
+        if(revoke)await revokeGrant();
+        reply={tree:{sha:'oldtree'}};
+      }
       else if(p==='/git/refs'){
         assert.equal(body.sha,sha);
         branch=body.ref.replace('refs/heads/','');
@@ -52,13 +68,20 @@ test('AI 返修保留失败的检查命令并记录最终 PR 提交',{skip:proce
   mock.listen(0,'127.0.0.1');
   await once(mock,'listening');
   const mockUrl='http://127.0.0.1:'+mock.address().port;
-  Object.assign(process.env,{GITHUB_API_BASE:mockUrl,GITHUB_TOKEN:'fixture-token',DEEPSEEK_BASE:mockUrl,DEEPSEEK_API_KEY:'fixture-key',PORT:'0'});
+  const githubBase='http://127.0.0.1:1';
+  const original=globalThis.fetch;
+  globalThis.fetch=(url,opts)=>String(url).startsWith(githubBase+'/repos/')?original(mockUrl+String(url).slice(githubBase.length),opts):original(url,opts);
+  const settings={GITHUB_API_BASE:githubBase,GITHUB_TOKEN:'fixture-token',DEEPSEEK_BASE:mockUrl,DEEPSEEK_API_KEY:'fixture-key',PORT:'0',
+    ...(revoke?{LOOM_GITHUB_OAUTH_CLIENT_ID:'local-client',LOOM_GITHUB_OAUTH_CLIENT_SECRET:'local-secret',LOOM_GITHUB_ADMIN_LOGIN:owner.login}:{})};
+  const prior=Object.fromEntries(Object.keys(settings).map(key=>[key,process.env[key]]));
+  Object.assign(process.env,settings);
   try{
     const {startServer}=await import('../server/index.mjs');
     const {createProject,updateProject,readProject}=await import('../src/v2/store.mjs');
-    const {project}=await createProject({idea:'确认 AI 返修后执行原始检查命令'});
+    const {project}=await createProject({idea:'确认 AI 返修后执行原始检查命令',actor:owner});
     const id=project.id;
     await updateProject(id,d=>{
+      d.team.members.push({...member,githubId:member.id,editTasks:['M1']});
       d.github={owner:'fixture',repo:'project',defaultBranch:'main'};
       d.clarify={...d.clarify,status:'confirmed',summary:{goal:'验证合成项目状态',users:'开发成员',inScope:['显示状态']}};
       d.framework={...d.framework,status:'confirmed',modules:[{id:'M1',name:'状态'}],
@@ -68,6 +91,7 @@ test('AI 返修保留失败的检查命令并记录最终 PR 提交',{skip:proce
       d.project.step='progress';
       d.workspace={enabled:true,branch:'main'};
     });
+    revokeGrant=()=>updateProject(id,d=>{d.team.members.find(m=>m.githubId===member.id).editTasks=[];});
     const git=(...args)=>execFileSync('git',args,{cwd:root,stdio:['ignore','pipe','pipe'],encoding:'utf8'}).trim();
     git('init','--initial-branch=main');
     await writeFile(join(root,'package.json'),JSON.stringify({name:'fixture',scripts:{test:'node check.mjs'}}));
@@ -80,14 +104,26 @@ test('AI 返修保留失败的检查命令并记录最终 PR 提交',{skip:proce
     app=startServer();
     await once(app,'listening');
     const base='http://127.0.0.1:'+app.address().port;
-    const response=await fetch(base+'/api/v2/project/ai-task',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({project:id,task:'T1',instruction:'显示就绪'})});
+    const request=(path,who,body)=>fetch(base+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json',
+      ...(revoke?{cookie:githubSessionCookie({headers:{},socket:{}},who).split(';')[0]}:{})},...(body?{body:JSON.stringify(body)}:{})});
+    const response=await request('/api/v2/project/ai-task',member,{project:id,task:'T1',instruction:'显示就绪'});
     assert.equal(response.status,202);
     const started=(await response.json()).job;
     let job=started;
     for(let i=0;i<120&&job.status==='running';i++){
       await new Promise(r=>setTimeout(r,150));
-      job=(await fetch(base+'/api/ai/jobs/'+started.id).then(r=>r.json())).job;
+      job=(await request('/api/ai/jobs/'+started.id,member).then(r=>r.json())).job;
+    }
+    if(revoke){
+      assert.equal(job.status,'error');
+      assert.match(job.error.message,/尚未授权/);
+      assert.deepEqual(writes,['/git/refs']);
+      const {jobs}=await request('/api/v2/project/delivery-jobs?task=T1&project='+id,owner).then(r=>r.json());
+      assert.equal(jobs[0].status,'error');
+      assert.equal(jobs[0].stage,'branch_created');
+      assert.equal(jobs[0].branch,branch);
+      assert.ok(!(await readProject(id)).framework.tasks[0].pull);
+      return;
     }
     assert.equal(job.status,'done',job.error?.message);
     assert.equal(job.result.attempts,2);
@@ -105,5 +141,7 @@ test('AI 返修保留失败的检查命令并记录最终 PR 提交',{skip:proce
     if(app){app.closeAllConnections();await new Promise(r=>app.close(r));}
     mock.closeAllConnections();await new Promise(r=>mock.close(r));
     await rm(root,{recursive:true,force:true});
+    globalThis.fetch=original;
+    for(const [key,value] of Object.entries(prior))if(value===undefined)delete process.env[key];else process.env[key]=value;
   }
-});
+}

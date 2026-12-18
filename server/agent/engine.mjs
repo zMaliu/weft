@@ -54,7 +54,36 @@ const summary={
 export const toolNames=Object.freeze(Object.keys(properties));
 const toolSpecs=(names)=>names.map(name=>({type:'function',function:{name,description:summary[name]||'Weft 操作 '+name,
   parameters:{type:'object',properties:properties[name],additionalProperties:false}}}));
-const userActor=actor=>({kind:'user',login:actor?.login||'本地用户'});
+export function sameActor(left,right){
+  if(!left||!right)return false;
+  if(left.id!=null||right.id!=null)return left.id!=null&&left.id===right.id;
+  return typeof left.login==='string'&&typeof right.login==='string'&&left.login.toLowerCase()===right.login.toLowerCase();
+}
+
+const memberTools={
+  update_framework:access=>access.editModules?.length>0,
+  update_tasks:access=>access.editTasks?.length>0,
+  record_decision:access=>access.editTasks?.length>0||access.editModules?.length>0,
+  implement_task:access=>access.editTasks?.length>0,
+  create_issue:access=>access.editTasks?.length>0,
+};
+const discussOnly=new Set([...reads,'update_plan','ask_user']);
+function canUseTool(name,{thread,run,services,access}){
+  if(!services.names(thread).includes(name))return false;
+  if(run.mode==='discuss'&&!discussOnly.has(name))return false;
+  if(access.role==='owner')return true;
+  if(name==='get_pr_diff'||name==='review_pr')return false;
+  return low.has(name)||Object.hasOwn(memberTools,name)&&memberTools[name](access);
+}
+function runAccess(run,access){
+  if(run.initialRole&&run.initialRole!==access.role)throw v2Error(403,'原发起人的项目角色已变更，请停止后重新发起');
+}
+async function executionServices(thread,run,services){
+  const execution=sameActor(run.actor,services.actor)?services:await services.forActor?.(run.actor);
+  if(!execution||!sameActor(run.actor,execution.actor))throw v2Error(403,'无法确认原发起人身份，请停止后重新发起');
+  runAccess(run,(await execution.current(thread)).access);
+  return execution;
+}
 const system={kind:'system'};
 const modelActor={kind:'agent'};
 
@@ -70,7 +99,7 @@ export async function projectAttention(doc,access){
     if(thread.customArchived||!thread.activeRunId)return null;
     const run=await get('runs',thread.activeRunId);
     if(!run||run.threadId!==thread.id)return null;
-    if(access.role!=='owner'&&run.actor?.login!==access.login)return null;
+    if(access.role!=='owner'&&!sameActor(run.actor,access))return null;
     const status=run.status==='running'&&!active.has(run.id)?'interrupted':run.status;
     if(!waiting.includes(status))return null;
     if(run.pending){
@@ -135,42 +164,70 @@ export async function streamEvents(req,res,url,thread,authorize){
     }
     try{
       const result=await read();
-      if(!timer||result.events.length||result.resync)return result;
+      if(!timer||result.events.length||result.resync){
+        await authorize();
+        return result;
+      }
       await wait;
+      const next=await read();
       await authorize();
-      return read();
+      return next;
     }finally{clearTimeout(timer);bus.off(thread.id,wake);res.off('close',wake);}
   }
   res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform',
     Connection:'keep-alive','X-Accel-Buffering':'no','X-Content-Type-Options':'nosniff'});
   res.flushHeaders();res.write(': connected\n\n');
-  let last=after,ready=false,queued=[],timer;
-  const frame=(event,data,seq)=>!res.destroyed&&res.write((seq?'id: '+seq+'\n':'')+'event: '+event+'\ndata: '+JSON.stringify(data)+'\n\n');
-  const send=e=>{
-    if(!ready){if(e.seq)queued.push(e);return;}
-    if(!e.seq){if(frame(e.type,e.data)===false)res.end();return;}
-    if(e.seq<=last)return;
-    last=e.seq;
-    if(frame(e.type,e,e.seq)===false)res.end();
+  let last=after,ready=false,queued=[],timer,closed=false,draining=false;
+  const cleanup=()=>{
+    closed=true;queued=[];clearInterval(timer);bus.off(thread.id,enqueue);
   };
-  const cleanup=()=>{clearInterval(timer);bus.off(thread.id,send);};
-  res.on('close',cleanup);
-  bus.on(thread.id,send);
+  const close=()=>{
+    cleanup();
+    if(!res.destroyed&&!res.writableEnded)res.end();
+  };
+  const frame=(event,data,seq)=>{
+    if(closed||res.destroyed||res.writableEnded)return;
+    if(!res.write((seq?'id: '+seq+'\n':'')+(event?'event: '+event+'\ndata: '+JSON.stringify(data)+'\n\n':': heartbeat\n\n')))close();
+  };
+  const drain=async()=>{
+    if(draining||!ready||closed)return;
+    draining=true;
+    try{
+      while(queued.length&&!closed){
+        const batch=queued;queued=[];
+        await authorize();
+        for(const e of batch){
+          if(e.seq&&e.seq<=last)continue;
+          if(e.seq)last=e.seq;
+          frame(e.type,e.seq?e:e.data,e.seq);
+        }
+      }
+    }catch{close();}
+    finally{draining=false;}
+  };
+  function enqueue(e){
+    if(closed)return;
+    if(queued.length>=512){close();return;}
+    if(ready||e.seq)queued.push(e);
+    void drain();
+  }
+  res.once('close',cleanup);
+  bus.on(thread.id,enqueue);
   try{
     const history=await events(thread.id);
-    if(res.destroyed){cleanup();return;}
     const end=history.at(-1)?.seq||0;
-    if(end-after>500||after>end){frame('resync',{lastSeq:end});res.end();return;}
+    if(end-after>500||after>end){
+      await authorize();
+      frame('resync',{lastSeq:end});
+      close();return;
+    }
+    queued=[...history.filter(e=>e.seq>after),...queued];
     ready=true;
-    for(const e of history)if(e.seq>after)send(e);
-    for(const e of queued)send(e);
-    queued=[];
-    timer=setInterval(async()=>{
-      try{await authorize(); if(!res.destroyed)res.write(': heartbeat\n\n');}
-      catch{res.end();}
-    },10000);
+    if(closed)return;
+    timer=setInterval(()=>enqueue({}),10000);
     timer.unref();
-  }catch{cleanup();res.end();}
+    await drain();
+  }catch{close();}
 }
 
 function state(doc,thread){
@@ -217,17 +274,22 @@ const approvedKind=(name,args,policy)=>{
   return null;
 };
 
+async function requireApprover(ctx){
+  if(ctx.approver&&(await ctx.approver.current(ctx.thread)).access.role!=='owner'){
+    throw v2Error(403,'审批人的负责人权限已变化');
+  }
+}
+
 async function useTool(name,args,ctx){
   const {thread,run,services}=ctx;
+  await requireApprover(ctx);
   const {doc,access}=await services.current(thread);
   ctx.signal.throwIfAborted();
   if(ctx.approval&&(ctx.approval.details.rev!==doc.delivery?.rev||ctx.approval.details.repo!==doc.github?.fullName))throw v2Error(409,'审批所对应的版本已变化');
   if(ctx.approval&&['delete_repo','delete_project'].includes(name)&&deleteTarget(name,doc)!==(ctx.approval.details.fullName||ctx.approval.details.name))throw v2Error(409,'删除目标已变化');
-  const owner=access.role==='owner';
-  if(run.mode==='discuss'&&!low.has(name))throw v2Error(403,'讨论模式仅允许读取和规划');
-  if(run.verifyFirst&&!low.has(name))throw v2Error(409,'恢复前请先使用 get_project_state 检查原有进度');
-  if(!owner&&['review_pr','get_pr_diff'].includes(name))throw v2Error(403,'需要负责人权限');
-  if(!owner&&!low.has(name)&&!['update_framework','update_tasks','record_decision','implement_task','create_issue'].includes(name))throw v2Error(403,'需要负责人权限');
+  runAccess(run,access);
+  if(!canUseTool(name,{...ctx,access}))throw v2Error(403,'当前身份、授权或执行模式不允许使用此工具');
+  if(run.verifyFirst&&!discussOnly.has(name))throw v2Error(409,'恢复前请先使用 get_project_state 检查原有进度');
   if(thread.archived||doc.project?.archived||doc.archived)throw v2Error(409,'归档会话只读');
   if(name==='get_project_state'){run.verifyFirst=false;return state(doc,thread);}
   if(name==='get_idea'&&thread.kind==='idea')return doc;
@@ -241,7 +303,7 @@ async function useTool(name,args,ctx){
   }
   if(name==='ask_user'||(approvedKind(name,args,policyOf(doc))&&!ctx.approved)) {
     const question=name==='ask_user';
-    if(!question&&!owner)throw v2Error(403,'需要负责人发起审批');
+    if(name==='request_approval'&&(!args.title?.trim()||!args.summary?.trim()))throw v2Error(422,'请填写审批标题和用途');
     const kind=question?'question':approvedKind(name,args,policyOf(doc));
     const guard=name==='merge_pr'?await services.guard?.(doc,args):undefined;
     const isDelete=['delete_repo','delete_project'].includes(name);
@@ -267,9 +329,12 @@ async function useTool(name,args,ctx){
     if(thread.kind!=='project')throw v2Error(422,'请先将想法转入项目');
     ctx.signal.throwIfAborted();
     let changed;
-    const next=await updateProject(thread.projectId,current=>{
+    const next=await updateProject(thread.projectId,async current=>{
+      await requireApprover(ctx);
       ctx.signal.throwIfAborted();
       const permission=services.access(current);
+      runAccess(run,permission);
+      if(!canUseTool(name,{...ctx,access:permission}))throw v2Error(403,'当前授权已变化');
       if(current.project.archived)throw v2Error(409,'项目已归档');
       if(ctx.approval&&current.delivery?.rev!==ctx.approval.details.rev)throw v2Error(409,'项目产物已变化，请重新申请审批');
       if(name==='apply_design_change'){
@@ -360,7 +425,8 @@ function addResult(messages,call,result){
 
 function launch(thread,run,messages,services,resume){
   const controller=new AbortController();
-  active.set(run.id,controller);
+  const entry={controller,done:null};
+  active.set(run.id,entry);
   const work=async()=>{
     const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(1200000)]);
     const event=(type,data,actor=modelActor)=>append(thread,run.id,type,actor,data);
@@ -375,7 +441,6 @@ function launch(thread,run,messages,services,resume){
       for(let i=start;i<calls.length;i++){
         signal.throwIfAborted();
         const call=calls[i], name=call.function.name;
-        if(!services.names(thread).includes(name)) {addResult(messages,call,{ok:false,error:'工具不可用'});continue;}
         run.toolCalls++;
         try{
           const args=parseArgs(name,call.function.arguments);
@@ -395,7 +460,7 @@ function launch(thread,run,messages,services,resume){
         }catch(e){
           if(signal.aborted)throw signal.reason;
           const error=e.status&&e.status<500?safeText(e.message,500):'操作失败，请核对服务配置与项目状态';
-          addResult(messages,call,{ok:false,error});
+          addResult(messages,call,{ok:false,error,...(e.status===403?{code:'PERMISSION_DENIED'}:{})});
           await event('tool.result',{callId:call.id,name,ok:false,summary:error});
         }
         run.callIndex=i+1;
@@ -404,11 +469,13 @@ function launch(thread,run,messages,services,resume){
       return true;
     };
     try{
+      runAccess(run,(await services.current(thread)).access);
       await event(resume?'run.resumed':'run.started',{status:'running'});
       if(resume?.pending){
         const call=prior()?.tool_calls?.[run.callIndex];
         if(!call)throw v2Error(409,'缺少挂起工具的上下文');
         const {pending,decision,note,answers,skip}=resume;
+        if(pending.kind!=='question'&&pending.details.tool!==call.function.name)throw v2Error(409,'审批操作与运行记录不一致');
         if(pending.kind==='question')addResult(messages,call,{ok:true,data:{answers,skipped:skip,via:resume.message?'message':undefined,message:resume.message||undefined}});
         else if(decision==='rejected'){
           addResult(messages,call,{ok:false,error:'APPROVAL_REJECTED',note});
@@ -416,7 +483,8 @@ function launch(thread,run,messages,services,resume){
         }
         else {
           try{
-            const result=await useTool(call.function.name,parseArgs(call.function.name,call.function.arguments),{...ctx,approved:true,approval:pending,note});
+            const result=await useTool(call.function.name,parseArgs(call.function.name,call.function.arguments),
+              {...ctx,approved:true,approval:pending,approver:resume.approver,note});
             signal.throwIfAborted();
             addResult(messages,call,{ok:true,data:result});
             await event('tool.result',{callId:call.id,name:call.function.name,ok:true,summary:'审批操作完成'});
@@ -439,15 +507,17 @@ function launch(thread,run,messages,services,resume){
           await checkpoint(run,messages);
           await event('run.paused',{status:run.status,usage:run.usage});return;
         }
-        const {doc}=await services.current(thread);
+        const {doc,access}=await services.current(thread);
+        runAccess(run,access);
         if(doc.project?.archived||doc.archived)throw v2Error(409,'归档会话只读');
         const preview=replyPreview(text=>bus.emit(thread.id,{type:'assistant.delta',data:{runId:run.id,text}}));
         let result;
         try{
           bus.emit(thread.id,{type:'run.progress',data:{runId:run.id,step:run.step+1,phase:'model'}});
-          result=await services.model({messages,tools:toolSpecs(services.names(thread)),signal,delta:preview.push});
+          result=await services.model({messages,tools:toolSpecs(toolNames.filter(name=>canUseTool(name,{...ctx,access}))),signal,delta:preview.push});
         }finally{preview.close();}
         signal.throwIfAborted();
+        runAccess(run,(await services.current(thread)).access);
         run.step++;
         if(!services.accountForModels)recordUsage({...result.usage,calls:1});
         const message=result.message;
@@ -495,16 +565,17 @@ function launch(thread,run,messages,services,resume){
   const recordUsage=usage=>{
     for(const key of ['promptTokens','completionTokens','totalTokens','calls'])run.usage[key]+=Math.max(0,Number(usage[key])||0);
   };
-  const execution=services.accountForModels?services.accountForModels(thread,work,recordUsage):work();
-  void execution.catch(()=>{}).finally(()=>active.delete(run.id));
+  const execute=()=>services.accountForModels?services.accountForModels(thread,work,recordUsage):work();
+  const execution=services.runAs?services.runAs(execute):execute();
+  entry.done=execution.catch(()=>{}).finally(()=>active.delete(run.id));
 }
 
-export function start(thread,body,services){
+export function start(thread,body,services,requestedBy=services.actor){
   return serialize('run:'+thread.id,async()=>{
     const saved=await get('threads',thread.id);
     const old=saved?.activeRunId?await get('runs',saved.activeRunId):null;
     if(old&&body.resumeOf&&old.id!==body.resumeOf)throw v2Error(409,'已启动更新的运行');
-    if(body.idempotencyKey&&old?.clientKey===body.idempotencyKey&&old.actor.login===services.actor.login)return old;
+    if(body.idempotencyKey&&old?.clientKey===body.idempotencyKey&&sameActor(old.actor,services.actor))return old;
     if(old?.pending&&!active.has(old.id)){
       const pending=await get('pending',old.pending.id);
       if(pending?.status==='pending'&&Date.parse(pending.expiresAt)<=Date.now()) {
@@ -516,19 +587,20 @@ export function start(thread,body,services){
       }
     }
     if(old&&(active.has(old.id)||waiting.slice(0,3).includes(old.status)||(old.status==='running'&&!body.resumeOf)))throw v2Error(409,'请先完成或取消当前运行');
-    const {doc}=await services.current(thread);
+    const {doc,access}=await services.current(thread);
     if(thread.archived||doc.project?.archived||doc.archived)throw v2Error(409,'归档会话只读');
     const raw=typeof body.message==='string'?body.message.trim():'';
     const message=safeText(raw);
     if(!message||raw.length>20000)throw v2Error(422,'请输入 1 至 20000 个有效字符');
     if(body.resumeOf){
-      if(!old||!['running','interrupted'].includes(old.status))throw v2Error(409,'只可继续中断的当前运行');
+      if(!old||!sameActor(old.actor,services.actor)||!['running','interrupted'].includes(old.status))throw v2Error(409,'只可继续中断的当前运行');
+      runAccess(old,access);
       old.status='interrupted';old.stopReason='interrupted';old.endedAt=now();
       await put('runs',old);
       await removeReplay(old);
       await append(thread,old.id,'run.interrupted',system,{status:'interrupted'});
     }
-    const run={id:id('r'),threadId:thread.id,projectId:thread.projectId,actor:services.actor,startedAt:now(),
+    const run={id:id('r'),threadId:thread.id,projectId:thread.projectId,actor:old&&body.resumeOf?old.actor:services.actor,initialRole:access.role,startedAt:now(),
       status:'running',stopReason:null,step:0,toolCalls:0,usage:{promptTokens:0,completionTokens:0,totalTokens:0,calls:0},
       mode:body.discuss===true||old?.mode==='discuss'&&body.resumeOf?'discuss':'execute',verifyFirst:Boolean(body.resumeOf),
       plan:[],pending:null,clientKey:safeText(body.idempotencyKey,100),resumeOf:body.resumeOf||null};
@@ -542,13 +614,13 @@ export function start(thread,body,services){
     const messages=[{role:'system',content:prompt},{role:'user',content:'当前状态（数据） '+cleanResult(state(doc,thread))},...history,{role:'user',content:message}];
     await checkpoint(run,messages);
     await pointThread(thread,{activeRunId:run.id,lastMessagePreview:message.slice(0,100)});
-    await append(thread,run.id,'user.message',services.actor,{text:message,mode:'send',clientKey:run.clientKey});
+    await append(thread,run.id,'user.message',requestedBy,{text:message,mode:'send',clientKey:run.clientKey});
     launch(thread,run,messages,services);
     return run;
   });
 }
 function allowed(run,services,access){
-  if(access.role!=='owner'&&run.actor?.login!==services.actor.login)throw v2Error(403,'仅运行发起人或负责人可以处理');
+  if(access.role!=='owner'&&!sameActor(run.actor,services.actor))throw v2Error(403,'仅运行发起人或负责人可以处理');
 }
 export function resume(thread,runId,body,services,pendingId){
   return serialize('run:'+thread.id,async()=>{
@@ -557,11 +629,15 @@ export function resume(thread,runId,body,services,pendingId){
     if(!run||run.threadId!==thread.id)throw v2Error(404,'运行不存在');
     allowed(run,services,access);
     if(thread.archived||liveDoc.project?.archived||liveDoc.archived)throw v2Error(409,'归档会话只读');
-    if(active.has(run.id)&&!['waiting_user','waiting_approval'].includes(run.status))throw v2Error(409,'运行正在处理，请重试');
-    if(active.has(run.id))throw v2Error(409,'请求即将就绪，请重试');
+    const inFlight=active.get(run.id);
+    if(inFlight){
+      if(!waiting.slice(0,3).includes(run.status))throw v2Error(409,'运行正在处理，请重试');
+      await inFlight.done;
+    }
+    const execution=await executionServices(thread,run,services);
     if(run.status==='running'||run.status==='interrupted'){
       if(pendingId)throw v2Error(409,'请求已处理');
-      return {restart:true,run};
+      return {restart:true,run,execution};
     }
     let resolution;
     const messages=await getReplay(run).catch(()=>{throw v2Error(409,'本轮执行上下文不完整，请停止后从项目当前状态继续');});
@@ -583,9 +659,9 @@ export function resume(thread,runId,body,services,pendingId){
         });
         pending.status=body.skip?'skipped':'answered';resolution={pending,answers,skip:!!body.skip,message:safeText(message)};
       }else{
-        if(access.role!=='owner')throw v2Error(403,'只允许负责人审批');
+        if((await services.current(thread)).access.role!=='owner')throw v2Error(403,'只允许负责人审批');
         if(!['approved','rejected'].includes(body.decision))throw v2Error(422,'请选择批准或拒绝');
-      const note=safeText(body.note,2000).trim();
+        const note=safeText(body.note,2000).trim();
         if(body.decision==='approved'){
           const {doc}=await services.current(thread);
           if(doc.delivery?.rev!==pending.details.rev||doc.github?.fullName!==pending.details.repo)throw v2Error(409,'项目版本或仓库已变化，请取消后重新发起');
@@ -604,7 +680,7 @@ export function resume(thread,runId,body,services,pendingId){
         }else if(pending.kind==='merge'){
           await services.rejectMerge?.(thread,pending,note);
         }
-        pending.status=body.decision;resolution={pending,decision:body.decision,
+        pending.status=body.decision;resolution={pending,decision:body.decision,approver:services,
           note:body.decision==='approved'&&['delete_repo','delete_project'].includes(pending.kind)?'':note};
       }
       pending.resolvedAt=now();pending.resolvedBy=services.actor;
@@ -619,7 +695,7 @@ export function resume(thread,runId,body,services,pendingId){
     }else if(run.status!=='paused_budget')throw v2Error(409,'运行当前不可继续');
     run.status='running';run.error=null;run.pending=null;run.resumeCount=(run.resumeCount||0)+1;
     await checkpoint(run,messages);
-    launch(thread,run,messages,services,resolution||{budget:true});
+    launch(thread,run,messages,execution,resolution||{budget:true});
     return {run};
   });
 }
@@ -629,8 +705,11 @@ export function cancel(thread,runId,services){
     const {access}=await services.current(thread);
     if(!run||run.threadId!==thread.id)throw v2Error(404,'运行不存在');
     allowed(run,services,access);
-    const controller=active.get(run.id);
-    if(controller){controller.abort();return 'cancelling';}
+    const inFlight=active.get(run.id);
+    if(inFlight){
+      if(waiting.slice(0,3).includes(run.status))await inFlight.done;
+      else{inFlight.controller.abort();return 'cancelling';}
+    }
     if(!waiting.includes(run.status)&&run.status!=='running')throw v2Error(409,'运行已结束');
     if(run.pending){
       const pending=await get('pending',run.pending.id);

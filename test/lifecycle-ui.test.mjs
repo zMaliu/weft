@@ -45,6 +45,17 @@ test('会话显示额度和用量来源，仅运行发起人或负责人可直�
   assert.match(view('observer'),/btn--primary" disabled>发送<\/button>/);
 });
 
+test('代答说明与审批卡显示发起人，按 GitHub ID 识别改名后的成员',()=>{
+  const snapshot={thread:{},run:{status:'waiting_user',actor:{id:21,login:'old-name'}},
+    pending:{questions:[{id:'q_demo',questions:[{id:'q1',question:'继续吗？',options:[],allowCustom:true}]}]}};
+  const view=access=>agentHTML({snapshot},{project:{},access});
+  assert.match(view({role:'owner',id:17,login:'owner'}),/代答[\s\S]*old-name/);
+  assert.match(view({role:'member',id:21,login:'new-name'}),/>发送回答<\/button>/);
+  assert.doesNotMatch(view({role:'member',id:25,login:'old-name'}),/>发送回答<\/button>/);
+  snapshot.pending={approvals:[{kind:'custom',title:'确认范围',summary:'仅确认预览方案',details:{tool:'request_approval'}}]};
+  assert.match(view({role:'owner',login:'owner'}),/确认范围[\s\S]*发起人 old-name[\s\S]*仅确认预览方案[\s\S]*仍按发起人的权限执行/);
+});
+
 test('会话显示回答记录与删除影响，预览文本按纯文本处理',()=>{
   const snapshot={thread:{},run:{id:'r_test',status:'running'},events:[
     {type:'question.asked',actor:{},data:{questions:[{question:'应该支持什么？'}]}},

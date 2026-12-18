@@ -4,11 +4,15 @@ const base='/api/v2/agent';
 const live=['running','cancelling','waiting_user','waiting_approval','paused_budget','interrupted'];
 const labels={running:'执行中',cancelling:'停止中',waiting_user:'等你回答',waiting_approval:'待负责人批准',paused_budget:'预算暂停',interrupted:'服务重启后可继续',completed:'已完成',failed:'运行失败',cancelled:'已停止'};
 const tools={update_requirements:'更新需求',update_framework:'更新功能设计',update_interfaces:'更新接口',update_architecture:'更新架构',update_tasks:'调整任务',implement_task:'实现任务',review_pr:'独立审核',run_checks:'运行检查',request_baseline:'确认基线',merge_pr:'合并 PR',delete_repo:'删除 GitHub 仓库',delete_project:'删除 Weft 项目',close_pr:'关闭 PR',scaffold_project:'生成框架'};
-Object.assign(tools,{apply_design_change:'同步修改相关产物',get_delivery_plan:'读取交付计划',update_delivery_plan:'更新交付计划'});
+Object.assign(tools,{request_approval:'请求确认',apply_design_change:'同步修改相关产物',get_delivery_plan:'读取交付计划',update_delivery_plan:'更新交付计划'});
 const amount=value=>Number(value||0).toLocaleString();
 const labelOf=name=>tools[name]||name;
 const typedDelete=approval=>['delete_project','delete_repo'].includes(approval?.kind);
 const targetOf=approval=>approval?.details?.fullName||approval?.details?.name||'';
+const canManageRun=(run,access)=>access.role==='owner'||Boolean(run?.actor&&(
+  run.actor.id!=null||access.id!=null?run.actor.id!=null&&run.actor.id===access.id:
+    run.actor.login?.toLowerCase()===(access.login||'本地用户').toLowerCase()
+));
 function timelineEvent(e){
   if(e.type==='question.asked'){
     return '<article><strong>Weft 提问</strong>'+ (e.data.questions||[]).map(q=>'<p>'+esc(q.question)+'</p>').join('')+'</article>';
@@ -42,7 +46,7 @@ export function usageHTML(usage,label) {
 export function agentHTML(state,data){
   const a=state.snapshot||{};
   const run=a.run;
-  const canAct=data.access.role==='owner'||run?.actor?.login===(data.access.login||'本地用户');
+  const canAct=canManageRun(run,data.access);
   const approval=a.pending?.approvals?.[0], question=a.pending?.questions?.[0];
   const items=(a.events||[]).map(e=>{
     if(['user.message','assistant.message'].includes(e.type)){
@@ -72,7 +76,10 @@ export function agentHTML(state,data){
     (run?.error?'<p role="alert">'+esc(run.error.message)+'</p>':'')+
     '<article data-agent-preview aria-live="off" aria-hidden="true" '+(!preview?'hidden':'')+'><strong>Weft · 正在回复</strong><p>'+esc(preview)+'</p></article>'+
     '<p data-agent-progress role="status">'+(run?.status==='running'?'正在处理…':'')+'</p>'+
-    (approval?'<article class="agent-pending"><strong>负责人审批</strong><p>'+esc(labelOf(approval.details?.tool)||approval.title)+'</p>'+
+    (approval?'<article class="agent-pending"><strong>负责人审批</strong><p>'+esc(approval.details?.tool==='request_approval'?approval.title:labelOf(approval.details?.tool)||approval.title)+'</p>'+
+    (run?.actor?.login?'<p>发起人 '+esc(run.actor.login)+'</p>':'')+
+    (approval.details?.tool==='request_approval'?'<p>'+esc(approval.summary||'')+'</p><p>批准会把决定交还智能体，后续操作仍按发起人的权限执行。</p>':
+      '<p>批准仅适用于这项操作。后续操作仍按发起人的权限执行。</p>')+
     (guard?.needsNote?'<p class="review-hint">'+esc(guard.reasons?.join('。')||'需要说明批准理由')+'。</p>':'')+
     (deleting?'<p><strong>'+esc(target||'删除目标已失效，请拒绝后重新发起')+'</strong></p>'+
       (approval.details?.effects?.length?'<ul>'+approval.details.effects.map(effect=>'<li>'+esc(effect)+'</li>').join('')+'</ul>':'')+
@@ -82,7 +89,9 @@ export function agentHTML(state,data){
         '<textarea name="note" maxlength="2000" aria-label="审批理由" placeholder="审批理由"></textarea>')+
       '<div><button class="btn '+(deleting?'btn--danger':'btn--primary')+'" value="approved" '+(deleting||guard?.needsNote?'disabled':'')+'>'+
       (deleting?'确认删除':'批准')+'</button> <button type="submit" class="btn" value="rejected">'+(deleting?'取消':'拒绝')+'</button></div></form>':'')+'</article>':'')+
-    (question?'<article class="agent-pending"><strong>等你回答</strong>'+(canAct?'<form data-agent-answers>'+question.questions.map(q=>'<fieldset><legend>'+esc(q.question)+'</legend>'+
+    (question?'<article class="agent-pending"><strong>'+(canAct?'等你回答':'等待发起人或负责人回答')+'</strong>'+
+    (data.access.role==='owner'&&run?.actor?.login&&data.access.login&&run.actor.login.toLowerCase()!==data.access.login.toLowerCase()?
+      '<p>你可以代答。智能体会继续按 '+esc(run.actor.login)+' 的项目权限执行。</p>':'')+(canAct?'<form data-agent-answers>'+question.questions.map(q=>'<fieldset><legend>'+esc(q.question)+'</legend>'+
       q.options.map(o=>'<label><input type="'+(q.multiSelect?'checkbox':'radio')+'" name="'+esc(q.id)+'" value="'+esc(o.label)+'"> '+esc(o.label)+(o.description?' · '+esc(o.description):'')+'</label>').join('')+
       (q.allowCustom?'<input name="'+esc(q.id)+'-custom" maxlength="2000" placeholder="补充回答">':'')+'</fieldset>').join('')+
       '<div><button class="btn btn--primary" value="answer">提交答案</button> '+(question.allowSkip?'<button class="btn" value="skip">跳过</button>':'')+'</div></form>':
@@ -130,7 +139,7 @@ export function bindAgent(root,state,data,actions){
     e.preventDefault();
     const message=form.message.value;
     const question=pending?.questions?.[0];
-    const canReply=question&&(data.access.role==='owner'||run?.actor?.login===(data.access.login||'本地用户'));
+    const canReply=question&&canManageRun(run,data.access);
     if(!message.trim()||(live.includes(run?.status)&&!canReply))return;
     action(async()=>{await api(thread+'/turns',{method:'POST',body:{message,discuss:state.discuss===true,idempotencyKey:crypto.randomUUID(),questionId:canReply?question.id:undefined},signal:actions.signal});if(state.draft===message)state.draft='';});
   };

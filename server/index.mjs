@@ -234,6 +234,7 @@ function startExclusiveJob(kind,key,task,delivery){
   return startJob(kind,task,delivery,()=>exclusiveJobs.delete(key));
 }
 const requestContext = deliveryContext;
+const agentIdentity=Symbol('weft.agentIdentity');
 const seenWebhookDeliveries = new Set();
 
 function startJob(kind,task,delivery,onSettled) {
@@ -368,7 +369,7 @@ function projectAccess(doc, req) {
   const sameOwner = actor && isProjectOwner(doc, actor);
   if (!githubOAuthRequired() || sameOwner || (req.workspaceAdmin && !owner)) {
     const moduleIds = doc.framework.modules.map((module) => module.id);
-    return { role: 'owner', login: actor?.login || '', canManageTeam: true, canReview: true,
+    return { role: 'owner', id: actor?.id, login: actor?.login || '', canManageTeam: true, canReview: true,
       editModules: moduleIds, editTasks: moduleIds, teamReviewed: Boolean(actor && projectMember(doc, actor)?.teamReviewedAt) };
   }
   if (!actor) throw httpError(401, '请先使用 GitHub 账号登录 Weft');
@@ -377,6 +378,7 @@ function projectAccess(doc, req) {
   if (!member) throw httpError(403, '你不是此项目的 GitHub 协作者');
   return {
     role: 'member',
+    id: actor.id,
     login,
     canManageTeam: false,
     canReview: false,
@@ -751,7 +753,7 @@ function captureApi(req){
     const fake={...req,method,parsedBody:body,projectContext:undefined,
       headers:{...req.headers,'x-weft-csrf':'1','content-length':'0'},socket:req.socket,agentSignal:signal,viaApproval};
     const reply={writeHead(s){status=s;},end(data){result=data?JSON.parse(data):{};}};
-    await handleApi(fake,reply,new URL(path+query,'http://127.0.0.1'));
+    await requestContext.run(fake,()=>handleApi(fake,reply,new URL(path+query,'http://127.0.0.1')));
     if(status>=400)throw httpError(status,result.error);
     if(!result?.job)return result;
     for(;;){
@@ -762,21 +764,31 @@ function captureApi(req){
     }
   };
 }
-async function handleAgent(req,res,url,importRepo){
-  const {pathname:path,searchParams:q}=url;
-  const method=req.method;
-  const actor={kind:'user',id:req.actor?.id,login:req.actor?.login||'本地用户',name:req.actor?.name||'本地用户'};
+function agentServices(req,actor,importRepo){
   const admin=()=>{if(githubOAuthRequired()&&!req.workspaceAdmin)throw httpError(403,'需要工作台管理员权限');};
-  const threadPath='/api/v2/agent/threads';
   const capture=captureApi(req);
   const current=async(thread)=>{
+    if(githubOAuthRequired())req.workspaceAdmin=await isWorkspaceAdmin(req.actor);
     if(thread.kind==='idea'){admin(); return {doc:await requireV2Idea(thread.ideaId),access:{role:'owner'}};}
     const live=await requireProject(req,thread.projectId);
     if(live.doc.project.archived)thread.archived=true;
     return live;
   };
   const services={
-    actor,current,model:agent.agentModel,access:doc=>projectAccess(doc,req),
+    actor,current,admin,model:agent.agentModel,access:doc=>projectAccess(doc,req),
+    runAs:work=>requestContext.run(req,work),
+    async forActor(original){
+      if(!githubOAuthRequired()||!original||!/^[a-z0-9-]{1,39}$/i.test(original.login||''))return null;
+      const portal=original.id==='portal:'+original.login.toLowerCase()&&hybridAuth()&&process.env.LOOM_PORTAL_LOGIN&&
+        process.env.LOOM_GITHUB_ADMIN_LOGIN?.toLowerCase()===original.login.toLowerCase();
+      const github=Number.isSafeInteger(original.id)&&original.id>0&&githubOAuthConfigured();
+      if(!portal&&!github)return null;
+      const identity={id:original.id,login:original.login,name:original.name,provider:portal?'portal':'github'};
+      // Only a stored run actor can enter this internal path. The control request's
+      // cookies and authorization never enter the resumed execution.
+      const execution={[agentIdentity]:identity,actor:identity,headers:{},socket:{encrypted:false}};
+      return agentServices(execution,original,importRepo);
+    },
     names:thread=>thread.kind==='idea'?['get_project_state','get_idea','update_plan','ask_user','request_approval','evaluate_idea','transfer_idea_to_project']:
       agent.toolNames.filter(name=>!['get_idea','evaluate_idea','transfer_idea_to_project'].includes(name)&&
         (!['list_github_repos','import_repo','create_repo','link_repo'].includes(name)||!githubOAuthRequired()||req.workspaceAdmin)),
@@ -803,7 +815,7 @@ async function handleAgent(req,res,url,importRepo){
         recordHumanReview(doc,req,review,false,note,'approval');
       });
     },
-    async execute(name,args,{thread,doc,access,signal,note,approval}){
+    async execute(name,args,{thread,doc,signal,note,approval}){
       signal.throwIfAborted();
       const guard=approval?.details.guard;
       const invoke=(path,method,body,query)=>capture(path,method,body,query,signal);
@@ -856,13 +868,18 @@ async function handleAgent(req,res,url,importRepo){
         return {merged:result.merged,pr:args.pr};
       }
       if(name==='create_issue'){
-        const t=doc.framework.tasks.find(t=>t.id===args.taskId);
-        if(!t)throw httpError(404,'任务不存在');
-        if(access.role!=='owner'&&!access.editTasks.includes(t.module))throw httpError(403,'没有任务编辑权限');
-        if(t.issue)return {issue:{number:t.issue,url:'https://github.com/'+needsRepo()+'/issues/'+t.issue}};
-        signal.throwIfAborted();
-        const issue=await createGithubIssue(needsRepo(),{title:t.title,body:[t.note,...t.acceptance].join('\n')});
-        await updateV2Project(project,current=>{const task=current.framework.tasks.find(t=>t.id===args.taskId);if(task)task.issue=issue.number;});
+        const repo=needsRepo();
+        let issue;
+        await updateV2Project(project,async live=>{
+          const permission=projectAccess(live,req),task=live.framework.tasks.find(t=>t.id===args.taskId);
+          if(!task)throw httpError(404,'任务不存在');
+          if(live.project.archived||live.github?.fullName!==repo)throw httpError(409,'项目或仓库已变化');
+          if(permission.role!=='owner'&&!permission.editTasks.includes(task.module))throw httpError(403,'没有任务编辑权限');
+          if(task.issue){issue={number:task.issue,url:'https://github.com/'+repo+'/issues/'+task.issue};return false;}
+          signal.throwIfAborted();
+          issue=await createGithubIssue(repo,{title:task.title,body:[task.note,...task.acceptance].join('\n')});
+          task.issue=issue.number;
+        });
         return {issue};
       }
       if(name==='sync_github'){
@@ -870,7 +887,13 @@ async function handleAgent(req,res,url,importRepo){
         if(args.workspace&&doc.workspace.enabled)await invoke(p+'/workspace/sync','POST',body);
         return result;
       }
-      if(name==='import_repo'){admin();if(!/^[\w.-]+\/[\w.-]+$/.test(args.repo||''))throw httpError(422,'仓库应为 owner/repo');const result=await importRepo(args.repo);return {...result,threadId:(await agent.ensureThread(await requireV2Doc(result.projectId))).id};}
+      if(name==='import_repo'){
+        admin();
+        if(!/^[\w.-]+\/[\w.-]+$/.test(args.repo||''))throw httpError(422,'仓库应为 owner/repo');
+        const result=await importRepo(args.repo);
+        const {doc}=await requireProject(req,result.projectId);
+        return {...result,threadId:(await agent.ensureThread(doc)).id};
+      }
       if(name==='delete_project'){
         const result=await invoke(p+'/delete','DELETE',{id:project});
         thread.archived=true;
@@ -897,6 +920,16 @@ async function handleAgent(req,res,url,importRepo){
       return result;
     },
   };
+  return services;
+}
+
+async function handleAgent(req,res,url,importRepo){
+  const {pathname:path,searchParams:q}=url;
+  const method=req.method;
+  const actor={kind:'user',id:req.actor?.id,login:req.actor?.login||'本地用户',name:req.actor?.name||'本地用户'};
+  const services=agentServices(req,actor,importRepo);
+  const {current,admin}=services;
+  const threadPath='/api/v2/agent/threads';
   if(path===threadPath&&method==='GET'){
     const includeArchived=q.get('includeArchived')==='1',kind=q.get('kind');
     const projects=kind==='idea'?[]:await listV2Projects({includeArchived,actor:req.actor,includeUnassigned:req.workspaceAdmin});
@@ -923,8 +956,9 @@ async function handleAgent(req,res,url,importRepo){
   if(path===threadPath+'/import'&&method==='POST'){
     admin();const body=await readBody(req);
     if(!/^[\w.-]+\/[\w.-]+$/.test(body.repo||''))throw httpError(422,'仓库应为 owner/repo');
-    const r=await importRepo(body.repo),doc=await requireV2Doc(r.projectId);
-    return sendJson(res,r.skipped?200:201,{thread:await agent.ensureThread(doc),project:v2Payload(doc)});
+    const r=await importRepo(body.repo);
+    const {doc,access}=await requireProject(req,r.projectId);
+    return sendJson(res,r.skipped?200:201,{thread:await agent.ensureThread(doc),project:projectPayloadFor(doc,access)});
   }
   const route=/^\/api\/v2\/agent\/(threads|runs|approvals|questions)\/([^/]+)(?:\/([^/]+))?$/.exec(path);
   if(!route)throw httpError(404,'智能体入口不存在');
@@ -948,16 +982,22 @@ async function handleAgent(req,res,url,importRepo){
   if(kind==='threads'){
     thread.archived=!!(thread.customArchived||doc.project?.archived||doc.archived||(thread.kind==='idea'&&doc.projectId));
     if(method==='GET'&&action==='events'){
-      const value=await agent.streamEvents(req,res,url,thread,()=>current(thread));
+      const authorize=async()=>{
+        if(githubOAuthRequired()&&!agent.sameActor(actor,await requestIdentity(req)))throw httpError(401,'登录已过期');
+        return current(thread);
+      };
+      const value=await agent.streamEvents(req,res,url,thread,authorize);
       if(value!==undefined)return sendJson(res,200,value);
       return;
     }
     if(method==='GET'&&!action){
       const after=q.has('eventsAfter')?Math.max(0,Number(q.get('eventsAfter'))||0):undefined;
       const tail=Math.min(500,Math.max(0,Number(q.get(after===undefined?'eventsTail':'eventsLimit')??200)||0));
-      return sendJson(res,200,{...await agent.snapshotThread(thread,{after,tail}),
-        modelUsage:await modelUsage(thread.kind==='idea'?thread.ideaId:thread.projectId).catch(()=>null),
-        ...(thread.kind==='project'?{project:projectPayloadFor(doc,access),stage:doc.project.step,policy:agent.policyOf(doc),checks:filterChecks(doc,{})}:{idea:doc})});
+      const snapshot=await agent.snapshotThread(thread,{after,tail});
+      const usage=await modelUsage(thread.kind==='idea'?thread.ideaId:thread.projectId).catch(()=>null);
+      const live=await current(thread);
+      return sendJson(res,200,{...snapshot,modelUsage:usage,
+        ...(thread.kind==='project'?{project:projectPayloadFor(live.doc,live.access),stage:live.doc.project.step,policy:agent.policyOf(live.doc),checks:filterChecks(live.doc,{})}:{idea:live.doc})});
     }
     if(method==='PATCH'&&!action){
       const body=await readBody(req);
@@ -977,7 +1017,7 @@ async function handleAgent(req,res,url,importRepo){
       if(body.questionId){
         const question=await agent.get('pending',body.questionId);
         if(question?.kind!=='question'||question.threadId!==thread.id)throw httpError(404,'问题不存在');
-        if(question.decisionKey&&question.decisionKey===body.idempotencyKey&&question.resolvedBy?.login===actor.login){
+        if(question.decisionKey&&question.decisionKey===body.idempotencyKey&&agent.sameActor(question.resolvedBy,actor)){
           return sendJson(res,202,{ok:true,runId:question.runId,threadId:thread.id,resumed:true,idempotent:true});
         }
         if(question.id!==prior?.pending?.id||prior.status!=='waiting_user')throw httpError(409,'该问题已处理，请刷新会话');
@@ -988,15 +1028,15 @@ async function handleAgent(req,res,url,importRepo){
         return sendJson(res,202,{ok:true,runId:run.id,threadId:thread.id,resumed:true});
       }
       if(body.questionId)throw httpError(422,'请输入回答后发送');
-      const run=await agent.start(thread,body,services);
+      const run=await agent.start(thread,{...body,resumeOf:undefined},services);
       return sendJson(res,202,{ok:true,runId:run.id,threadId:thread.id,accepted:true});
     }
   }else if(kind==='runs'){
     if(method==='GET'&&!action)return sendJson(res,200,thing);
     if(method==='POST'&&action==='cancel')return sendJson(res,202,{ok:true,runId:key,status:await agent.cancel(thread,key,services)});
     if(method==='POST'&&action==='continue'){
-      let {run,restart}=await agent.resume(thread,key,await readBody(req),services);
-      if(restart)run=await agent.start(thread,{message:'从中断的执行继续。先检查项目、分支和已有产物；不要重复之前可能已经成功的写入。',resumeOf:key},services);
+      let {run,restart,execution}=await agent.resume(thread,key,await readBody(req),services);
+      if(restart)run=await agent.start(thread,{message:'从中断的执行继续。先检查项目、分支和已有产物；不要重复之前可能已经成功的写入。',resumeOf:key},execution,actor);
       return sendJson(res,202,{runId:run.id});
     }
   }else if(method==='POST'&&((kind==='approvals'&&!action&&key.startsWith('ap_'))||(kind==='questions'&&action==='answers'&&key.startsWith('q_')))){
@@ -1058,7 +1098,7 @@ async function handleApi(req, res, url) {
 
   if (githubOAuthRequired() && path !== '/api/github/webhook') {
     if (!githubOAuthConfigured()&&!hybridAuth()) throw httpError(503, 'GitHub OAuth 尚未配置');
-    req.actor = await requestIdentity(req);
+    req.actor = req[agentIdentity] || await requestIdentity(req);
     if (!req.actor) throw httpError(401, hybridAuth()?'请先登录 Weft':'请先使用 GitHub 账号登录 Weft');
     const isJobRead = method === 'GET' && path.startsWith('/api/ai/jobs/');
     if (!path.startsWith('/api/v2/') && !isJobRead) throw httpError(404, '此入口仅用于单人工作台');
@@ -2047,7 +2087,7 @@ async function handleApi(req, res, url) {
     if (doc.scaffold && !body.force) throw httpError(409, '初版框架已经生成过；如需重建请传 force=true');
     const ai = await requireV2Ai();
     const job = startExclusiveJob('v2:scaffold',doc.project.id+':scaffold', async journal => {
-      const fresh = await requireV2Doc(doc.project.id);
+      const {doc:fresh}=await requireProject(req,doc.project.id,'owner');
       if(fresh.project.archived||fresh.github?.fullName!==doc.github.fullName||!fresh.delivery?.baseline)throw httpError(409,'项目、仓库或基线已变化');
       const base = fresh.github.defaultBranch || 'main';
       await journal.checkpoint('preparing',{base,baseline:fresh.delivery.baseline.revs});
@@ -2066,25 +2106,28 @@ async function handleApi(req, res, url) {
         constraints: [fresh.techConstraints,String(body.instruction||'').slice(0,4000)].filter(Boolean).join('\n'),
         signal:req.agentSignal,
       });
-      const live=await requireV2Doc(doc.project.id);
-      if(live.project.archived||projectAccess(live,req).role!=='owner'||live.delivery?.rev!==fresh.delivery?.rev||live.github?.fullName!==fresh.github.fullName)throw httpError(409,'项目基线、仓库或权限已更新');
+      const revalidate=async()=>{
+        const {doc:live}=await requireProject(req,doc.project.id,'owner');
+        if(live.project.archived||live.delivery?.rev!==fresh.delivery?.rev||live.github?.fullName!==fresh.github.fullName)throw httpError(409,'项目基线或仓库已更新');
+        req.agentSignal?.throwIfAborted();
+      };
       const {assertCandidatePath}=await import('../src/v2/candidate.mjs');
       for(const f of res.scaffold.files)assertCandidatePath(f.path);
       if(await getGithubBranchSha(fresh.github.fullName,base)!==baseSha)throw httpError(409,'生成期间默认分支已更新，请重试');
       const branch = 'weft/scaffold-' + randomBytes(4).toString('hex');
       await journal.checkpoint('branch_prepared',{branch,base});
-      req.agentSignal?.throwIfAborted();
+      await revalidate();
       await createGithubBranch(fresh.github.fullName, branch, baseSha);
       await journal.checkpoint('branch_created',{branch,base});
-      req.agentSignal?.throwIfAborted();
       const commit = await commitGithubFiles(
         fresh.github.fullName,
         res.scaffold.files,
         'chore: initial scaffold from Weft',
-        branch
+        branch,
+        {beforeWrite:revalidate,expectedBase:baseSha}
       );
       await journal.checkpoint('commit_created',{commit:commit.sha});
-      req.agentSignal?.throwIfAborted();
+      await revalidate();
       const pr = await createGithubPullRequest(fresh.github.fullName, {
         title: 'chore: initial scaffold from Weft',
         body: '由 Weft 根据框架与架构生成的初版代码骨架。\n\n- 文件数：' + res.scaffold.files.length + '\n- 测试命令：' + res.scaffold.testCommand + '\n\n' + res.scaffold.notes,
@@ -2121,6 +2164,7 @@ async function handleApi(req, res, url) {
   if (path === '/api/v2/project/ai-task' && method === 'POST') {
     const body = await readBody(req);
     const { doc, access } = req.projectContext || await requireProject(req, body.project, 'editTasks');
+    if (doc.project.archived) throw httpError(409,'项目已归档');
     if (!doc.github) throw httpError(400, '请先关联 GitHub 仓库');
     if (!doc.workspace?.enabled) throw httpError(400, '请先在工作区代码中启用 Weft 工作区');
     const task = doc.framework.tasks.find((item) => item.id === String(body.task || ''));
@@ -2152,7 +2196,18 @@ async function handleApi(req, res, url) {
       const fresh = await requireV2Doc(doc.project.id);
       const current = fresh.framework.tasks.find((item) => item.id === task.id);
       if (!current || fresh.project.archived || !fresh.delivery?.baseline || !fresh.github || fresh.github.fullName !== doc.github.fullName) throw httpError(409, '项目任务、基线或仓库已变化，请刷新后重试');
-      if (access.role !== 'owner' && !projectAccess(fresh, req).editTasks.includes(current.module)) throw httpError(403, '任务编辑授权已变更');
+      const freshAccess=projectAccess(fresh,req);
+      if (freshAccess.role !== 'owner' && !freshAccess.editTasks.includes(current.module)) throw httpError(403, '任务编辑授权已变更');
+      const revalidate=async()=>{
+        const {doc:latest,access:permission}=await requireProject(req,doc.project.id,'editTasks');
+        const task=latest.framework.tasks.find(item=>item.id===current.id);
+        if(!task||latest.project.archived||latest.github?.fullName!==fresh.github.fullName||
+          (permission.role!=='owner'&&!permission.editTasks.includes(task.module))||
+          JSON.stringify(task)!==JSON.stringify(current)||latest.delivery?.rev!==fresh.delivery?.rev){
+          throw httpError(409,'任务、项目产物或编辑权限已变化，请重新发起 AI 编码');
+        }
+        req.agentSignal?.throwIfAborted();
+      };
       await journal.checkpoint('preparing',{base:baseBranch,baseline:fresh.delivery.baseline.revs});
       const context = await readWorkspaceBranchContext(fresh.project.id, baseBranch);
       let implementation,check=null,attempts=0,testCommand;
@@ -2164,6 +2219,7 @@ async function handleApi(req, res, url) {
         let files=context.files, request=instruction;
         const accumulated=new Map();
         for(let attempt=0;attempt<2;attempt++){
+          await revalidate();
           attempts++;
           const result = await ai.implementTask({
             project: fresh.project, summary: fresh.clarify.summary, task: current,
@@ -2182,6 +2238,7 @@ async function handleApi(req, res, url) {
           const candidate=await applyCandidate(context.path,implementation.files);
           if(!testCommand)break;
           await journal.checkpoint('checking');
+          await revalidate();
           try{
             check=await runSnapshot(context.path,{branch:baseBranch,command:testCommand,signal:req.agentSignal});
             checkResults.push(check);
@@ -2197,27 +2254,20 @@ async function handleApi(req, res, url) {
       } finally {
         await context.cleanup();
       }
-      const authorized = await requireV2Doc(doc.project.id);
-      const liveTask = authorized.framework.tasks.find(item => item.id === current.id);
-      const permission = projectAccess(authorized, req);
-      if (!liveTask || authorized.project.archived || authorized.github?.fullName !== fresh.github.fullName ||
-        (permission.role !== 'owner' && !permission.editTasks.includes(liveTask.module)) ||
-        JSON.stringify(liveTask) !== JSON.stringify(current) || authorized.delivery?.rev !== fresh.delivery?.rev) {
-        throw httpError(409, '任务、项目产物或编辑权限已变化，请重新发起 AI 编码');
-      }
       const branch = 'weft/task-' + String(current.id).replace(/[^a-z0-9_-]/gi, '-').slice(0, 32) + '-' + randomBytes(4).toString('hex');
       const baseSha = await getGithubBranchSha(fresh.github.fullName, baseBranch);
       if(baseSha!==context.sha)throw httpError(409,'开发分支已变化，请重新运行');
       await journal.checkpoint('branch_prepared',{branch,base:baseBranch});
-      req.agentSignal?.throwIfAborted();
+      await revalidate();
       await createGithubBranch(fresh.github.fullName, branch, baseSha);
       await journal.checkpoint('branch_created');
-      req.agentSignal?.throwIfAborted();
-      const commit = await commitGithubFiles(fresh.github.fullName, implementation.files, 'feat: ' + current.title.slice(0, 65) + ' (Weft AI)', branch);
+      const commit = await commitGithubFiles(fresh.github.fullName, implementation.files, 'feat: ' + current.title.slice(0, 65) + ' (Weft AI)', branch,
+        {beforeWrite:revalidate,expectedBase:baseSha});
       await journal.checkpoint('commit_created',{commit:commit.sha});
       if(!checkResults.includes(check))checkResults.push(check||{id:'ck_'+randomBytes(4).toString('hex'),kind:'check',status:'not_run',at:new Date().toISOString(),reason:'生成结果未指定检查命令'});
+      await revalidate();
       for(const item of checkResults)await saveCheck(fresh,{...item,id:item.id||'ck_'+randomBytes(4).toString('hex'),kind:'check',branch,commit:item===check||checkResults.at(-1)===item?commit.sha:undefined},current.id);
-      req.agentSignal?.throwIfAborted();
+      await revalidate();
       const pr = await createGithubPullRequest(fresh.github.fullName, {
         title: '[Weft AI] ' + current.title.slice(0, 180),
         body: '由 Weft AI 根据任务要求生成，等待负责人审核。\n\n任务：' + current.title + '\n目标分支：' + baseBranch + '\n\n' + implementation.summary +
@@ -2661,7 +2711,8 @@ async function handleApi(req, res, url) {
       }else if (body.approved && (review.verdict !== 'pass' || review.stats?.partial) && !note) {
         throw httpError(400, '请记录继续合并的理由');
       }
-      recordHumanReview(current,req,review,Boolean(body.approved),note,req.viaApproval?'approval':undefined);
+      const reviewer=req.viaApproval?{actor:req.viaApproval.resolvedBy}:req;
+      recordHumanReview(current,reviewer,review,Boolean(body.approved),note,req.viaApproval?'approval':undefined);
     });
     return sendJson(res, 200, { ok: true, review: next.reviews.find((item) => item.id === body.review), ...v2Payload(next) });
   }

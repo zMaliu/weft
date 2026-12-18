@@ -45,6 +45,7 @@ export function patchArtifact(doc,key,body,access){
     const rows=key==='tasks'?v?.tasks:key==='framework'?v?.modules:null;
     const permitted=key==='tasks'?access.editTasks:access.editModules;
     if(!Array.isArray(rows)||Object.keys(v).length!==1||rows.some(r=>{
+      if(key==='framework'&&(Object.hasOwn(r||{},'aiRole')||Object.hasOwn(r||{},'reviewChecklist')))return true;
       const old=doc.framework[key==='tasks'?'tasks':'modules'].find(item=>item.id===r?.id);
       return !old||!permitted.includes(key==='tasks'?old.module:old.id)||r.assignee!==undefined||(r.module&&old.module!==r.module);
     }))throw v2Error(403,'没有对应产物的编辑权限');
