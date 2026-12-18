@@ -1,6 +1,7 @@
 import { esc } from './lib.js';
 
 import { LIFECYCLE } from './lifecycle.js';
+import {baselineNotice,needsBaselineReview} from './delivery-review.js';
 
 const STAGE_META = Object.entries(LIFECYCLE);
 
@@ -51,6 +52,7 @@ export function overviewHTML(data, agentState = {}, agentMarkup = '') {
   const tasks = data.framework?.tasks || [];
   const interfaces = data.framework?.interfaces || [];
   const blocked = tasks.filter((task) => task.status === 'blocked');
+  const affected = tasks.filter((task) => needsBaselineReview(data,task)).length;
   const syncIssue = data.github?.syncError || data.workspace?.status === 'error';
   const currentIndex = Math.max(0, STAGE_META.findIndex(([key]) => key === project.step));
   const stageTiles = STAGE_META.map(([key, { label, output }], index) =>
@@ -106,6 +108,8 @@ export function overviewHTML(data, agentState = {}, agentMarkup = '') {
     teamNudge +
     '<header class="lifecycle-heading"><span class="eyebrow">产物与进度</span><h2>软件生命周期</h2><p>打开阶段可查看产物，并按项目权限手动编辑。Web 运行可用于查看实际页面。</p></header>' +
     '<div class="overview-goal"><small>项目目标</small><strong>'+esc(summary.goal || project.idea || '待讨论')+'</strong></div>' +
+    baselineNotice(data) +
+    (!data.delivery?.stale&&affected?'<button type="button" class="btn" data-affected-work>核对 '+affected+' 项基于旧版本的交付</button>':'') +
     '<section class="overview-stages" aria-label="项目阶段进度">' + stageTiles + '</section>' +
     (data.delivery ? '<details class="lifecycle-metrics"><summary>版本与变更记录 · ' +
       (data.delivery.baseline ? '已建立基线' : data.delivery.stale ? '基线已过期' : '待确认基线') + '</summary><ul>' +

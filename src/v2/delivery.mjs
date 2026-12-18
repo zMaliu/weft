@@ -12,6 +12,7 @@ export const ARTIFACTS = {
   decisions: d => d.progress.decisions,
 };
 const stages = { requirements: 'clarify', framework: 'framework', interfaces: 'architecture', architecture: 'architecture' };
+export const designKeys = Object.freeze(Object.keys(stages));
 const hasRequirements = value => Boolean(value && Object.values(value).some(v => Array.isArray(v) ? v.some(Boolean) : Boolean(v)));
 const hash = value => createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex');
 
@@ -32,7 +33,7 @@ export function recordDelivery(next, previous, options = {}) {
     versions[key] = { rev, confirmedRev, digest };
     if (differs || (old && old.confirmedRev !== confirmedRev)) changed.push(key);
   }
-  const design = Object.keys(stages);
+  const design = designKeys;
   const ready = Boolean(hasRequirements(next.clarify.summary) && (next.framework.modules.length || next.framework.tech.length || next.techConstraints) && next.framework.interfaces.length &&
     (next.architecture.layers.length || next.architecture.folders.length || next.architecture.decisions.length) &&
     design.every(key => versions[key].rev > 0 && versions[key].rev === versions[key].confirmedRev));

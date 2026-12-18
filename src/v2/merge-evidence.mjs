@@ -15,6 +15,7 @@ export function assessMergeEvidence(checks,local,review){
   const reasons=[
     ...(review&&review.verdict!=='pass'?['AI 审核建议返修']:[]),
     ...(review?.stats?.partial?['AI 仅审核了部分差异']:[]),
+    ...(review?.stats?.omittedWorkItems?['有 '+review.stats.omittedWorkItems+' 个关联工作项未纳入 AI 审核']:[]),
     ...(!passed?['当前提交没有通过的检查证据']:[]),
     ...(blocked?[blocked]:[]),
   ];

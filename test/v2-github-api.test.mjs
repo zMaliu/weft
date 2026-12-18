@@ -18,6 +18,7 @@ let reviewBase = 'b'.repeat(40);
 let moveBaseDuringCheck = false;
 let includeAutomaticFixture = false;
 let reviewVerdict='needs_work';
+let reviewState='open';
 let mergedHead;
 let externalIssueState='open',beforeIssueDetail;
 const externalIssue={number:21,state:'open',title:'接入交付日报',body:'显示当天已完成的任务'};
@@ -30,19 +31,19 @@ const gh = createServer((req, res) => {
     return send(200, [{ login: 'tester', id: 7 }, ...(includeCollaborator ? [{ login: 'colleague', id: 8 }] : [])]);
   }
   if (req.url === '/repos/tester/review-demo/pulls/7') {
-    return send(200, { number: 7, state: 'open', title: '更新测试', changed_files: 1,
+    return send(200, { number: 7, state: reviewState, title: '更新测试', changed_files: 1,
       head: { ref: 'feature', sha: reviewHead }, base: { ref: 'main', sha: reviewBase } });
   }
   const url=new URL(req.url,'http://127.0.0.1');
   if(url.pathname==='/repos/tester/review-demo/pulls'&&url.searchParams.has('head')){
     assert.equal(url.searchParams.get('base'),'main');
-    assert.equal(url.searchParams.get('head'),'tester:weft/task-T1');
-    return send(200,[{number:8,head:{ref:'weft/task-T1',repo:{full_name:'another/review-demo'}},base:{ref:'main'}},
-      {number:9,head:{ref:'weft/task-T1',repo:{full_name:'tester/review-demo'}},base:{ref:'main'}}]);
+    assert.equal(url.searchParams.get('head'),'tester:weft/task-T3');
+    return send(200,[{number:8,head:{ref:'weft/task-T3',repo:{full_name:'another/review-demo'}},base:{ref:'main'}},
+      {number:9,head:{ref:'weft/task-T3',repo:{full_name:'tester/review-demo'}},base:{ref:'main'}}]);
   }
   if(['/repos/tester/review-demo/pulls/8','/repos/tester/review-demo/pulls/9'].includes(url.pathname)){
     const number=Number(url.pathname.split('/').at(-1));
-    return send(200,{number,state:'open',head:{ref:'weft/task-T1',sha:recoveryHead,
+    return send(200,{number,state:'open',head:{ref:'weft/task-T3',sha:recoveryHead,
       repo:{full_name:(number===8?'another':'tester')+'/review-demo'}},base:{ref:'main',sha:reviewBase}});
   }
   if (req.url === '/repos/tester/review-demo/commits/' + reviewHead + '/check-runs?filter=latest&per_page=50') {
@@ -411,7 +412,7 @@ test('提交文件与分支对比（Git Data / compare）', async () => {
 
 test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定合并', async () => {
   const savedFetch = globalThis.fetch;
-  let nextTool;
+  let nextTool,beforeReviewReply,reviewPrompt;
   const env = { LOOM_GITHUB_OAUTH_CLIENT_ID: 'test-client', LOOM_GITHUB_OAUTH_CLIENT_SECRET: 'test-secret', DEEPSEEK_API_KEY: 'test-ai-key' };
   const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   Object.assign(process.env, env);
@@ -429,6 +430,8 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
         nextTool=null;
         return new Response('data: '+JSON.stringify({choices:[{delta,finish_reason:delta.tool_calls?'tool_calls':'stop'}]})+'\n\ndata: [DONE]\n\n');
       }
+      reviewPrompt=JSON.parse(options.body).messages.find(message=>message.role==='user')?.content;
+      await beforeReviewReply?.();
       const reply = { review: { verdict: reviewVerdict, summary: '已检查边界条件。', findings: reviewVerdict==='pass'?[]:[
         { severity: 'major', module: 'M1', file: 'src/example.js', line: 1, problem: '缺少错误处理', why: '调用方无法区分异常', suggestion: '返回明确的错误结果' },
       ] } };
@@ -663,20 +666,116 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
 
     const {createDeliveryJournal}=await import('../server/delivery-jobs.mjs');
     const {AGENT_DIR,updateProject}=await import('../src/v2/store.mjs');
+    reviewCheck='success';
+    async function aiReview(){
+      const sent=await act(owner,'/api/v2/project/review',{project:id,pr:7});
+      assert.equal(sent.status,202,JSON.stringify(sent.body.error));
+      for(let i=0;i<100;i++){
+        const {body}=await act(owner,'/api/ai/jobs/'+sent.body.job.id);
+        if(body.job.status!=='running')return body.job;
+        await new Promise(r=>setTimeout(r,10));
+      }
+      assert.fail('独立审核没有完成');
+    }
+    const confirmDesign=['requirements','framework','interfaces','architecture'];
+    await updateProject(id,doc=>{
+      doc.clarify.summary={goal:'验证销售查询'};
+      doc.framework.interfaces=[{id:'I1',name:'查询',path:'/query',module:'M1'}];
+      doc.architecture.folders=[{path:'src',purpose:'Web'}];
+      for(const stage of ['clarify','framework','architecture'])doc[stage].status='confirmed';
+      doc.confirmation={confirm:confirmDesign};
+    });
+    const taskDelivery='/api/v2/project/task-delivery';
+    const linked=await act(member,taskDelivery,{project:id,task:'T1',pr:7});
+    assert.equal(linked.status,200);
+    const original=linked.body.framework.tasks.find(t=>t.id==='T1').pull.baselineRevs;
+    assert.ok(original);
+    assert.equal(linked.body.github.pulls.find(p=>p.number===7).headSha,reviewHead);
+    await updateProject(id,d=>{d.reviews.unshift({...d.reviews[0],id:'rv_legacy_fixture',status:'approved',scopeHash:null});});
+    const legacy=(await act(owner,read)).body.reviews[0];
+    assert.equal(legacy.freshness,'unrecorded');
+    assert.equal((await act(owner,approval,{project:id,review:legacy.id,approved:true})).status,409);
+    const criteria=async (task,acceptance)=>{
+      const current=(await act(owner,read)).body;
+      const response=await fetch(base+'/api/v2/project/artifacts/tasks',{method:'PATCH',
+        headers:{cookie:task==='T1'?member:owner,'Content-Type':'application/json'},body:JSON.stringify({
+          project:id,expectedRev:current.delivery.versions.tasks.rev,value:{tasks:[{id:task,acceptance}]}})});
+      assert.equal(response.status,200);
+    };
+    const human=review=>act(owner,approval,{project:id,review,approved:true});
+    await criteria('T1',['只能查询已授权记录']);
+    await criteria('T2',['不属于 PR 的报表验收']);
+    const scoped=(await aiReview()).result.review.id;
+    assert.match(reviewPrompt,/只能查询已授权记录/);
+    assert.doesNotMatch(reviewPrompt,/不属于 PR 的报表验收/);
+    await criteria('T2',['更新无关报表']);
+    assert.equal((await human(scoped)).status,200);
+    const pending=await requestMerge(scoped);
+    await criteria('T1',['空结果要显示提示']);
+    const stale=(await act(owner,read)).body.reviews.find(r=>r.id===scoped);
+    assert.equal(stale.human.approved,true);
+    assert.equal(stale.freshness,'scope');
+    assert.equal((await human(scoped)).status,409);
+    assert.equal((await act(owner,merge,{project:id,review:scoped})).status,409);
+    assert.equal((await act(owner,pending.path,{decision:'approved'})).status,409);
+    await rejectMerge(pending);
+    assert.equal((await act(owner,read)).body.reviews.find(r=>r.id===scoped).human.approved,true);
+    beforeReviewReply=()=>criteria('T1',['允许按日期过滤']);
+    const changed=(await aiReview());
+    beforeReviewReply=null;
+    assert.equal(changed.status,'error');
+    assert.match(changed.error.message,/审核范围已变化/);
+    assert.equal((await act(owner,read)).body.reviews.find(r=>r.pr===7).id,scoped);
+    beforeReviewReply=()=>{reviewState='closed';};
+    const closed=await aiReview();
+    beforeReviewReply=null;reviewState='open';
+    assert.equal(closed.status,'error');
+    assert.match(closed.error.message,/审核期间已更新或关闭/);
+    const acceptanceReview=(await aiReview()).result.review.id;
+    assert.equal((await human(acceptanceReview)).status,200);
+    assert.equal((await act(owner,taskDelivery,{project:id,task:'T2',pr:7})).status,200);
+    assert.equal((await human(acceptanceReview)).status,409);
+
+    const confirmed=(await aiReview()).result.review.id;
+    const draft=await act(owner,'/api/v2/project/reopen-stage',{project:id,stage:'clarify'});
+    assert.equal(draft.status,200);
+    assert.equal(draft.body.reviews.find(r=>r.id===confirmed).freshness,'draft');
+    assert.ok(draft.body.baselineChanges.includes('requirements'));
+    assert.equal((await act(owner,'/api/v2/project/review',{project:id,pr:7})).status,409);
+    assert.equal((await act(owner,'/api/v2/clarify/save-summary',{project:id,summary:{goal:'新版销售查询需求'}})).status,200);
+    for(const stage of ['clarify','framework','architecture']){
+      assert.equal((await act(owner,'/api/v2/'+stage+'/confirm',{project:id})).status,200);
+    }
+    const refreshed=await act(member,taskDelivery,{project:id,task:'T1',pr:7});
+    assert.equal(refreshed.status,200);
+    assert.equal(refreshed.body.reviews.find(r=>r.id===confirmed).freshness,'design');
+    assert.equal(refreshed.body.taskBaselines.T1.state,'stale');
+    assert.deepEqual(refreshed.body.taskBaselines.T1.changed,['requirements']);
+    assert.deepEqual(refreshed.body.framework.tasks.find(t=>t.id==='T1').pull.baselineRevs,original);
+    const latest=(await aiReview()).result.review.id;
+    assert.equal((await human(latest)).status,400);
+    const verified=await act(owner,approval,{project:id,review:latest,approved:true,note:'已按新版需求验证 PR 和验收标准'});
+    assert.equal(verified.status,200);
+    const delivered=await act(owner,merge,{project:id,review:latest});
+    assert.equal(delivered.status,200,JSON.stringify(delivered.body.error));
+    assert.deepEqual(delivered.body.framework.tasks.find(t=>t.id==='T1').pull.baselineRevs,original);
+    assert.equal(delivered.body.framework.tasks.find(t=>t.id==='T1').pull.state,'merged');
+
+    await updateProject(id,d=>{d.framework.tasks.push({id:'T3',title:'验证交付作业找回',module:'M1'});});
     const journal=createDeliveryJournal(join(AGENT_DIR,'jobs'));
     const recoveryId='job_'+'9'.repeat(32);
     const forkId='job_'+'8'.repeat(32);
     const policyPath='/api/v2/project/delivery-jobs/reconcile';
-    const seed=job=>journal.start({id:job,project:id,kind:'v2:ai-task',actorId:8,repo:'tester/review-demo',taskId:'T1',
+    const seed=job=>journal.start({id:job,project:id,kind:'v2:ai-task',actorId:8,repo:'tester/review-demo',taskId:'T3',
       baseline:{requirements:1,framework:2,interfaces:3,architecture:4}});
     const interrupted=await seed(recoveryId);
-    await interrupted.checkpoint('branch_prepared',{branch:'weft/task-T1',base:'main'});
+    await interrupted.checkpoint('branch_prepared',{branch:'weft/task-T3',base:'main'});
     await interrupted.checkpoint('commit_created',{commit:recoveryHead});
     const fork=await seed(forkId);
-    await fork.checkpoint('branch_prepared',{branch:'weft/task-T1',base:'main'});
+    await fork.checkpoint('branch_prepared',{branch:'weft/task-T3',base:'main'});
     await fork.checkpoint('pull_created',{pr:8});
     await fork.finish('error');
-    assert.equal((await act(member,journalPath+'&task=T1')).body.jobs.length,2);
+    assert.equal((await act(member,journalPath+'&task=T3')).body.jobs.length,2);
     assert.equal((await act(member,journalPath+'&task=T2')).body.jobs.length,0);
     assert.equal((await act(member,policyPath,{project:id,job:recoveryId})).status,403);
     assert.equal((await act(owner,'/api/ai/jobs/'+recoveryId)).status,404);
@@ -685,15 +784,15 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
     const recovered=await act(owner,policyPath,{project:id,job:recoveryId});
     assert.equal(recovered.status,200,JSON.stringify(recovered.body.error));
     assert.equal(recovered.body.pr,9);
-    const task=recovered.body.project.framework.tasks.find(t=>t.id==='T1');
+    const task=recovered.body.project.framework.tasks.find(t=>t.id==='T3');
     assert.equal(task.pull.sha,recoveryHead);
     assert.equal(task.pull.baselineRevs.architecture,4);
     assert.equal(recovered.body.project.reviewAudit.at(-1).action,'reconciled');
     assert.deepEqual((await act(owner,policyPath,{project:id,job:recoveryId})).body.project.reviewAudit,
       recovered.body.project.reviewAudit);
-    await updateProject(id,doc=>{doc.framework.tasks.find(t=>t.id==='T1').pull.number=10;});
+    await updateProject(id,doc=>{doc.framework.tasks.find(t=>t.id==='T3').pull.number=10;});
     assert.equal((await act(owner,policyPath,{project:id,job:recoveryId})).status,409);
-    assert.equal((await act(owner,read)).body.framework.tasks.find(t=>t.id==='T1').pull.number,10);
+    assert.equal((await act(owner,read)).body.framework.tasks.find(t=>t.id==='T3').pull.number,10);
 
     includeCollaborator = false;
     assert.equal((await act(owner, '/api/v2/project/team/sync', { project: id })).status, 200);
@@ -704,6 +803,7 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
     includeCollaborator = true;
     reviewVerdict='needs_work';
     reviewCheck='success';
+    reviewState='open';
     globalThis.fetch = savedFetch;
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];

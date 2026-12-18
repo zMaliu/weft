@@ -4,6 +4,7 @@ import {alternateThreadId,seedThread} from '../../src/v2/agent-seed.mjs';
 import {parseJsonObject} from '../../src/ai/client.mjs';
 import {artifact,patchArtifact,patchDesignChange} from '../artifacts.mjs';
 import {updateBoard} from '../../src/v2/planning.mjs';
+import {baselineChanges,pullBaseline,reviewFreshness} from '../../src/v2/delivery-review.mjs';
 import {agentModel} from './model.mjs';
 import {replyPreview} from './reply-preview.mjs';
 import {append,bus,events,get,list,put,pointThread,safeText,serialize} from './storage.mjs';
@@ -235,9 +236,14 @@ async function state(doc,thread,services){
   const t=doc.framework.tasks;
   return {thread:{id:thread.id,kind:thread.kind,title:thread.title},project:{...doc.project,localPath:undefined},policy:policyOf(doc),
     artifacts:Object.fromEntries(KEYS.map(key=>{const {value,...m}=artifact(doc,key);return [key,m];})),
-    baseline:doc.baseline||null,baselineState:{complete:!!doc.delivery?.baseline,stale:!!doc.delivery?.stale},stage:doc.project.step,
+    baseline:doc.baseline||null,baselineState:{complete:!!doc.delivery?.baseline,stale:!!doc.delivery?.stale,
+      changes:baselineChanges(doc,doc.baseline?.revs),
+      affected:t.filter(task=>task.pull?.state==='open'&&pullBaseline(doc,task)?.state==='stale').slice(0,12)
+        .map(task=>({id:task.id,pr:task.pull.number,baseline:task.pull.baselineRevs,changes:pullBaseline(doc,task).changed}))},stage:doc.project.step,
     tasks:{total:t.length,byStatus:Object.fromEntries(['todo','doing','blocked','done'].map(s=>[s,t.filter(x=>x.status===s).length])),open:t.filter(x=>x.status!=='done').slice(0,30).map(({id,title,module,status,assignee})=>({id,title,module,status,assignee}))},
     workspace:{enabled:doc.workspace.enabled,status:doc.workspace.status,branch:doc.workspace.branch},github:{connected:!!doc.github,fullName:doc.github?.fullName,pulls:doc.github?.pulls?.slice(0,10)},
+    reviews:doc.reviews?.slice(0,10).map(review=>({id:review.id,pr:review.pr,verdict:review.verdict,status:review.status,
+      commit:review.commit,freshness:reviewFreshness(doc,review)})),
     decisions:doc.progress.decisions.slice(-10),checks:await services.recentChecks?.(doc)||[]};
 }
 function cleanResult(data){return safeText(JSON.stringify(data??null),16000);}

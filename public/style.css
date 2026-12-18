@@ -2109,6 +2109,9 @@ html[data-theme="dark"] .btn--primary:hover:not(:disabled) {
 .board-columns section { display:flex; flex-direction:column; gap:8px; min-width:0; padding:10px; background:var(--paper-2); border-radius:12px; }
 .board-card { display:grid; gap:5px; text-align:left; padding:11px; border:1px solid var(--line); border-radius:8px; background:var(--paper); color:var(--ink); overflow-wrap:anywhere; }
 .board-card small,.board-card span { color:var(--muted); font-size:11px; }
+.board-card .baseline-label { color:var(--coral); font-weight:600; }
+.baseline-notice { display:grid; gap:8px; justify-items:start; padding:12px 14px; border:1px solid var(--coral); border-radius:10px; font-size:13px; }
+.baseline-notice p { margin:0; }
 .board-editor { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:10px; align-items:end; }
 .board-editor :is(h3,.board-wide) { grid-column:1 / -1; }
 .board-editor label { display:grid; gap:4px; font-size:13px; }

@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import { overviewHTML } from '../public/overview.js';
 import { runtimeHTML,runtimeTargets } from '../public/runtime.js';
 import { createClarifyStep } from '../public/clarify.js';
-import {agentHTML} from '../public/agent.js';
+import {agentHTML,bindAgent} from '../public/agent.js';
+import {boardHTML} from '../public/board.js';
+import {createProgressStep} from '../public/progress.js';
 import {issueImportHTML} from '../public/issue-import.js';
 import {modelUsageOverview} from '../public/model-usage.js';
 import {checkRecordHTML} from '../public/checks.js';
@@ -17,6 +19,62 @@ test('项目会话优先，仍提供手动进入阶段的入口', () => {
   assert.match(html, /data-open-stage="progress" disabled/);
   assert.match(html, /data-dialogue-send disabled/);
   assert.match(createClarifyStep({ data: () => ({ clarify: { status: 'asking' } }) }).html(), /手动填写需求/);
+});
+
+test('过期基线在总览、看板和审核中可见，旧审核无法从界面批准',()=>{
+  const headSha='a'.repeat(40),baseSha='b'.repeat(40);
+  const data={project:{step:'progress'},access:{role:'owner',canReview:true},team:{members:[]},
+    delivery:{stale:true},baselineChanges:['requirements','interfaces'],
+    taskBaselines:{T1:{state:'stale',changed:['requirements','interfaces']},T2:{state:'current'}},
+    framework:{modules:[],tasks:[{id:'T1',title:'查询功能',status:'doing',pull:{number:7,state:'open',sha:headSha,repo:'owner/repo'}},
+      {id:'T2',title:'报表功能',status:'doing'}]},
+    github:{fullName:'owner/repo',pulls:[{number:7,state:'open',base:'main',headSha,baseSha}]},
+    reviews:[{id:'rv_example',pr:7,status:'approved',base:'main',commit:headSha,baseCommit:baseSha,freshness:'draft'}]};
+  const overview=overviewHTML(data);
+  assert.match(overview,/需求、接口有更新[\s\S]*data-reconfirm-baseline[\s\S]*查看 1 项待核对交付/);
+  assert.doesNotMatch(overviewHTML({...data,access:{role:'member'}}),/data-reconfirm-baseline/);
+  const board=boardHTML(data,{selected:'T1',affected:true});
+  assert.match(board,/data-board-affected aria-pressed="true"/);
+  assert.match(board,/原交付基线待核对[\s\S]*需核对 需求、接口/);
+  assert.doesNotMatch(board,/报表功能/);
+  const render=()=>createProgressStep({data:()=>data,taskEdits:()=>new Map(),job:()=>null,
+    progressView:()=>'code',workspaceAdmin:()=>true}).html();
+  assert.match(render(),/data-action="review-pr" data-pr="7" disabled/);
+  assert.doesNotMatch(render(),/data-action="(?:approve|merge)-review"/);
+  data.delivery={baseline:{}};
+  data.reviews[0].freshness='scope';
+  assert.match(render(),/重新 AI 审核[\s\S]*关联工作项的审核范围已变化/);
+  assert.doesNotMatch(render(),/data-action="merge-review"/);
+  data.reviews[0].freshness='current';
+  assert.match(render(),/data-action="merge-review"/);
+  data.github.pulls[0].baseSha='c'.repeat(40);
+  assert.doesNotMatch(render(),/data-action="merge-review"/);
+});
+
+test('基线提示只预填空闲会话，保留草稿和待回答的问题',()=>{
+  function fixture(state){
+    const message={value:state.draft||'',focus(){}};
+    const button={addEventListener(_event,handler){this.click=handler;}};
+    const notices=[];
+    const nodes={'[data-agent-send]':{message,elements:{action:{}}},'[data-reconfirm-baseline]':button,
+      '[data-agent-count]':{},'.desk-feed':{scrollHeight:0}};
+    bindAgent({querySelector:s=>nodes[s],querySelectorAll:()=>[]},state,{project:{id:'p_demo'},access:{role:'owner'}},
+      {notify:value=>notices.push(value)});
+    return {click:()=>button.click(),message,notices};
+  }
+  const empty={};
+  fixture(empty).click();
+  assert.match(empty.draft,/提交当前版本的基线确认请求/);
+  const draft={draft:'请保留我的草稿'};
+  const busy=fixture(draft);
+  busy.click();
+  assert.equal(draft.draft,'请保留我的草稿');
+  assert.match(busy.notices[0],/保留输入框/);
+  const waiting={snapshot:{run:{status:'waiting_user'},pending:{questions:[{id:'q_example'}]}}};
+  const pending=fixture(waiting);
+  pending.click();
+  assert.equal(pending.message.value,'');
+  assert.match(pending.notices[0],/事项待处理/);
 });
 
 test('Web 运行提供分支配置、沙箱内嵌与角色限制', () => {

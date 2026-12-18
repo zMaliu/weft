@@ -52,7 +52,8 @@ export async function mount(root, ctx) {
     runtime: ctx.params?.get('view') === 'runtime',
     runtimeState: {},
     board: ctx.params?.get('view') === 'board',
-    boardState: {selected:ctx.params?.get('task')||'',planOpen:ctx.params?.has('plan'),planKey:ctx.params?.get('plan')||''},
+    boardState: {selected:ctx.params?.get('task')||'',planOpen:ctx.params?.has('plan'),planKey:ctx.params?.get('plan')||'',
+      affected:ctx.params?.get('affected')==='1'},
     overview: !ctx.params?.has('step') || ctx.params?.get('view') === 'overview',
     agent: { reply: '', suggestions: [], proposal: null, busy: false },
     settings: null,
@@ -89,6 +90,7 @@ export async function mount(root, ctx) {
       const params=new URLSearchParams({view:'board'});
       if(S.boardState.selected&&S.boardState.selected!=='new')params.set('task',S.boardState.selected);
       if(S.boardState.planKey)params.set('plan',S.boardState.planKey);
+      if(S.boardState.affected)params.set('affected','1');
       history.replaceState(null,'','#/p/'+encodeURIComponent(id)+'?'+params);
       return;
     }
@@ -134,6 +136,14 @@ export async function mount(root, ctx) {
     window.scrollTo(0, 0);
     root.querySelector('[data-overview]')?.focus({ preventScroll: true });
     startAgentConnection();
+  }
+
+  function goBoard(affected=false) {
+    if(destroyed||S.job)return;
+    stopAgentConnection();
+    if(affected)S.boardState={selected:'',affected:true};
+    S.board=true;S.overview=false;S.runtime=false;S.panel='';S.error=null;syncUrl();paint();
+    root.querySelector('[data-board-open]')?.focus();
   }
 
   function goRuntime(target) {
@@ -224,6 +234,7 @@ export async function mount(root, ctx) {
         paint();
       },
       goStep,
+      goOverview,
       openPreview:goRuntime,
       runJob: async ({ label, start, timeout = 360000 }) => {
         if (S.job) return null;
@@ -325,11 +336,7 @@ export async function mount(root, ctx) {
       jobHTML + errorHTML +
       (S.board && !S.panel ? '<div id="board-root">' + boardHTML(S.data,S.boardState) + '</div>' : S.runtime && !S.panel ? '<div id="runtime-root">' + runtimeHTML(S.data, S.runtimeState) + '</div>' : S.overview && !S.panel ? '<section id="overview-root">' + overviewHTML(S.data, S.agent, agentHTML(S.agent,S.data)) + '</section>' : '<section class="step-root" id="step-root"></section>') + '</div>';
     root.querySelector('[data-overview]')?.addEventListener('click', goOverview);
-    root.querySelector('[data-board-open]')?.addEventListener('click',()=>{
-      if(S.job)return;
-      stopAgentConnection();
-      S.board=true;S.overview=false;S.runtime=false;S.panel='';S.error=null;syncUrl();paint();
-    });
+    root.querySelector('[data-board-open]')?.addEventListener('click',()=>goBoard());
     root.querySelector('[data-web-runtime]')?.addEventListener('click', goRuntime);
     root.querySelectorAll('[data-step]').forEach((button) => {
       button.addEventListener('click', () => goStep(button.dataset.step));
@@ -455,7 +462,8 @@ export async function mount(root, ctx) {
     }
     if (S.overview && !S.panel) {
       const overviewRoot = root.querySelector('#overview-root');
-      bindAgent(overviewRoot,S.agent,S.data,{view:chatView,signal:ctx.signal,refresh:async()=>connection?.refresh(),error:message=>showToast(message,'bad')});
+      bindAgent(overviewRoot,S.agent,S.data,{view:chatView,signal:ctx.signal,refresh:async()=>connection?.refresh(),error:message=>showToast(message,'bad'),notify:showToast});
+      overviewRoot.querySelector('[data-affected-work]')?.addEventListener('click',()=>goBoard(true));
       overviewRoot.querySelectorAll('[data-open-stage]').forEach(b=>b.onclick=()=>goStep(b.dataset.openStage));
       overviewRoot.querySelector('[data-team-review]')?.addEventListener('click',()=>{S.panel='team';paint();});
       overviewRoot.querySelectorAll('[data-history-rev]').forEach(b=>b.onclick=async()=>{

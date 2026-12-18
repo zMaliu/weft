@@ -79,6 +79,7 @@ if(a[0]==='run'){
 }
 `,{mode:0o700});
   const {createProject,readProject,updateProject,AGENT_DIR}=await import('../src/v2/store.mjs');
+  const {reviewScope}=await import('../src/v2/delivery-review.mjs');
   const {githubSessionCookie}=await import('../src/v2/auth.mjs');
   const {startServer}=await import('../server/index.mjs');
   const {stopWorkspacePreview}=await import('../src/v2/preview.mjs');
@@ -91,6 +92,7 @@ if(a[0]==='run'){
     d.reviews=[{id:'r_fixture',pr:7,branch:'feature',base:'main',commit:headSha,baseCommit:baseSha,verdict:'pass',
       status:'approved',human:{approved:true,note:'负责人核对了检查'}}];
   });
+  await updateProject(id,d=>{d.reviews[0].scopeHash=reviewScope(d,7).hash;});
   const checkout=join(process.env.LOOM_WORKSPACE_DIR,id);
   git(dir,'clone','--no-local',remote,checkout);
   git(checkout,'config','url.'+remote+'.insteadOf','https://github.com/'+repo+'.git');

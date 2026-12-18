@@ -1,6 +1,7 @@
 // v6.2 进度步骤：任务 × GitHub Issues、自动同步卡片、任务状态静默更新。
 import { api, esc, fmtWhen, showToast } from './lib.js';
 import {bindCheckForm,checkFormHTML,checkHistoryHTML} from './checks.js';
+import {designNames,needsBaselineReview,reviewWarnings} from './delivery-review.js';
 
 const STATUS = [
   { key: 'todo', label: '待办' },
@@ -270,8 +271,7 @@ function reviewStatus(status) {
 }
 
 function latestReviewForPr(reviews, pr) {
-  return reviews.filter((r) => Number(r.pr) === Number(pr.number) || (!r.pr && pr.head && r.branch === pr.head))
-    .sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))[0] || null;
+  return reviews.find(r=>r.pr===pr.number)||null;
 }
 
 function findingsHTML(review) {
@@ -286,11 +286,8 @@ function findingsHTML(review) {
   (extra.length ? '<button type="button" class="btn btn--text" data-action="more-findings">更多 ' + extra.length + ' 条</button>' : '');
 }
 
-function humanReviewHTML(review, pr) {
+function humanReviewHTML(review) {
   if (!review) return '';
-  if (!review.commit || !review.baseCommit || (pr.headSha && review.commit !== pr.headSha)) {
-    return '<p class="review-hint">当前代码版本需要重新审核。</p>';
-  }
   const merged = review.status === 'merged';
   const approved = merged || review.status === 'approved' || Boolean(review.human && review.human.approved);
   const reviewId = esc(review.id);
@@ -316,20 +313,24 @@ function humanReviewHTML(review, pr) {
     hint;
 }
 
-function prReviewHTML(pr, review, related, canReview, busy) {
+function prReviewHTML(pr, review, related, affected, canReview, busy, staleDesign) {
+  const warning=review&&(reviewWarnings[review.freshness]||(!review.commit||!review.baseCommit||
+    (pr.headSha&&review.commit!==pr.headSha)||(pr.baseSha&&review.baseCommit!==pr.baseSha)||pr.base&&review.base!==pr.base
+    ?'当前代码版本需要重新审核。':''));
   const verdict = review ? reviewVerdict(review.verdict) : null;
-  const status = review ? reviewStatus(review.status) : null;
+  const status = review ? warning?{label:'需重新审核',tone:'warn'}:reviewStatus(review.status) : null;
   return '<article class="pr-card" data-pr="' + Number(pr.number) + '">' +
     '<div class="pr-head">' +
       '<a class="pr-title" href="' + esc(pr.url || '#') + '" target="_blank" rel="noopener">#' + Number(pr.number) + ' ' + esc(pr.title || '未命名 PR') + ' <span aria-hidden="true">↗</span></a>' +
       '<span class="pr-branch mono">' + esc(pr.head || '—') + ' → ' + esc(pr.base || '—') + '</span>' +
       '<details class="pr-checks" data-pr-checks="' + Number(pr.number) + '"><summary>提交检查结果</summary><div data-check-result aria-live="polite"></div></details>' +
       (canReview ? '<button type="button" class="btn" data-action="view-diff" data-pr="' + Number(pr.number) + '">查看代码变更</button>' +
-      '<button type="button" class="btn btn--primary" data-action="review-pr" data-pr="' + Number(pr.number) + '"' + (busy ? ' disabled' : '') + '>' +
-        (busy ? '审核中…' : 'AI 审核') +
+      '<button type="button" class="btn btn--primary" data-action="review-pr" data-pr="' + Number(pr.number) + '"' + (busy||staleDesign ? ' disabled' : '') + '>' +
+        (busy ? '审核中…' : warning?'重新 AI 审核':'AI 审核') +
       '</button><button type="button" class="btn btn--text" data-action="close-pr" data-pr="'+Number(pr.number)+'">关闭 PR</button>' : '') +
     '</div>' +
     (related.length ? '<p class="pr-tasks mono">关联任务：' + related.map(esc).join('、') + '</p>' : '') +
+    (affected.length?'<p class="review-hint">原交付基线待核对 · '+affected.map(esc).join('、')+'</p>':'')+
     (review
       ? '<div class="pr-review">' +
           '<div class="review-latest-head">' +
@@ -337,9 +338,11 @@ function prReviewHTML(pr, review, related, canReview, busy) {
             '<span class="review-status is-' + status.tone + '">' + esc(status.label) + '</span>' +
             '<span class="review-meta mono">' + (review.at ? esc(fmtWhen(review.at)) : '') + '</span>' +
           '</div>' +
+          (review.designRevs?'<p class="review-meta">审核基线 · '+Object.entries(review.designRevs).map(([key,rev])=>esc(designNames([key]))+' v'+Number(rev)).join(' · ')+'</p>':'')+
+          (review.stats?.omittedWorkItems?'<p class="review-hint">有 '+Number(review.stats.omittedWorkItems)+' 个关联工作项未纳入 AI 审核，请人工核对。</p>':'')+
           (review.summary ? '<p class="review-summary">' + esc(review.summary) + '</p>' : '') +
           findingsHTML(review) +
-          (canReview ? humanReviewHTML(review, pr) : '') +
+          (warning?'<p class="review-hint">'+esc(warning)+'</p>':canReview?humanReviewHTML(review):'') +
         '</div>'
       : '<p class="review-empty">还没有 AI 审核。</p>') +
   '</article>';
@@ -352,13 +355,18 @@ function reviewHTML(data, busy) {
   const reviews = Array.isArray(data.reviews) ? data.reviews : [];
   const tasks = tasksOf(data);
   const items = pulls.map((pr) => {
-    const related = tasks.filter(task=>(task.pull?.repo===github.fullName&&task.pull?.number===pr.number)||task.aiRun?.pr===pr.number||(task.branch&&pr.head&&task.branch===pr.head)).map((task) => task.title);
+    const related = tasks.filter(task=>(task.pull?.repo===github.fullName&&task.pull.number===pr.number)||
+      (!task.pull&&task.aiRun?.pr===pr.number&&(!task.aiRun.repo||task.aiRun.repo===github.fullName)));
     const review = latestReviewForPr(reviews, pr);
-    return prReviewHTML(pr, review, related, data.access.canReview, busy);
+    return prReviewHTML(pr, review, related.map(t=>t.title),related.filter(t=>needsBaselineReview(data,t)).map(t=>t.id),
+      data.access.canReview&&!data.project.archived,busy,data.delivery?.stale);
   }).join('');
   return '<section class="review-block">' +
     '<div class="review-head"><span class="field-label mono">拉取请求</span>' +
       '<span class="review-base mono">' + pulls.length + ' 个打开 PR</span></div>' +
+    (data.delivery?.stale?'<section class="baseline-notice"><p>开发基线待重新确认。'+
+      (designNames(data.baselineChanges)?esc(designNames(data.baselineChanges))+'需要复核。':'')+
+      '</p><button type="button" class="btn" data-review-overview>打开智能体工作台</button></section>':'')+
     (pulls.length
       ? '<div class="pr-list">' + items + '</div>'
       : '<p class="review-empty">成员推送 feature 分支后在这里提 PR。</p>') +
@@ -1088,6 +1096,7 @@ export function createProgressStep(ctx) {
       button.addEventListener('click', () => openDiff(root, ctx.id, Number(button.dataset.pr)));
     });
 
+    root.querySelector('[data-review-overview]')?.addEventListener('click',ctx.goOverview);
     root.querySelectorAll('[data-action="review-pr"]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         if (btn.disabled) return;

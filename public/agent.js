@@ -151,7 +151,23 @@ export function bindAgent(root,state,data,actions){
     if(!message.trim()||(live.includes(run?.status)&&!canReply))return;
     action(async()=>{await api(thread+'/turns',{method:'POST',body:{message,discuss:state.discuss===true,idempotencyKey:crypto.randomUUID(),questionId:canReply?question.id:undefined},signal:actions.signal});if(state.draft===message)state.draft='';});
   };
-  root.querySelector('[data-agent-prompt]')?.addEventListener('click',e=>{form.message.value=e.target.textContent;form.message.oninput();form.message.focus();});
+  const prefill=message=>{
+    if(live.includes(run?.status)||state.sending||data.project.archived||state.snapshot?.thread?.archived){
+      actions.notify?.('当前会话还有事项待处理。完成后可回到这里确认基线。');
+      return;
+    }
+    if(!form.message.value.trim()){
+      form.message.value=message;
+      form.message.oninput();
+    }else if(form.message.value!==message){
+      actions.notify?.('已保留输入框里的草稿。发送或清空后可载入提示。');
+    }
+    form.message.focus();
+  };
+  root.querySelector('[data-agent-prompt]')?.addEventListener('click',e=>prefill(e.currentTarget.textContent));
+  root.querySelector('[data-reconfirm-baseline]')?.addEventListener('click',()=>prefill(
+    '请核对当前需求、功能设计、接口和架构，说明与原开发基线的差异，以及受影响的工作项和 PR。提交当前版本的基线确认请求，遇到不明确的变动请先问我。请保留已有 PR 的原始基线记录。'
+  ));
   root.querySelector('[data-agent-older]')?.addEventListener('click',()=>{state.tail=Math.min(500,(state.tail||100)+100);action(async()=>{});});
   root.querySelector('[data-agent-policy]')?.addEventListener('change',e=>action(()=>api('/api/v2/project/policy',{method:'PATCH',body:{project:data.project.id,mode:e.target.value}})));
   root.querySelectorAll('[data-agent-run]').forEach(b=>b.onclick=()=>action(()=>send('/runs/'+run.id+'/'+b.dataset.agentRun,{})));

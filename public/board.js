@@ -2,6 +2,7 @@ import {api,esc,downloadText} from './lib.js';
 import {bindDeliveryJobs,deliveryJobsPanel} from './delivery-jobs.js';
 import {importWorkItemsCSV,exportWorkItemsCSV} from './work-items-csv.js';
 import {issueImportHTML,bindIssueImport} from './issue-import.js';
+import {designNames,needsBaselineReview,reviewWarnings} from './delivery-review.js';
 const states={todo:'待办',doing:'进行中',blocked:'阻塞',done:'完成'};
 const types=['Epic','Story','Task','Bug'];
 const kinds={sprint:'迭代',milestone:'里程碑',release:'发布'};
@@ -12,7 +13,9 @@ export function boardHTML(data,s){
   const member=data.access.login?.toLowerCase()||'本地用户',owner=data.access.role==='owner',canPlan=owner&&!data.project.archived;
   const activity=(board.activity||[]).slice().reverse();
   const inbox=activity.filter(e=>e.mentions?.includes(member)&&e.at>(board.read?.[member]||''));
+  const affected=tasks.filter(t=>needsBaselineReview(data,t)).length;
   const matched=tasks.filter(t=>(!s.backlog||!t.sprint&&t.status!=='done')&&(!s.sprint||t.sprint===s.sprint)&&(!s.milestone||t.milestone===s.milestone)&&(!s.release||t.release===s.release)&&
+    (!s.affected||needsBaselineReview(data,t))&&
     (!s.search||[t.id,t.title,t.assignee,t.type,t.release,t.note,...(t.acceptance||[])].some(k=>String(k||'').toLowerCase().includes(s.search.toLowerCase()))));
   const canEdit=t=>!data.project.archived&&(owner||data.access.editTasks?.includes(t.module));
   const selected=tasks.find(t=>t.id===s.selected)||(s.selected==='new'?{title:'',module:data.framework.modules[0]?.id,type:'Task',status:'todo',priority:'P1'}:null);
@@ -41,7 +44,8 @@ export function boardHTML(data,s){
     return '<li>'+esc(v)+' <progress max="'+items.length+'" value="'+items.filter(t=>t.status==='done').length+'"></progress> '+items.filter(t=>t.status==='done').length+'/'+items.length+'</li>';
   }).join('')||'<li>未安排</li>';
   const day=new Date().toISOString().slice(0,10);
-  const card=t=>'<button class="board-card" data-task="'+esc(t.id)+'"><small>'+esc(t.type||'Task')+' · '+esc(t.priority)+' · '+esc(t.id)+'</small><strong>'+esc(t.title)+'</strong><span>'+esc(t.assignee||'未分配')+(t.dependsOn?.length?' · '+t.dependsOn.length+' 项依赖':'')+(t.due&&t.due<day&&t.status!=='done'?' · 已逾期':'')+'</span></button>';
+  const card=t=>'<button class="board-card" data-task="'+esc(t.id)+'"><small>'+esc(t.type||'Task')+' · '+esc(t.priority)+' · '+esc(t.id)+'</small><strong>'+esc(t.title)+'</strong><span>'+esc(t.assignee||'未分配')+(t.dependsOn?.length?' · '+t.dependsOn.length+' 项依赖':'')+(t.due&&t.due<day&&t.status!=='done'?' · 已逾期':'')+'</span>'+
+    (needsBaselineReview(data,t)?'<span class="baseline-label">原交付基线待核对</span>':'')+'</button>';
   const selectedIndex=tasks.findIndex(t=>t.id===selected?.id);
   const handoff=selected?.id?'<section class="board-delivery"><h4>开发交接</h4>'+
     (selected.issue&&/^[a-z0-9_-]+\/[a-z0-9_.-]+$/i.test(data.github?.fullName||'')?
@@ -50,6 +54,8 @@ export function boardHTML(data,s){
     (selected.pull?'<p>'+(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(selected.pull.repo)?'<a href="https://github.com/'+esc(selected.pull.repo)+'/pull/'+Number(selected.pull.number)+'" target="_blank" rel="noopener">PR #'+Number(selected.pull.number)+' ↗</a>':'PR #'+Number(selected.pull.number))+
       ' · '+esc(({open:'待审核',merged:'已合并',closed:'已关闭'})[selected.pull.state])+' · '+esc(selected.pull.sha.slice(0,7))+
       (selected.pull.repo!==data.github?.fullName?' · 原仓库 '+esc(selected.pull.repo):'')+'</p>':'')+
+    (needsBaselineReview(data,selected)?'<p class="review-hint">请按当前设计核对 PR。原基线记录仍保留。'+
+      (designNames(data.taskBaselines?.[selected.id]?.changed)?'需核对 '+esc(designNames(data.taskBaselines[selected.id].changed))+'。':'')+'</p>':'')+
     '<details data-task-evidence><summary>交付证据</summary><div data-evidence-result role="status"></div></details>'+
     (canEdit(selected)&&data.github?.fullName?'<form data-bind-pull><label>GitHub PR 编号 <input name="pr" type="number" min="1" required value="'+(Number(selected.pull?.number)||'')+'"></label><button class="btn">关联或刷新 PR</button></form>':'')+
     (canPlan?'<div class="board-rank">'+(selectedIndex>0?'<button class="btn" data-board-rank="'+esc(tasks[selectedIndex-1].id)+'">上移</button>':'')+
@@ -66,9 +72,11 @@ export function boardHTML(data,s){
     '<form data-board-filter><input name="search" value="'+esc(s.search||'')+'" placeholder="搜索标题、编号或负责人"><select name="sprint" aria-label="迭代"><option value="">所有迭代</option>'+options([...new Set(tasks.map(t=>t.sprint).filter(Boolean))],s.sprint)+'</select>'+
     '<select name="milestone" aria-label="里程碑"><option value="">所有里程碑</option>'+options([...new Set(tasks.map(t=>t.milestone).filter(Boolean))],s.milestone)+'</select>'+
     '<select name="release" aria-label="发布"><option value="">所有发布</option>'+options([...new Set(tasks.map(t=>t.release).filter(Boolean))],s.release)+'</select><button class="btn">筛选</button></form>'+
-    '<div class="board-rank"><button class="btn" data-board-backlog aria-pressed="'+Boolean(s.backlog)+'">未排期工作</button>'+(s.backlog?'<span>'+matched.length+' 项未排期</span>':'')+'</div>'+
+    '<div class="board-rank"><button class="btn" data-board-backlog aria-pressed="'+Boolean(s.backlog)+'">未排期工作</button>'+(s.backlog?'<span>'+matched.length+' 项未排期</span>':'')+
+    (affected||s.affected?'<button class="btn" data-board-affected aria-pressed="'+Boolean(s.affected)+'">待核对基线 · '+affected+'</button>':'')+'</div>'+
     '<div class="board-metrics"><span>已完成 <strong>'+done.length+'/'+matched.length+'</strong></span><span>完成点数 <strong>'+done.reduce((n,t)=>n+t.estimate,0)+'</strong></span><span>平均周期 <strong>'+avg+'</strong></span><span>未读提及 <strong>'+inbox.length+'</strong></span></div>'+
     '<div class="board-columns">'+Object.entries(states).map(([key,label])=>'<section><h3>'+label+' <small>'+matched.filter(t=>t.status===key).length+'</small></h3>'+matched.filter(t=>t.status===key).map(card).join('')+'</section>').join('')+'</div>'+
+    (s.affected&&!matched.length?'<p>当前筛选下没有需要核对基线的工作项。</p>':'')+
     (selected?'<section class="board-detail"><h3>'+esc(selected.title||'添加工作项')+'</h3>'+fields+handoff+
       (selected.id?'<p>验收标准</p><ul>'+(selected.acceptance||[]).map(s=>'<li>'+esc(s)+'</li>').join('')+'</ul>'+
       '<ul>'+activity.filter(e=>e.task===selected.id&&e.text).slice(0,20).map(e=>'<li>'+esc(e.actor)+' · '+esc(e.text)+'</li>').join('')+'</ul>'+
@@ -124,6 +132,7 @@ export function bindBoard(root,data,s,{paint,save,error,signal,initialDeliveryJo
   root.querySelector('[data-board-comment]')?.addEventListener('submit',e=>{e.preventDefault();void write({task:s.selected,comment:e.target.comment.value});});
   root.querySelector('[data-board-read]')?.addEventListener('click',()=>void write({read:true}));
   root.querySelector('[data-board-backlog]').onclick=()=>{s.backlog=!s.backlog;if(s.backlog)s.sprint='';paint();};
+  root.querySelector('[data-board-affected]')?.addEventListener('click',()=>{s.affected=!s.affected;paint();});
   root.querySelector('[data-board-export]').onclick=()=>downloadText('weft-work-items.json',JSON.stringify({workItems:data.framework.tasks.map(({aiRun,issue,pull,createdAt,startedAt,completedAt,...t})=>t)},null,2),'application/json');
   root.querySelector('[data-board-csv]').onclick=()=>downloadText('weft-work-items.csv',exportWorkItemsCSV(data.framework.tasks),'text/csv');
   root.querySelector('[data-board-template]')?.addEventListener('click',()=>downloadText('weft-import-template.csv',
@@ -160,14 +169,13 @@ export function bindBoard(root,data,s,{paint,save,error,signal,initialDeliveryJo
       const e=await api(delivery+'?'+q);
       if(!evidence.isConnected)return;
       const checks={passed:'通过',failed:'失败',not_run:'未运行'};
-      const labels={requirements:'需求',framework:'功能',interfaces:'接口',architecture:'架构'};
-      result.innerHTML=(e.baseline?'<p>'+Object.entries(e.baseline.revs).map(([key,rev])=>labels[key]+' v'+Number(rev)).join(' · ')+
-        (e.baseline.current?' · 当前基线':' · 基线已变化，请重新核对')+'</p>':'<p>这条 PR 尚无基线记录。</p>')+
+      result.innerHTML=(e.baseline?.revs?'<p>原交付基线 · '+Object.entries(e.baseline.revs).map(([key,rev])=>designNames([key])+' v'+Number(rev)).join(' · ')+
+        (e.baseline.current?' · 与当前基线一致':e.baseline.state==='foreign'?' · 原仓库记录':' · 与当前基线不同')+'</p>':'<p>这条 PR 尚无基线记录。</p>')+
         (e.pull?.mergeCommit?'<p>合并提交 <code>'+esc(e.pull.mergeCommit.slice(0,12))+'</code></p>':'')+
         '<h5>Weft 隔离检查</h5>'+(e.checks.length?'<ul>'+e.checks.map(c=>'<li>'+esc(checks[c.status]||c.status)+' · '+
           (c.current?'当前 PR 提交':c.commit?'提交 '+esc(c.commit.slice(0,12)):'候选改动')+'</li>').join('')+'</ul>':'<p>暂无 Weft 检查记录。</p>')+
         '<h5>当前 PR 审核</h5>'+(e.reviews.length?'<ul>'+e.reviews.map(r=>'<li>AI '+esc(({pass:'通过',warn:'待核对',fail:'未通过'})[r.verdict]||r.verdict)+
-          ' · '+(r.human?'负责人已批准':'负责人尚未批准')+'</li>').join('')+'</ul>':'<p>暂无匹配当前 PR 提交的审核记录。</p>');
+          ' · '+(r.status==='merged'?'已合并':r.freshness!=='current'?esc(reviewWarnings[r.freshness]||'需重新审核'):r.human?'负责人已批准':'负责人尚未批准')+'</li>').join('')+'</ul>':'<p>暂无匹配当前 PR 提交的审核记录。</p>');
     }catch(e){result.textContent=e.message;delete evidence.dataset.loaded;}
   });
   root.querySelector('[data-bind-pull]')?.addEventListener('submit',async e=>{

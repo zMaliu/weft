@@ -20,6 +20,7 @@ import { meterFor, modelUsage, withModelScope, workspaceModelUsage } from './mod
 import { importIssues, previewIssueImport } from '../src/v2/issue-import.mjs';
 import { modelMeter } from '../src/ai/meter.mjs';
 import {setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
+import {pullBaseline,reviewBlock,reviewScope} from '../src/v2/delivery-review.mjs';
 import {checkBranch,runSnapshot,validCheckCommand} from '../src/v2/checks.mjs';
 import {projectChecks,writeCheckEvidence,checkLog,checkSummary} from '../src/v2/check-evidence.mjs';
 import {applyCandidate,assertCandidatePath} from '../src/v2/candidate.mjs';
@@ -403,8 +404,13 @@ function safeLogPath(path) {
 }
 
 function cacheOpenPull(doc,pr,details){
-  if(pr.state!=='open'||doc.github.pulls.some(row=>row.number===pr.number))return;
-  doc.github.pulls.unshift({number:pr.number,url:pr.url,state:pr.state,...details});
+  const index=doc.github.pulls.findIndex(row=>row.number===pr.number);
+  if(pr.state!=='open'){
+    if(index>=0)doc.github.pulls.splice(index,1);
+    return;
+  }
+  if(index>=0)Object.assign(doc.github.pulls[index],details);
+  else doc.github.pulls.unshift({number:pr.number,url:pr.url,state:pr.state,...details});
 }
 function appendReviewAudit(doc, req, review, action) {
   doc.reviewAudit = [...(doc.reviewAudit || []), { at: new Date().toISOString(), actor: req.actor?.login || '本地用户',
@@ -424,8 +430,9 @@ function unchangedHumanReview(review,approval) {
     : (review.human?.at||null)===humanAt;
 }
 
-function currentReviewBaseline(doc,review) {
-  return !review.baselineBound || (!doc.delivery?.stale && JSON.stringify(review.designRevs)===JSON.stringify(doc.delivery?.baseline?.revs||null));
+function assertCurrentReview(doc,review) {
+  const message=reviewBlock(doc,review);
+  if(message)throw httpError(409,message);
 }
 
 function projectPayloadFor(doc, access) {
@@ -701,7 +708,13 @@ function filterChecks(doc,filters){
 }
 async function mergeEvidence(doc,checks,review){
   const local=await projectChecks(AGENT_DIR,doc,{commit:checks.sha});
-  return {...assessMergeEvidence(checks,local,review),local};
+  const assessment=assessMergeEvidence(checks,local,review);
+  const staleTasks=review?.pr?doc.framework.tasks.filter(task=>task.pull?.number===review.pr&&pullBaseline(doc,task)?.state==='stale'):[];
+  const reasons=[...assessment.reasons];
+  if(staleTasks.length)reasons.push('关联工作项的原交付基线已变化，请说明如何核对新版要求（'+staleTasks.slice(0,5).map(task=>task.id).join('、')+(staleTasks.length>5?' 等':'')+'）');
+  const blocked=review&&reviewBlock(doc,review)||assessment.blocked;
+  if(blocked&&!reasons.includes(blocked))reasons.push(blocked);
+  return {...assessment,blocked,needsNote:reasons.length>0,reasons,local};
 }
 function assertMergeEvidence(evidence,note){
   if(evidence.blocked)throw httpError(409,evidence.blocked);
@@ -807,7 +820,8 @@ function agentServices(req,actor,importRepo){
     async guard(doc,args){
       if(!doc.github||!Number.isSafeInteger(args.pr)||args.pr<1)return null;
       const review=doc.reviews.find(r=>r.pr===args.pr);
-      if(!review||(args.reviewId&&review.id!==args.reviewId)||!currentReviewBaseline(doc,review))return null;
+      if(!review||(args.reviewId&&review.id!==args.reviewId))return null;
+      assertCurrentReview(doc,review);
       const pr=await getGithubPullRequest(doc.github.fullName,args.pr);
       if(pr.state!=='open'||pr.base!==doc.github.defaultBranch||!matchesReview(pr,review))return null;
       const checks=await getCommitChecks(doc.github.fullName,pr.headSha);
@@ -826,7 +840,7 @@ function agentServices(req,actor,importRepo){
         const review=doc.reviews.find(r=>r.id===guard.review);
         if(!review||doc.project.archived||doc.github?.fullName!==repo||review.status==='merged'||
           review.commit!==guard.head||review.baseCommit!==guard.base||doc.reviews.find(r=>r.pr===review.pr)?.id!==review.id||
-          !currentReviewBaseline(doc,review)||!unchangedHumanReview(review,pending))return false;
+          reviewBlock(doc,review)||!unchangedHumanReview(review,pending))return false;
         recordHumanReview(doc,req,review,false,note,'approval');
       });
     },
@@ -1190,11 +1204,9 @@ async function handleApi(req, res, url) {
       if(!row||current.project.archived||current.github?.fullName!==repo)throw httpError(409,'工作项或仓库已变化');
       if(permission.role!=='owner'&&!permission.editTasks.includes(row.module))throw httpError(403,'需要此工作项的编辑权限');
       if(row.pull&&(row.pull.repo!==repo||row.pull.number!==pr.number)&&permission.role!=='owner')throw httpError(403,'只有负责人可以替换已关联的 PR');
-      if(row.pull&&JSON.stringify(row.pull)!==JSON.stringify(task.pull))throw httpError(409,'PR 关联已更新，请刷新工作项');
+      if(JSON.stringify(row.pull)!==JSON.stringify(task.pull))throw httpError(409,'PR 关联已更新，请刷新工作项');
       setTaskPull(row,repo,pr,current.delivery?.baseline);
-      if(pr.state==='open'&&!current.github.pulls.some(item=>item.number===pr.number)){
-        current.github.pulls.unshift({number:pr.number,title:pr.title,user:pr.user,url:pr.url,state:pr.state,head:pr.head,base:pr.base});
-      }
+      cacheOpenPull(current,pr,{title:pr.title,user:pr.user,head:pr.head,base:pr.base,headSha:pr.headSha,baseSha:pr.baseSha});
     });
     return sendJson(res,200,projectPayloadFor(next,projectAccess(next,req)));
   }
@@ -2666,10 +2678,10 @@ async function handleApi(req, res, url) {
     if (!doc.github) throw httpError(409, '项目尚未关联仓库');
     const pr = await getGithubPullRequest(doc.github.fullName, number);
     const github=await getCommitChecks(doc.github.fullName, pr.headSha);
-    const review=doc.reviews.find(item=>item.pr===number&&matchesReview(pr,item));
     const {doc:current}=await requireProject(req,doc.project.id);
     if(current.github?.fullName!==doc.github.fullName)throw httpError(409,'项目仓库已变化');
-    const {local,...assessment}=await mergeEvidence(current,github,review);
+    const review=current.reviews.find(item=>item.pr===number);
+    const {local,...assessment}=await mergeEvidence(current,github,review&&matchesReview(pr,review)?review:null);
     return sendJson(res, 200, {...github,local:local.slice(0,20),prState:pr.state,branch:pr.head,assessment,
       checking:exclusiveJobs.has(current.project.id+':check')});
   }
@@ -2695,6 +2707,7 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     const doc = await requireV2Doc(body.project);
     if (!doc.github) throw httpError(400, '这个项目还没有关联 GitHub 仓库');
+    if(doc.delivery?.stale)throw httpError(409,'设计基线已过期，请重新确认后再审核');
     let base = body.base || doc.github.defaultBranch || 'main';
     let branch = body.branch || '';
     const prNumber = Number(body.pr) || 0;
@@ -2714,7 +2727,8 @@ async function handleApi(req, res, url) {
     const job = startJob('v2:review', async journal => {
       await journal.checkpoint('preparing',{branch,base,commit:prInfo?.headSha});
       const fresh = await requireV2Doc(doc.project.id);
-      if (fresh.github?.fullName !== doc.github.fullName) throw httpError(409, '项目仓库已更新');
+      if (fresh.project.archived||fresh.github?.fullName !== doc.github.fullName) throw httpError(409, '项目或仓库已更新');
+      if(fresh.delivery?.stale)throw httpError(409,'设计基线已过期，请重新确认后再审核');
       const branchVersions = prInfo ? null : await Promise.all([
         getGithubBranchSha(doc.github.fullName, base),
         getGithubBranchSha(doc.github.fullName, branch),
@@ -2724,29 +2738,25 @@ async function handleApi(req, res, url) {
         : await compareGithubBranches(doc.github.fullName, base, branch);
       if (prInfo) {
         const latest = await getGithubPullRequest(doc.github.fullName, prNumber);
-        if (latest.headSha !== prInfo.headSha || latest.baseSha !== prInfo.baseSha) throw httpError(409, 'PR 已更新，请重新审核');
+        if (latest.state!=='open'||latest.headSha !== prInfo.headSha || latest.baseSha !== prInfo.baseSha||latest.base!==prInfo.base) throw httpError(409, 'PR 已更新或关闭，请重新审核');
       }
       if (!compare.files.length) throw httpError(400, '当前没有可审核的代码差异');
       const {filenames,diff,partial}=reviewContext(compare.files,REVIEW_DIFF_LIMIT);
       if(!filenames.length)throw httpError(422,'这次变更没有可提供给 AI 的文本差异，请人工查看代码');
-      const repo=fresh.github.fullName;
-      const workItems=fresh.framework.tasks.filter(task=>prNumber&&(
-        (task.pull?.repo===repo&&task.pull.number===prNumber)||
-        (!task.pull&&task.aiRun?.pr===prNumber&&(!task.aiRun.repo||task.aiRun.repo===repo))))
-        .slice(0,12).map(({id,title,module,acceptance})=>({id,title,module,acceptance}));
+      const scope=reviewScope(fresh,prNumber);
       const res = await ai.reviewCode({
         repo: fresh.github.fullName,
         branch,
         base,
         diff,
-        framework: fresh.framework,
-        architecture: fresh.architecture,
-        requirements:fresh.clarify.summary,workItems,filenames,
+        framework: {modules:fresh.framework.modules,tech:fresh.framework.tech,interfaces:fresh.framework.interfaces,techConstraints:fresh.techConstraints},
+        architecture: {layers:fresh.architecture.layers,folders:fresh.architecture.folders,decisions:fresh.architecture.decisions},
+        requirements:fresh.clarify.summary,workItems:scope.workItems,filenames,
         signal:req.agentSignal,
       });
       if (prInfo) {
         const latest = await getGithubPullRequest(doc.github.fullName, prNumber);
-        if (latest.headSha !== prInfo.headSha || latest.baseSha !== prInfo.baseSha) throw httpError(409, 'PR 在 AI 审核期间已更新，请重新审核');
+        if (latest.state!=='open'||latest.headSha !== prInfo.headSha || latest.baseSha !== prInfo.baseSha||latest.base!==prInfo.base) throw httpError(409, 'PR 在 AI 审核期间已更新或关闭，请重新审核');
       } else {
         const latestVersions = await Promise.all([
           getGithubBranchSha(doc.github.fullName, base),
@@ -2764,11 +2774,13 @@ async function handleApi(req, res, url) {
         findings: (res.review.findings || []).slice(0, 20),
         stats: { files: prInfo?.changedFiles || compare.totalFiles || compare.files.length,
           additions: compare.files.reduce((n, f) => n + f.additions, 0), deletions: compare.files.reduce((n, f) => n + f.deletions, 0),
-          partial: partial || compare.files.length < (compare.totalFiles || prInfo?.changedFiles || compare.files.length) },
+          partial: partial || compare.files.length < (compare.totalFiles || prInfo?.changedFiles || compare.files.length),
+          ...(scope.omitted?{omittedWorkItems:scope.omitted}:{}) },
         commit: prInfo?.headSha || compare.commits.at(-1)?.sha || null,
         baseCommit: prInfo?.baseSha || null,
         baselineBound:!!fresh.baseline,
         designRevs:fresh.delivery?.baseline?.revs||null,
+        scopeHash:scope.hash,
         pr: prNumber,
         prUrl: prInfo ? prInfo.url : '',
         status: 'ai_review',
@@ -2778,7 +2790,9 @@ async function handleApi(req, res, url) {
       };
       await updateV2Project(doc.project.id, (current) => {
         req.agentSignal?.throwIfAborted();
-        if (current.github?.fullName !== doc.github.fullName || projectAccess(current, req).role !== 'owner') throw httpError(409, '项目权限或仓库已更新');
+        if (current.project.archived||current.github?.fullName !== doc.github.fullName || projectAccess(current, req).role !== 'owner') throw httpError(409, '项目权限或仓库已更新');
+        assertCurrentReview(current,review);
+        if(prInfo)cacheOpenPull(current,prInfo,{title:prInfo.title,user:prInfo.user,head:branch,base,headSha:prInfo.headSha,baseSha:prInfo.baseSha});
         current.reviews.unshift(review);
       });
       await journal.checkpoint('saved');
@@ -2792,6 +2806,7 @@ async function handleApi(req, res, url) {
     const doc = await requireV2Doc(body.project);
     const selected = doc.reviews.find((item) => item.id === body.review);
     if (!selected) throw httpError(404, '审核记录不存在');
+    assertCurrentReview(doc,selected);
     const note=safeText(body.note,2000).trim();
     let checks;
     if (selected.pr) {
@@ -2800,14 +2815,18 @@ async function handleApi(req, res, url) {
       if (pr.state !== 'open' || !matchesReview(pr,selected)) {
         throw httpError(409, 'PR 已更新，请先重新审核');
       }
-      if(body.approved)checks=await getCommitChecks(doc.github.fullName,pr.headSha);
+      if(body.approved){
+        checks=await getCommitChecks(doc.github.fullName,pr.headSha);
+        const latest=await getGithubPullRequest(doc.github.fullName,selected.pr);
+        if(latest.state!=='open'||!matchesReview(latest,selected))throw httpError(409,'PR 已更新，请先重新审核');
+      }
     }
     const next = await updateV2Project(doc.project.id, async (current) => {
       if (projectAccess(current, req).role !== 'owner') throw httpError(403, '只有项目负责人可以复核');
       if(current.project.archived||current.github?.fullName!==doc.github?.fullName)throw httpError(409,'项目或仓库已变化');
       const review = current.reviews.find((item) => item.id === body.review);
       if (!review) throw httpError(404, '审核记录不存在');
-      if(!currentReviewBaseline(current,review))throw httpError(409,'设计基线已更新，请按当前基线重新审核');
+      assertCurrentReview(current,review);
       if (review.pr && current.reviews.find((item) => item.pr === review.pr)?.id !== review.id) throw httpError(409, '请复核最新的审核结果');
       if (review.status === 'merged') throw httpError(409, 'PR 已合并');
       if(req.viaApproval&&(req.viaApproval.details.rev!==current.delivery?.rev||
@@ -2831,7 +2850,7 @@ async function handleApi(req, res, url) {
     if (!review) throw httpError(404, '审核记录不存在');
     if (!review.pr) throw httpError(400, '这条审核没有关联 PR');
     if (!review.human || !review.human.approved) throw httpError(409, '还没人工复核通过，不能合并');
-    if(!currentReviewBaseline(doc,review))throw httpError(409,'设计基线已更新，请按当前基线重新审核');
+    assertCurrentReview(doc,review);
     if (!doc.github) throw httpError(400, '没有关联仓库');
     if (doc.reviews.find((item) => item.pr === review.pr)?.id !== review.id) throw httpError(409, '请复核最新的审核结果');
     let pr = await getGithubPullRequest(doc.github.fullName, review.pr);
@@ -2840,30 +2859,30 @@ async function handleApi(req, res, url) {
     }
     if (pr.base !== doc.github.defaultBranch || (pr.state !== 'open' && !pr.merged)) throw httpError(409, '只支持合并目标为默认分支的打开 PR');
     const checks=pr.merged?null:await getCommitChecks(doc.github.fullName,pr.headSha);
-    if(checks)pr=await getGithubPullRequest(doc.github.fullName,review.pr);
-    if(!matchesReview(pr,review)||(!pr.merged&&pr.state!=='open'))throw httpError(409,'检查期间 PR 已变化，请重新审核');
-    const current = await requireV2Doc(doc.project.id);
-    const latest = current.reviews.find((item) => item.pr === review.pr);
-    if (projectAccess(current, req).role !== 'owner' || current.project.archived || current.github?.fullName !== doc.github.fullName ||
-      current.github.defaultBranch!==pr.base || latest?.id !== review.id || !latest.human?.approved || !currentReviewBaseline(current,latest)) {
-      throw httpError(409, '审核记录或项目权限已更新');
-    }
-    if(!pr.merged){
-      const evidence=await mergeEvidence(current,checks,latest);
-      if(exclusiveJobs.has(current.project.id+':check'))throw httpError(409,'Weft 隔离检查仍在运行，请等待完成');
-      assertMergeEvidence(evidence,latest.human.note);
-    }
-    req.agentSignal?.throwIfAborted();
-    const result = pr.merged ? { merged: true, sha: pr.mergeCommit } : await mergeGithubPullRequest(doc.github.fullName, review.pr, 'merge', review.commit);
-    if (!result.merged) throw httpError(409, result.message || 'GitHub 合并失败');
-    const next = await updateV2Project(doc.project.id, (current) => {
-      const merged = current.reviews.find((item) => item.id === review.id);
-      if (!merged) return false;
+    let result;
+    const next = await updateV2Project(doc.project.id, async (current) => {
+      const merged=current.reviews.find(item=>item.pr===review.pr);
+      if(projectAccess(current,req).role!=='owner'||current.project.archived||current.github?.fullName!==doc.github.fullName||
+        current.github.defaultBranch!==pr.base||merged?.id!==review.id||!merged.human?.approved||!matchesReview(pr,merged)){
+        throw httpError(409,'审核记录或项目权限已更新');
+      }
+      assertCurrentReview(current,merged);
+      if(!pr.merged){
+        const evidence=await mergeEvidence(current,checks,merged);
+        if(exclusiveJobs.has(current.project.id+':check'))throw httpError(409,'Weft 隔离检查仍在运行，请等待完成');
+        assertMergeEvidence(evidence,merged.human.note);
+      }
+      req.agentSignal?.throwIfAborted();
+      if(!pr.merged)pr=await getGithubPullRequest(doc.github.fullName,review.pr);
+      if(!matchesReview(pr,merged)||(!pr.merged&&pr.state!=='open'))throw httpError(409,'检查期间 PR 已变化，请重新审核');
+      if(!pr.merged&&exclusiveJobs.has(current.project.id+':check'))throw httpError(409,'Weft 隔离检查仍在运行，请等待完成');
+      req.agentSignal?.throwIfAborted();
+      result=pr.merged?{merged:true,sha:pr.mergeCommit}:await mergeGithubPullRequest(doc.github.fullName,review.pr,'merge',review.commit);
+      if(!result.merged)throw httpError(409,result.message||'GitHub 合并失败');
       merged.status = 'merged';
       merged.mergedAt = new Date().toISOString();
       merged.mergeCommit = result.sha;
       if (!current.reviewAudit?.some(item => item.review === merged.id && item.action === 'merged')) appendReviewAudit(current, req, merged, 'merged');
-      if(current.github?.fullName!==doc.github.fullName)return;
       current.github.pulls = current.github.pulls.filter((item) => item.number !== review.pr);
       for(const task of current.framework.tasks){
         if(task.pull?.repo===doc.github.fullName&&task.pull.number===review.pr)setTaskPull(task,doc.github.fullName,{...pr,merged:true,mergeCommit:result.sha});

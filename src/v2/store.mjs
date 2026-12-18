@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { backup, snapshot } from './history.mjs';
 import { planningFields, trackBoard,validateGraph } from './planning.mjs';
 import { deliveryContext, recordDelivery } from './delivery.mjs';
+import {baselineChanges,pullBaseline,reviewFreshness} from './delivery-review.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..', '..');
@@ -192,6 +193,7 @@ function normalizeDoc(raw) {
       commit: str(r.commit) || null,
       baseCommit: str(r.baseCommit) || null,
       ...(r.baselineBound?{baselineBound:true,designRevs:r.designRevs||null}:{}),
+      ...(/^[a-f0-9]{64}$/.test(r.scopeHash||'')?{scopeHash:r.scopeHash}:{}),
       pr: Number(r.pr) || 0,
       prUrl: str(r.prUrl),
       status: ['ai_review', 'human_review', 'approved', 'merged'].includes(r.status) ? r.status : 'ai_review',
@@ -356,6 +358,7 @@ function normalizeGithub(raw) {
       user: str(p.user),
       head: str(p.head),
       headSha: str(p.headSha),
+      baseSha: str(p.baseSha),
       base: str(p.base),
     })),
   };
@@ -391,6 +394,8 @@ function projectStats(doc) {
 
 export function projectPayload(doc) {
   return {
+    baselineChanges:baselineChanges(doc,doc.baseline?.revs),
+    taskBaselines:Object.fromEntries(doc.framework.tasks.filter(t=>t.pull).map(t=>[t.id,pullBaseline(doc,t)])),
     board:clone(doc.board||{activity:[],read:{}}),
     checks:clone(doc.checks||[]),
     baseline:clone(doc.baseline||null),
@@ -416,7 +421,7 @@ export function projectPayload(doc) {
       if (s) delete s.fileMap;
       return s;
     })(),
-    reviews: clone(doc.reviews),
+    reviews: clone(doc.reviews.map(review=>({...review,freshness:reviewFreshness(doc,review)}))),
     progress: clone(doc.progress),
     stats: projectStats(doc),
   };

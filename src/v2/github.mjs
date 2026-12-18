@@ -613,6 +613,7 @@ async function fetchPulls(fullName) {
     user: String((p.user && p.user.login) || ''),
     head: String((p.head && p.head.ref) || ''),
     headSha: String(p.head?.sha || ''),
+    baseSha: String(p.base?.sha || ''),
     base: String((p.base && p.base.ref) || ''),
   }));
 }
