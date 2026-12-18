@@ -16,6 +16,7 @@ let reviewCheck = 'success';
 let reviewHead = 'a'.repeat(40);
 let reviewBase = 'b'.repeat(40);
 let moveBaseDuringCheck = false;
+let includeAutomaticFixture = false;
 let reviewVerdict='needs_work';
 let mergedHead;
 const recoveryHead='e'.repeat(40);
@@ -56,6 +57,7 @@ const gh = createServer((req, res) => {
     return send(200, [
       { full_name: 'tester/demo', name: 'demo', owner: { login: 'tester' }, description: '演示仓库', private: false, fork: false, archived: false, language: 'JavaScript', default_branch: 'main', updated_at: '2026-01-02T00:00:00Z', html_url: 'https://github.com/tester/demo' },
       { full_name: 'tester/demo2', name: 'demo2', owner: { login: 'tester' }, description: '第二个仓库', private: false, fork: false, archived: false, language: 'TypeScript', default_branch: 'main', updated_at: '2026-01-01T00:00:00Z', html_url: 'https://github.com/tester/demo2' },
+      ...(includeAutomaticFixture?[{full_name:'tester/auto-fixture',name:'auto-fixture',owner:{login:'tester'},private:true,archived:false,default_branch:'main'}]:[]),
     ]);
   }
   if (req.url === '/user/repos' && req.method === 'POST') {
@@ -295,6 +297,27 @@ test('任务自动更新：同步创建 issue 任务，issue 关闭后任务完�
   const after = await get('/api/v2/project?id=' + id);
   assert.equal(after.body.framework.tasks[0].status, 'done');
   assert.equal(after.body.github.webhookId, 99);
+});
+
+test('仓库定时同步默认不会导入新仓库，显式开启后仍可自动导入',async()=>{
+  const {syncAll}=await import('../src/v2/sync.mjs');
+  const old=process.env.LOOM_GITHUB_AUTO_IMPORT;
+  includeAutomaticFixture=true;
+  delete process.env.LOOM_GITHUB_AUTO_IMPORT;
+  try{
+    const hasFixture=async()=> (await get('/api/v2/home')).body.projects.some(p=>p.name==='tester/auto-fixture');
+    const sync=await syncAll('timer');
+    assert.ok(sync.updated>0);
+    assert.equal(sync.imported,0);
+    assert.equal(await hasFixture(),false);
+    process.env.LOOM_GITHUB_AUTO_IMPORT='1';
+    const discovery=await syncAll('timer');
+    assert.equal(discovery.imported,1);
+    assert.equal(await hasFixture(),true);
+  }finally{
+    if(old===undefined)delete process.env.LOOM_GITHUB_AUTO_IMPORT;else process.env.LOOM_GITHUB_AUTO_IMPORT=old;
+    includeAutomaticFixture=false;
+  }
 });
 
 test('Webhook：ping 事件通过 HMAC 校验后正常忽略', async () => {

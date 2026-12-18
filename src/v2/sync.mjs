@@ -247,7 +247,7 @@ export async function ensureWebhookForDoc(doc) {
 
 async function autoImportOwnRepos(login) {
   if (!login) return 0;
-  if (process.env.LOOM_GITHUB_AUTO_IMPORT === '0') return 0;
+  if (process.env.LOOM_GITHUB_AUTO_IMPORT !== '1') return 0;
   const repos = await listUserRepos();
   const own = repos.filter((r) => r.owner.toLowerCase() === login.toLowerCase() && !r.archived);
   const docs = await listGithubProjectDocs();
