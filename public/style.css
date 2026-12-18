@@ -2112,6 +2112,14 @@ html[data-theme="dark"] .btn--primary:hover:not(:disabled) {
 .board-card .baseline-label { color:var(--coral); font-weight:600; }
 .baseline-notice { display:grid; gap:8px; justify-items:start; padding:12px 14px; border:1px solid var(--coral); border-radius:10px; font-size:13px; }
 .baseline-notice p { margin:0; }
+.agent-evidence > :is(p,ul) { margin:6px 0; }
+.agent-evidence .btn { margin:4px 6px 0 0; }
+.change-dialog pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
+.change-fields section { margin:12px 0; padding:10px 0; border-top:1px solid var(--line); }
+.change-fields h3 { margin:0 0 7px; font-size:14px; }
+.change-columns { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); gap:8px; }
+.change-columns > div { min-width:0; padding:10px; background:var(--paper); border-radius:8px; }
+.change-columns > div:last-child { background:var(--paper-2); }
 .board-editor { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:10px; align-items:end; }
 .board-editor :is(h3,.board-wide) { grid-column:1 / -1; }
 .board-editor label { display:grid; gap:4px; font-size:13px; }

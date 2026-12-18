@@ -1,5 +1,7 @@
 import {api,esc} from './lib.js';
-import {checkRecordHTML} from './checks.js';
+import {checkRecordHTML,checkStatus} from './checks.js';
+import {designNames} from './delivery-review.js';
+import {openChangeHistory} from './change-history.js';
 
 const base='/api/v2/agent';
 const live=['running','cancelling','waiting_user','waiting_approval','paused_budget','interrupted'];
@@ -8,12 +10,50 @@ const tools={update_requirements:'更新需求',update_framework:'更新功能�
 Object.assign(tools,{request_approval:'请求确认',apply_design_change:'同步修改相关产物',get_delivery_plan:'读取交付计划',update_delivery_plan:'更新交付计划'});
 const amount=value=>Number(value||0).toLocaleString();
 const labelOf=name=>tools[name]||name;
+const baselineLabel={requirements:'确认需求',framework:'确认功能设计',interfaces:'确认接口',architecture:'确认架构'};
 const typedDelete=approval=>['delete_project','delete_repo'].includes(approval?.kind);
 const targetOf=approval=>approval?.details?.fullName||approval?.details?.name||'';
 const canManageRun=(run,access)=>access.role==='owner'||Boolean(run?.actor&&(
   run.actor.id!=null||access.id!=null?run.actor.id!=null&&run.actor.id===access.id:
     run.actor.login?.toLowerCase()===(access.login||'本地用户').toLowerCase()
 ));
+function evidenceHTML(event,data,projectView){
+  const result=event.data;
+  if(!result.ok)return '';
+  const {review,pull,preview,beforeRev,changeRev,baselineState}=result.data||{};
+  const target=pull||preview||review;
+  const number=pull?.number||preview?.pr||review?.pr;
+  const labels=(result.artifacts||[]).flatMap(({name,rev})=>designNames([name])?[{name,rev}]:[]);
+  const labelsHTML=labels.map(({name,rev})=>'<li>'+esc(designNames([name]))+' · v'+Number(rev)+'</li>').join('');
+  if(labels.length)return '<article class="agent-evidence"><strong>'+esc(result.summary)+'</strong><ul>'+labelsHTML+'</ul>'+
+    (baselineState?.stale?'<p>这次设计变更需要重新确认基线，已有交付记录会保留。</p>':'')+
+    (projectView&&Number.isSafeInteger(beforeRev)&&Number.isSafeInteger(changeRev)&&beforeRev<changeRev?
+      '<button type="button" class="btn" data-agent-compare="'+Number(event.seq)+'">比较修改前后</button>':'')+'</article>';
+  if(!target)return '';
+  const pin=target.commit&&/^[a-f0-9]{40}$/.test(target.commit);
+  return '<article class="agent-evidence"><strong>'+esc(result.summary)+'</strong>'+
+    '<p>'+(number?'PR #'+Number(number):esc(preview?.branch||''))+(target.commit?' · <code>'+esc(target.commit.slice(0,12))+'</code>':'')+'</p>'+
+    (pull?'<p>'+esc(pull.branch)+(pull.base?' → '+esc(pull.base):'')+'</p>'+
+      '<p>'+(pull.check?'隔离检查'+esc(checkStatus(pull.check)):'检查尚未记录')+
+      (Number.isInteger(pull.check?.exitCode)?' · 退出码 '+pull.check.exitCode:'')+'</p>':
+      review?'<p>'+(review.verdict==='pass'?'AI 审核通过':'AI 建议返修')+(review.summary?' · '+esc(review.summary):'')+'</p>':'')+
+    (projectView&&pull?.taskId?'<button type="button" class="btn" data-evidence-task="'+esc(pull.taskId)+'">查看工作项</button>':'')+
+    (projectView&&(pull||review)&&data.project.step==='progress'?'<button type="button" class="btn" data-evidence-review="'+Number(number)+'">打开代码审核</button>':'')+
+    (projectView&&data.workspace?.enabled&&preview?'<button type="button" class="btn" data-evidence-preview="'+Number(event.seq)+'">打开 Web 运行</button>':'')+
+    (projectView&&data.workspace?.enabled&&pull&&pin?'<button type="button" class="btn" data-evidence-preview="'+Number(event.seq)+'">在 Web 运行中选中此提交</button>':'')+
+    '</article>';
+}
+
+function baselineApprovalHTML({details,summary}){
+  if(!details?.artifacts?.length)return '';
+  return (summary?'<p>'+esc(summary)+'</p>':'')+
+    '<ul>'+details.artifacts.map(({name,rev})=>'<li><strong>'+esc(designNames([name]))+' · v'+Number(rev)+'</strong> '+
+    esc(details.changes?.find(row=>row.artifact===name)?.summary||'')+'</li>').join('')+'</ul>'+
+    '<p>当前 '+Number(details.tasksCount||0)+' 个工作项</p>'+
+    (details.risks?.length?'<ul>'+details.risks.map(risk=>'<li>'+esc(risk)+'</li>').join('')+'</ul>':'')+
+    (details.nextSteps?'<p>'+esc(details.nextSteps)+'</p>':'')+
+    (Number.isSafeInteger(details.rev)?'<button type="button" class="btn" data-baseline-snapshot>查看待确认产物</button>':'');
+}
 function timelineEvent(e){
   if(e.type==='question.asked'){
     return '<article><strong>Weft 提问</strong>'+ (e.data.questions||[]).map(q=>'<p>'+esc(q.question)+'</p>').join('')+'</article>';
@@ -59,7 +99,8 @@ export function agentHTML(state,data){
       const check=(a.checks||[]).find(c=>c.id===e.data.checkId)||e.data.data.check;
       return checkRecordHTML(check,data.project.id,data.access.role==='owner');
     }
-    if(e.type==='tool.result')return '<div class="agent-tool">'+(e.data.ok?'✓ ':'! ')+esc(tools[e.data.name]||e.data.name)+' · '+esc(e.data.summary)+'</div>';
+    if(e.type==='tool.result')return evidenceHTML(e,data,!state.ideaId)||
+      '<div class="agent-tool">'+(e.data.ok?'✓ ':'! ')+esc(tools[e.data.name]||e.data.name)+' · '+esc(e.data.summary)+'</div>';
     if(e.type==='question.asked'&&question&&e.data.questionId===question.id)return '';
     return timelineEvent(e);
   }).join('');
@@ -68,6 +109,9 @@ export function agentHTML(state,data){
   const canReply=!!question&&canAct;
   const preview=run?.status==='running'&&state.preview?.runId===run.id?state.preview.text:'';
   const deleting=typedDelete(approval),target=targetOf(approval),guard=approval?.details?.guard;
+  const baseline=approval?.kind==='baseline'?approval.details?.artifacts:null;
+  const approveLabel=deleting?'确认删除':baseline?.length===1?baselineLabel[baseline[0].name]||'确认所列版本':
+    baseline?.length?'确认所列版本':'批准';
   return '<section class="desk-chat agent-chat"><header><div><span class="eyebrow">'+(state.ideaId?'想法验证':'项目执行台')+'</span><h2>Weft 智能体</h2></div><small>'+
     esc(labels[run?.status]||'准备就绪')+'</small></header>'+
     '<div class="agent-controls">'+(state.older?'<button class="btn btn--text" data-agent-older>加载更早消息</button>':'')+
@@ -89,14 +133,15 @@ export function agentHTML(state,data){
       (guard.checks?.length?'<details><summary>当前提交的 Weft 检查</summary>'+
         guard.checks.map(check=>checkRecordHTML(check,data.project.id,data.access.role==='owner')).join('')+'</details>':''):'')+
     (guard?.needsNote?'<p class="review-hint">'+esc(guard.reasons?.join('。')||'需要说明批准理由')+'。</p>':'')+
-    (deleting?'<p><strong>'+esc(target||'删除目标已失效，请拒绝后重新发起')+'</strong></p>'+
+    (approval.kind==='baseline'&&approval.details?.artifacts?.length?baselineApprovalHTML(approval):deleting?'<p><strong>'+esc(target||'删除目标已失效，请拒绝后重新发起')+'</strong></p>'+
       (approval.details?.effects?.length?'<ul>'+approval.details.effects.map(effect=>'<li>'+esc(effect)+'</li>').join('')+'</ul>':'')+
       '<p>删除无法在 Weft 撤销。</p>':'<details><summary>审批参数</summary><pre>'+esc(approval.details?.args||'')+'</pre></details>')+
     (data.access.role==='owner'?'<form data-agent-approval>'+
       (deleting?'<label>输入完整名称以确认删除<input name="note" autocomplete="off" spellcheck="false" maxlength="2000"></label>':
         '<textarea name="note" maxlength="2000" aria-label="审批理由" placeholder="审批理由"></textarea>')+
       '<div><button class="btn '+(deleting?'btn--danger':'btn--primary')+'" value="approved" '+(deleting||guard?.needsNote?'disabled':'')+'>'+
-      (deleting?'确认删除':'批准')+'</button> <button type="submit" class="btn" value="rejected">'+(deleting?'取消':'拒绝')+'</button></div></form>':'')+'</article>':'')+
+      approveLabel+'</button> <button type="submit" class="btn" value="rejected">'+(deleting?'取消':'拒绝')+'</button></div></form>':
+      '<p>等待负责人确认。</p>')+'</article>':'')+
     (question?'<article class="agent-pending"><strong>'+(canAct?'等你回答':'等待发起人或负责人回答')+'</strong>'+
     (data.access.role==='owner'&&run?.actor?.login&&data.access.login&&run.actor.login.toLowerCase()!==data.access.login.toLowerCase()?
       '<p>你可以代答。智能体会继续按 '+esc(run.actor.login)+' 的项目权限执行。</p>':'')+(canAct?'<form data-agent-answers>'+question.questions.map(q=>'<fieldset><legend>'+esc(q.question)+'</legend>'+
@@ -171,6 +216,23 @@ export function bindAgent(root,state,data,actions){
   root.querySelector('[data-agent-older]')?.addEventListener('click',()=>{state.tail=Math.min(500,(state.tail||100)+100);action(async()=>{});});
   root.querySelector('[data-agent-policy]')?.addEventListener('change',e=>action(()=>api('/api/v2/project/policy',{method:'PATCH',body:{project:data.project.id,mode:e.target.value}})));
   root.querySelectorAll('[data-agent-run]').forEach(b=>b.onclick=()=>action(()=>send('/runs/'+run.id+'/'+b.dataset.agentRun,{})));
+  root.querySelectorAll('[data-agent-compare]').forEach(button=>button.onclick=()=>{
+    const event=state.snapshot?.events?.find(e=>e.seq===Number(button.dataset.agentCompare));
+    const meta=event?.data?.data;
+    if(!meta)return;
+    openChangeHistory({project:data.project.id,rev:meta.changeRev,beforeRev:meta.beforeRev,
+      names:event.data.artifacts.map(row=>row.name),signal:actions.signal});
+  });
+  root.querySelectorAll('[data-evidence-task]').forEach(button=>button.onclick=()=>actions.openTask?.(button.dataset.evidenceTask));
+  root.querySelectorAll('[data-evidence-review]').forEach(button=>button.onclick=()=>actions.openReview?.(Number(button.dataset.evidenceReview)));
+  root.querySelectorAll('[data-evidence-preview]').forEach(button=>button.onclick=()=>{
+    const evidence=state.snapshot?.events?.find(e=>e.seq===Number(button.dataset.evidencePreview))?.data?.data;
+    if(evidence?.preview||evidence?.pull)actions.openPreview?.(evidence.preview||{...evidence.pull,pr:evidence.pull.number});
+  });
+  root.querySelector('[data-baseline-snapshot]')?.addEventListener('click',()=>{
+    const {rev,artifacts}=pending.approvals[0].details;
+    openChangeHistory({project:data.project.id,rev,names:artifacts.map(row=>row.name),signal:actions.signal});
+  });
   const approvalForm=root.querySelector('[data-agent-approval]');
   if(approvalForm){
     const approval=pending.approvals[0],deleting=typedDelete(approval),target=targetOf(approval);

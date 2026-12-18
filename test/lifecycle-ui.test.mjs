@@ -10,6 +10,7 @@ import {createProgressStep} from '../public/progress.js';
 import {issueImportHTML} from '../public/issue-import.js';
 import {modelUsageOverview} from '../public/model-usage.js';
 import {checkRecordHTML} from '../public/checks.js';
+import {changeComparisonHTML} from '../public/change-history.js';
 
 test('项目会话优先，仍提供手动进入阶段的入口', () => {
   const html = overviewHTML({ project: { step: 'framework' }, access: { role: 'owner' } }, { focus: 'architecture' });
@@ -160,6 +161,47 @@ test('会话显示回答记录与删除影响，预览文本按纯文本处理',
   assert.match(owner,/owner\/repo[\s\S]*停止预览/);
   assert.match(owner,/value="approved" disabled>确认删除/);
   assert.doesNotMatch(view('member'),/data-agent-approval/);
+});
+
+test('会话列出已保存产物、具体交付证据与待确认的版本',()=>{
+  const snapshot={thread:{},run:{status:'waiting_approval'},events:[
+    {seq:4,type:'tool.result',data:{ok:true,name:'apply_design_change',summary:'已保存项目产物变更',
+      artifacts:[{name:'requirements',rev:2},{name:'tasks',rev:4}],data:{beforeRev:5,changeRev:6,baselineState:{stale:true}}}},
+    {seq:5,type:'tool.result',data:{ok:true,name:'implement_task',summary:'已创建待审核 PR',
+      data:{pull:{number:17,commit:'a'.repeat(40),branch:'<feature>',taskId:'T14',check:{status:'failed',exitCode:1}}}}},
+    {seq:6,type:'tool.result',data:{ok:true,name:'review_pr',summary:'已保存独立审核',
+      data:{review:{pr:17,commit:'a'.repeat(40),verdict:'needs_work',summary:'<补充检查>'}}}},
+    {seq:7,type:'tool.result',data:{ok:true,name:'start_preview',summary:'Web 预览已启动',
+      data:{preview:{pr:17,branch:'feature',commit:'a'.repeat(40)}}}},
+    {seq:8,type:'tool.result',data:{ok:true,name:'run_checks',checkId:'ck_aabbccdd',data:{check:{
+      id:'ck_aabbccdd',status:'failed',exitCode:1,pr:17,branch:'feature',commit:'a'.repeat(40)}}}},
+  ],pending:{approvals:[{kind:'baseline',summary:'确认修正后的接口',details:{tool:'request_baseline',rev:6,
+    artifacts:[{name:'interfaces',rev:2}],changes:[{artifact:'interfaces',summary:'v1 → v2'}],
+    risks:['<受影响的交付>'],tasksCount:4,nextSteps:'批准后仍有 1 项待确认'}}]}};
+  const view=role=>agentHTML({snapshot},{project:{step:'progress'},access:{role},workspace:{enabled:true}});
+  const html=view('owner');
+  assert.match(html,/需求 · v2[\s\S]*工作项 · v4[\s\S]*重新确认基线[\s\S]*data-agent-compare="4"/);
+  assert.match(html,/PR #17 · <code>aaaaaaaaaaaa<\/code>[\s\S]*&lt;feature&gt;[\s\S]*隔离检查未通过 · 退出码 1/);
+  assert.match(html,/data-evidence-task="T14"[\s\S]*data-evidence-review="17"[\s\S]*data-evidence-preview="5"/);
+  assert.match(html,/AI 建议返修 · &lt;补充检查&gt;/);
+  assert.match(html,/Web 预览已启动[\s\S]*data-evidence-preview="7"/);
+  assert.equal(html.match(/class="check-record"/g).length,1);
+  assert.match(html,/确认修正后的接口[\s\S]*接口 · v2[\s\S]*v1 → v2[\s\S]*当前 4 个工作项[\s\S]*&lt;受影响的交付&gt;[\s\S]*data-baseline-snapshot/);
+  assert.match(html,/value="approved"[^>]*>确认接口/);
+  assert.doesNotMatch(view('member'),/data-agent-approval/);
+});
+
+test('版本比较局限于所选产物并按字段展开，保留未填写与 HTML 转义',()=>{
+  const before={requirements:{goal:'仅浏览',users:'开发者'},tasks:[{id:'T1',title:'验收',pull:{number:6}}]};
+  const after={requirements:{goal:'<新增功能>',users:'开发者'},tasks:[{id:'T1',title:'验收',acceptance:['核对页面'],pull:{number:17}}]};
+  const html=changeComparisonHTML(before,after,['requirements','tasks']);
+  assert.match(html,/2 处字段变化[\s\S]*项目目标[\s\S]*修改前[\s\S]*仅浏览[\s\S]*修改后[\s\S]*&lt;新增功能&gt;[\s\S]*T1 · 验收标准[\s\S]*未填写[\s\S]*核对页面/);
+  assert.doesNotMatch(html,/开发者|<新增功能>|number/);
+  assert.doesNotMatch(changeComparisonHTML(before,after,['requirements']),/T1/);
+  const single=changeComparisonHTML({},after,['requirements'],false);
+  assert.match(single,/目标用户[\s\S]*开发者/);
+  assert.match(single,/项目目标[\s\S]*&lt;新增功能&gt;/);
+  assert.doesNotMatch(single,/修改前|修改后/);
 });
 
 test('Issue 列表限制重复选择，用量报告区分未计价及已删除项目',()=>{

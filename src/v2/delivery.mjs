@@ -29,11 +29,25 @@ export function recordDelivery(next, previous, options = {}) {
     const status = next[stages[key]]?.status;
     const has=value=>Array.isArray(value)?value.some(has):value&&typeof value==='object'?Object.values(value).some(has):Boolean(value);
     const rev = old ? old.rev + Number(differs) : Number(has(projectValue(next)));
-    const confirmedRev = rev && status === 'confirmed' ? (old && previous?.[stages[key]]?.status === 'confirmed' && !options.confirm?.includes(key) ? old.confirmedRev : rev) : null;
+    const previousStatus=previous?.[stages[key]]?.status;
+    const selected=options.confirm?.includes(key);
+    const confirmedRev=!rev||!Object.hasOwn(stages,key)?null:options.explicitOnly
+      ? selected?rev:old?.confirmedRev??null
+      : status==='confirmed'?selected||!old||previousStatus!=='confirmed'?rev:old.confirmedRev
+      : status===previousStatus?old?.confirmedRev??null:null;
     versions[key] = { rev, confirmedRev, digest };
     if (differs || (old && old.confirmedRev !== confirmedRev)) changed.push(key);
   }
   const design = designKeys;
+  if(options.explicitOnly){
+    const confirmed=key=>versions[key].rev>0&&versions[key].rev===versions[key].confirmedRev;
+    next.clarify.status=confirmed('requirements')?'confirmed':next.clarify.summary?'ready':'asking';
+    next.framework.status=confirmed('framework')?'confirmed':next.framework.modules.length||next.framework.tech.length?'draft':'empty';
+    next.architecture.status=confirmed('interfaces')&&confirmed('architecture')?'confirmed':
+      next.architecture.layers.length||next.architecture.folders.length||next.architecture.decisions.length||next.framework.interfaces.length?'draft':'empty';
+    next.project.step=next.clarify.status!=='confirmed'?'clarify':next.framework.status!=='confirmed'?'framework':
+      next.architecture.status!=='confirmed'?'architecture':'progress';
+  }
   const ready = Boolean(hasRequirements(next.clarify.summary) && (next.framework.modules.length || next.framework.tech.length || next.techConstraints) && next.framework.interfaces.length &&
     (next.architecture.layers.length || next.architecture.folders.length || next.architecture.decisions.length) &&
     design.every(key => versions[key].rev > 0 && versions[key].rev === versions[key].confirmedRev));

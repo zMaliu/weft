@@ -946,7 +946,10 @@ function agentServices(req,actor,importRepo){
       if(name==='create_repo')body.private=args.private!==false;
       const result=await invoke(p+route[0],route[1]||'POST',body,route[2]||'');
       // Preview capabilities and generated file maps never enter prompts/events.
-      if(name.endsWith('_preview'))return {running:Boolean(result.preview?.running),branch:result.preview?.branch};
+      if(name.endsWith('_preview')){
+        const preview=result.preview||result;
+        return {running:Boolean(preview.running),branch:preview.branch,pr:preview.pr,commit:preview.commit};
+      }
       if(name==='delete_repo')return {deleted:result.deleted,fullName:result.repository};
       return result;
     },
@@ -1218,7 +1221,7 @@ async function handleApi(req, res, url) {
     if(method==='GET')return sendJson(res,200,artifact(doc,artifactMatch[1]));
     const next=await updateV2Project(doc.project.id,current=>{
       if(current.project.archived)throw httpError(409,'归档项目只读');
-      patchArtifact(current,artifactMatch[1],body,projectAccess(current,req));
+      return patchArtifact(current,artifactMatch[1],body,projectAccess(current,req));
     });
     return sendJson(res,200,{ok:true,...artifact(next,artifactMatch[1])});
   }

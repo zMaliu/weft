@@ -1,4 +1,4 @@
-import {ARTIFACTS} from '../src/v2/delivery.mjs';
+import {ARTIFACTS,designKeys} from '../src/v2/delivery.mjs';
 import {v2Error,retainModuleGrants} from '../src/v2/store.mjs';
 import {updateBoard,validateGraph} from '../src/v2/planning.mjs';
 import {applyEdits} from './project-agent.mjs';
@@ -37,7 +37,7 @@ export function restore(doc,snapshot) {
   doc.progress.decisions.push({at:new Date().toISOString(),text:'恢复设计草稿至版本 '+snapshot.rev+'，保留当前任务执行记录'});
 }
 
-export function patchArtifact(doc,key,body,access){
+function editArtifact(doc,key,body,access){
   const state=artifact(doc,key);
   if(body.expectedRev!==state.rev) throw v2Error(409,'版本已变化，请重新加载', {currentRev:state.rev,value:state.value});
   const v=body.value;
@@ -62,7 +62,7 @@ export function patchArtifact(doc,key,body,access){
     updateBoard(doc,{items:v.tasks},access);
     return;
   }
-  const edits=key==='requirements'?{summary:v}:['scenarios','interfaces'].includes(key)?{[key]:v.items||v}:v;
+  const edits=key==='requirements'?{summary:v}:['scenarios','interfaces'].includes(key)?{[key]:v.items||v}:{...v};
   const allowed={requirements:['summary'],framework:['modules','tech','techConstraints'],architecture:['layers','folders','decisions'],tasks:['tasks'],interfaces:['interfaces'],scenarios:['scenarios']};
   if(Object.keys(edits).some(k=>!allowed[key].includes(k))) throw v2Error(422,'产物字段无效');
   if(key==='framework'&&edits.techConstraints!==undefined){
@@ -73,6 +73,15 @@ export function patchArtifact(doc,key,body,access){
     delete edits.techConstraints;
   }
   if(Object.keys(edits).length)applyEdits(doc,edits);
+}
+
+export function patchArtifact(doc,key,body,access){
+  const draft=structuredClone(doc);
+  editArtifact(draft,key,body,access);
+  if(!body.draftAction&&JSON.stringify(ARTIFACTS[key](draft))===JSON.stringify(ARTIFACTS[key](doc)))return false;
+  if(designKeys.includes(key))draft.confirmation={explicitOnly:true};
+  Object.assign(doc,draft);
+  return true;
 }
 
 export function patchDesignChange(doc,updates,access){
@@ -89,7 +98,7 @@ export function patchDesignChange(doc,updates,access){
   }
   // Stage the complete change before copying any updated artifacts into the project.
   const draft=structuredClone(doc);
-  for(const row of rows)patchArtifact(draft,row.artifact,row,access);
-  Object.assign(doc,draft);
-  return rows.map(row=>row.artifact);
+  const changed=rows.filter(row=>patchArtifact(draft,row.artifact,row,access)).map(row=>row.artifact);
+  if(changed.length)Object.assign(doc,draft);
+  return changed;
 }

@@ -31,7 +31,8 @@ test('PR 检查使用真实 PR ref，持续校验提交、检查日志权限与�
   const headSha=await revision('PR snapshot');
   git(remote,'update-ref','refs/pull/7/head',headSha);
   const newer=await revision('updated PR');
-  let shownHead=headSha,prState='open',mergeCalls=0,toolCalls=0;
+  let shownHead=headSha,prState='open',mergeCalls=0;
+  const requests=[];
   const mock=createServer(async(req,res)=>{
     const path=new URL(req.url,'http://127.0.0.1').pathname;
     const reply=data=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(data));};
@@ -43,8 +44,9 @@ test('PR 检查使用真实 PR ref，持续校验提交、检查日志权限与�
     if(path==='/chat/completions'){
       for await(const _ of req){ /* consume the model request */ }
       res.setHeader('Content-Type','text/event-stream');
-      const delta=toolCalls++===0?{tool_calls:[{index:0,id:'call_check',type:'function',function:{name:'run_checks',
-        arguments:JSON.stringify({branch:'feature',command:'npm test',commit:baseSha})}}]}:{content:'已查看检查结果。'};
+      const next=requests.shift();
+      const delta=next?{tool_calls:[{index:0,id:'call_'+next.name,type:'function',function:{name:next.name,
+        arguments:JSON.stringify(next.args)}}]}:{content:'已查看检查结果。'};
       return res.end('data: '+JSON.stringify({choices:[{delta,finish_reason:delta.tool_calls?'tool_calls':'stop'}]})+'\n\ndata: [DONE]\n\n');
     }
     res.writeHead(404);res.end('{}');
@@ -201,12 +203,21 @@ if(a[0]==='run'){
   prState='closed';
   assert.match((await check({...target,commit:newer})).error.message,/PR 已更新或关闭/);
   const thread='/api/v2/agent/threads/t_'+id.slice(2);
-  assert.equal((await request(owner,thread+'/turns',{message:'对 feature 分支执行 npm test'})).status,202);
-  const snapshot=await until(async()=>{
-    const result=await request(owner,thread).then(r=>r.json());
-    return result.run?.status==='completed'?result:null;
-  });
-  const event=snapshot.events.find(e=>e.type==='tool.result'&&e.data.name==='run_checks');
+  async function runTool(name,args,message){
+    requests.push({name,args},null);
+    const response=await request(owner,thread+'/turns',{message});
+    assert.equal(response.status,202);
+    const {runId}=await response.json();
+    const snapshot=await until(async()=>{
+      const result=await request(owner,thread).then(r=>r.json());
+      return result.run?.id===runId&&result.run.status==='completed'?result:null;
+    });
+    const event=snapshot.events.find(e=>e.runId===runId&&e.type==='tool.result'&&e.data.name===name);
+    assert.ok(event);
+    assert.doesNotMatch(JSON.stringify(snapshot),new RegExp(fixtureToken));
+    return {snapshot,event};
+  }
+  const {snapshot,event}=await runTool('run_checks',{branch:'feature',command:'npm test',commit:baseSha},'对 feature 分支执行 npm test');
   assert.equal(event.data.data.check.status,'passed');
   assert.equal(event.data.data.check.commit,baseSha);
   assert.equal(event.data.data.check.outputTail,undefined);
@@ -214,7 +225,25 @@ if(a[0]==='run'){
   const agentCheck=snapshot.checks.find(c=>c.id===event.data.checkId);
   assert.equal(agentCheck.runId,snapshot.run.id);
   assert.equal(agentCheck.threadId,snapshot.thread.id);
-  assert.equal(agentCheck.callId,'call_check');
-  assert.equal((await readdir(join(AGENT_DIR,'checks'))).filter(n=>n.endsWith('.json')).length,3);
+  assert.equal(agentCheck.callId,'call_run_checks');
+  assert.match((await runTool('run_checks',{pr:7,branch:'feature',command:'npm test'},'检查 PR')).event.data.summary,/完整提交 SHA/);
+  assert.match((await runTool('run_checks',{...target,project:undefined},'检查之前的 PR')).event.data.summary,/PR 已更新或关闭/);
+  git(remote,'update-ref','refs/pull/7/head',headSha);
+  prState='open';shownHead=headSha;
+  const pinned=await runTool('run_checks',{pr:7,commit:headSha,command:'npm test'},'只检查选定的 PR 提交');
+  assert.equal(pinned.event.data.data.check.pr,7);
+  assert.equal(pinned.event.data.data.check.commit,headSha);
+  assert.equal(pinned.event.data.data.check.status,'failed');
+  assert.match(pinned.snapshot.checks.find(c=>c.id===pinned.event.data.checkId).outputTail,/PR snapshot/);
+  assert.equal((await readdir(join(AGENT_DIR,'checks'))).filter(n=>n.endsWith('.json')).length,4);
+  assert.match((await runTool('start_preview',{pr:7,commit:newer},'预览不匹配的 PR 提交')).event.data.summary,/PR 已更新或关闭/);
+  if(dockerEnabled){
+    process.env.LOOM_DOCKER_BIN=actualDocker;
+    const preview=await runTool('start_preview',{pr:7,commit:headSha},'预览选定提交');
+    assert.deepEqual(preview.event.data.data.preview,{branch:'feature',pr:7,commit:headSha});
+    assert.equal(await fetch(base+(await request(owner,previewPath+'?id='+id).then(r=>r.json())).preview.url).then(r=>r.text()),'PR snapshot');
+    assert.doesNotMatch(JSON.stringify(preview.event),/\/p\//);
+    await disposePreview();
+  }
   assert.equal(git(checkout,'for-each-ref','--format=%(refname)','refs/weft/checks'),'');
 });

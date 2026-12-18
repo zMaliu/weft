@@ -1,6 +1,6 @@
 import {esc} from './lib.js';
 
-const designLabels={requirements:'需求',framework:'功能设计',interfaces:'接口',architecture:'架构'};
+const designLabels={requirements:'需求',framework:'功能设计',interfaces:'接口',architecture:'架构',scenarios:'用户场景',tasks:'工作项',decisions:'决策记录'};
 export const designNames=keys=>(keys||[]).map(key=>designLabels[key]).filter(Boolean).join('、');
 export const reviewWarnings={
   draft:'设计基线已过期。请在智能体工作台确认后重新审核。',

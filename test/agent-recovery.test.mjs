@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {appendFile,readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {AGENT_DIR,createProject,readProject,updateProject} from '../src/v2/store.mjs';
-import {artifact} from '../server/artifacts.mjs';
+import {artifact,patchArtifact} from '../server/artifacts.mjs';
+import {getSnapshot} from '../src/v2/history.mjs';
 import {cancel,ensureThread,get,list,put,resume,snapshotThread,start} from '../server/agent/engine.mjs';
 import {append,events} from '../server/agent/storage.mjs';
 
@@ -153,6 +154,98 @@ test('智能体读取并更新项目交付计划，旧版本写入被拒绝',asy
   assert.ok(trail.some(e=>e.type==='tool.result'&&e.data.ok===false));
 });
 
+test('逐步确认锁定设计版本，分开确认接口与架构并保留负责人和审计记录',async()=>{
+  const keys=['requirements','framework','interfaces','architecture'];
+  const {thread,services,doc}=await fixture(async()=>queue.shift());
+  const id=doc.project.id,improper=['requirements','framework'];
+  let queue=[];
+  const proposer={...services,current:async()=>({...await services.current(),access:{role:'member'}})};
+  services.names=()=>['request_baseline'];
+  await updateProject(id,d=>{
+    d.policy={mode:'stepwise'};
+    d.clarify.summary={goal:'验证工作项协作'};
+  });
+  queue=[call('request_baseline',{artifacts:improper}),call('request_baseline',{artifacts:['requirements']}),reply('补充真实用户')];
+  await start(thread,{message:'请确认已有的设计'},services);
+  await wait(thread,'completed');
+  let trail=await events(thread.id);
+  assert.equal(trail.filter(e=>e.type==='approval.requested').length,0);
+  assert.match(trail.filter(e=>e.type==='tool.result')[0].data.summary,/每次只能确认一种/);
+  assert.match(trail.filter(e=>e.type==='tool.result')[1].data.summary,/目标用户/);
+
+  const save=await updateProject(id,d=>{
+    d.clarify.summary.users='开发团队';
+    d.framework.modules=[{id:'M1',name:'工作项',responsibility:'分派和查看任务'}];
+    d.framework.tech=[{name:'Node.js',why:'沿用现有技术栈'}];
+    d.framework.interfaces=[{id:'I1',module:'M1',name:'查看任务',method:'GET',path:'/tasks',request:'无',response:'任务列表'}];
+    d.architecture.layers=[{name:'服务',responsibility:'处理任务',folders:['src']}];
+    d.architecture.folders=[{path:'src',purpose:'服务实现'}];
+    d.architecture.decisions=[{question:'技术栈',choice:'Node.js',why:'复用标准库'}];
+  });
+  const begin=async key=>{
+    queue=[call('request_baseline',{artifacts:[key],summary:'核对后确认最新设计'}),reply('已处理确认请求')];
+    const run=await start(thread,{message:'请发起 '+key+' 的版本确认'},services);
+    const pending=await get('pending',(await wait(thread,'waiting_approval')).pending.id);
+    assert.deepEqual(pending.details.artifacts,[{name:key,rev:artifact(save,key).rev}]);
+    assert.ok(pending.details.risks.length);
+    return {run,pending};
+  };
+  for(const key of keys){
+    const {run,pending}=await begin(key);
+    if(key==='interfaces'){
+      await assert.rejects(resume(thread,run.id,{decision:'approved'},proposer,pending.id),{status:403});
+      await updateProject(id,d=>{d.framework.tasks.push({id:'T1',module:'M1',title:'测试接口'});});
+    }
+    await resume(thread,run.id,{decision:'approved'},services,pending.id);
+    await wait(thread,'completed');
+    const saved=await readProject(id);
+    assert.equal(artifact(saved,key).confirmed,true);
+    assert.deepEqual(saved.artifactVersions[key].confirmedBy,services.actor);
+    assert.equal(Boolean(saved.delivery.baseline),key==='architecture');
+    if(key==='interfaces'){
+      assert.equal(artifact(saved,'architecture').confirmed,false);
+      assert.equal(saved.project.step,'architecture');
+      await updateProject(id,d=>{d.framework.tasks[0].status='doing';});
+      assert.equal(artifact(await readProject(id),'interfaces').confirmed,true);
+    }
+    if(key==='architecture'){
+      assert.equal(saved.baseline.approvalId,pending.id);
+      assert.equal(saved.project.step,'progress');
+    }
+  }
+  const finished=await readProject(id);
+  queue=[call('request_baseline',{artifacts:['interfaces']}),reply('已确认，无需重复')];
+  await start(thread,{message:'是否还需要确认接口'},services);
+  await wait(thread,'completed');
+  assert.deepEqual((await readProject(id)).delivery,finished.delivery);
+  trail=await events(thread.id);
+  assert.equal(trail.filter(e=>e.type==='approval.requested').length,4);
+  assert.equal(trail.filter(e=>e.type==='baseline.updated').length,4);
+});
+
+test('基线审批挂起时若设计内容或确认状态变化，保留请求并拒绝执行',async()=>{
+  for(const change of ['content','confirmation']){
+    let step=0;
+    const {thread,services,doc}=await fixture(async()=>step++?reply('已拒绝'):call('request_baseline',{artifacts:['requirements']}));
+    services.names=()=>['request_baseline'];
+    const id=doc.project.id;
+    await updateProject(id,d=>{d.clarify.summary={goal:'管理待办',users:'项目成员'};});
+    const run=await start(thread,{message:'确认当前需求'},services);
+    const pending=(await wait(thread,'waiting_approval')).pending.id;
+    await updateProject(id,d=>{
+      if(change==='content')d.clarify.summary.goal='管理新版待办';
+      else d.confirmation={explicitOnly:true,confirm:['requirements'],by:{kind:'user',login:'another-owner'}};
+    });
+    const updated=await readProject(id);
+    await assert.rejects(resume(thread,run.id,{decision:'approved'},services,pending),{status:409});
+    assert.equal((await get('pending',pending)).status,'pending');
+    assert.deepEqual((await readProject(id)).delivery,updated.delivery);
+    await resume(thread,run.id,{decision:'rejected'},services,pending);
+    await wait(thread,'completed');
+    assert.equal((await events(thread.id)).filter(e=>e.type==='baseline.updated').length,0);
+  }
+});
+
 test('智能体批量同步需求、接口与验收任务，失败时保留原有设计',async()=>{
   let step=0,updates;
   const {thread,services,doc}=await fixture(async()=>[
@@ -195,6 +288,20 @@ test('智能体批量同步需求、接口与验收任务，失败时保留原�
   assert.equal(writes.length,3);
   assert.deepEqual([...new Set(writes.map(e=>e.data.changeRev))],[next.delivery.rev]);
   assert.equal(trail.filter(e=>e.type==='tool.result'&&e.data.ok===false).length,2);
+  const result=trail.find(e=>e.type==='tool.result'&&e.data.ok).data;
+  assert.deepEqual(result.artifacts.map(row=>row.name),['requirements','interfaces','tasks']);
+  assert.deepEqual(result.data,{beforeRev:before.delivery.rev,changeRev:next.delivery.rev,baselineState:{complete:false,stale:true}});
+  const previous=await getSnapshot(AGENT_DIR,next,result.data.beforeRev);
+  const current=await getSnapshot(AGENT_DIR,next,result.data.changeRev);
+  assert.equal(previous.values.requirements.goal,'提供公开注册');
+  assert.equal(current.values.requirements.goal,'仅限受邀成员注册');
+  assert.deepEqual(current.values.tasks[0].acceptance,['没有邀请码时返回 403']);
+  for(const key of ['framework','architecture'])assert.equal(artifact(next,key).confirmed,true);
+  const unchanged=await updateProject(doc.project.id,d=>patchArtifact(d,'framework',{
+    expectedRev:artifact(d,'framework').rev,value:{modules:[{id:'M1',name:'访问控制'}],techConstraints:''},
+  },{role:'owner'}));
+  assert.equal(unchanged.rev,next.rev);
+  assert.deepEqual(unchanged.delivery,next.delivery);
 });
 
 test('取消等待中的工具后，不执行同批次剩余修改',async()=>{

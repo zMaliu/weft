@@ -11,6 +11,7 @@ import {bindDeliveryJobs,deliveryStageLabel} from './delivery-jobs.js';
 import {agentHTML,agentView,bindAgent,connectAgent,paintAgentProgress} from './agent.js';
 import {boardHTML,bindBoard} from './board.js';
 import {overviewHTML} from './overview.js';
+import {openChangeHistory} from './change-history.js';
 
 function stepStatus(data, key) {
   if (!data) return '';
@@ -138,10 +139,10 @@ export async function mount(root, ctx) {
     startAgentConnection();
   }
 
-  function goBoard(affected=false) {
+  function goBoard(affected=false,task='') {
     if(destroyed||S.job)return;
     stopAgentConnection();
-    if(affected)S.boardState={selected:'',affected:true};
+    if(affected||task)S.boardState={selected:task,affected};
     S.board=true;S.overview=false;S.runtime=false;S.panel='';S.error=null;syncUrl();paint();
     root.querySelector('[data-board-open]')?.focus();
   }
@@ -149,9 +150,11 @@ export async function mount(root, ctx) {
   function goRuntime(target) {
     if (destroyed || S.job || S.runtimeState.busy) return;
     stopAgentConnection();
-    if(target?.pr){
+    if(target?.pr&&/^[a-f0-9]{40}$/.test(target.commit||'')){
       S.runtimeState.requested={number:target.pr,head:target.branch,headSha:target.commit};
       S.runtimeState.selection='pr:'+target.pr+':'+target.commit;
+    }else if(target?.branch){
+      S.runtimeState.selection='branch:'+target.branch;
     }
     S.board = false;
     S.runtime = true;
@@ -462,28 +465,26 @@ export async function mount(root, ctx) {
     }
     if (S.overview && !S.panel) {
       const overviewRoot = root.querySelector('#overview-root');
-      bindAgent(overviewRoot,S.agent,S.data,{view:chatView,signal:ctx.signal,refresh:async()=>connection?.refresh(),error:message=>showToast(message,'bad'),notify:showToast});
+      bindAgent(overviewRoot,S.agent,S.data,{view:chatView,signal:ctx.signal,refresh:async()=>connection?.refresh(),
+        error:message=>showToast(message,'bad'),notify:showToast,openTask:task=>goBoard(false,task),openPreview:goRuntime,
+        openReview:pr=>{
+          if(S.job||!allowedKeys().includes('progress'))return;
+          S.progressView='code';
+          goStep('progress');
+          const card=root.querySelector('.pr-card[data-pr="'+Number(pr)+'"]');
+          card?.querySelector('.pr-title')?.focus();
+          if(!card)showToast('该 PR 已不在开放审核列表中。');
+        }});
       overviewRoot.querySelector('[data-affected-work]')?.addEventListener('click',()=>goBoard(true));
       overviewRoot.querySelectorAll('[data-open-stage]').forEach(b=>b.onclick=()=>goStep(b.dataset.openStage));
       overviewRoot.querySelector('[data-team-review]')?.addEventListener('click',()=>{S.panel='team';paint();});
-      overviewRoot.querySelectorAll('[data-history-rev]').forEach(b=>b.onclick=async()=>{
-        try{
-          const rev=Number(b.dataset.historyRev);
-          const snapshot=await api('/api/v2/project/history?project='+encodeURIComponent(id)+'&rev='+rev);
-          const dialog=document.createElement('dialog');
-          const title=document.createElement('h2');title.textContent='设计快照 · '+rev;dialog.append(title);
-          const pre=document.createElement('pre');pre.textContent=JSON.stringify(snapshot.values,null,2);dialog.append(pre);
-          const close=document.createElement('button');close.textContent='关闭';close.className='btn';close.onclick=()=>dialog.close();dialog.append(close);
-          if(S.data.access.role==='owner'&&rev!==S.data.delivery?.rev&&!S.data.project.archived){
-            const restore=document.createElement('button');restore.textContent='恢复为新草稿';restore.className='btn';dialog.append(restore);
-            restore.onclick=async()=>{
-              if(!confirm('将恢复这份设计快照并重新进入确认流程。当前执行记录将保留。继续吗？'))return;
-              try{S.data=await api('/api/v2/project/history',{method:'POST',body:{project:id,rev,expectedRev:S.data.delivery.rev}});dialog.close();paint();}
-              catch(e){showToast(e.message,'bad');}
-            };
-          }
-          dialog.addEventListener('close',()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();
-        }catch(e){showToast(e.message,'bad');}
+      overviewRoot.querySelectorAll('[data-history-rev]').forEach(b=>b.onclick=()=>{
+        const rev=Number(b.dataset.historyRev),expectedRev=S.data.delivery?.rev;
+        const canRestore=S.data.access.role==='owner'&&rev!==expectedRev&&!S.data.project.archived;
+        openChangeHistory({project:id,rev,signal:ctx.signal,restore:canRestore?async()=>{
+          S.data=await api('/api/v2/project/history',{method:'POST',body:{project:id,rev,expectedRev},signal:ctx.signal});
+          paint();
+        }:undefined});
       });
       overviewRoot.querySelectorAll('[data-delivery-view]').forEach(button => {
         button.onclick = () => {
