@@ -1,4 +1,5 @@
 import {deepseekConfig,normalizeUsage} from '../../src/ai/client.mjs';
+import {meteredModel} from '../../src/ai/meter.mjs';
 
 export async function* decodeSSE(stream){
   let rest='',data=[];
@@ -16,9 +17,13 @@ export async function* decodeSSE(stream){
   if(rest.trim()||data.length)throw new Error('模型流提前关闭');
 }
 
-export async function agentModel({messages,tools,signal,delta}){
+export async function agentModel(options){
   const cfg=deepseekConfig();
   if(!cfg.configured)throw Object.assign(new Error('未配置 AI 模型'),{status:503});
+  return meteredModel(report=>streamModel(options,cfg,report),{signal:options.signal,source:'conversation'});
+}
+
+async function streamModel({messages,tools,signal,delta},cfg,report){
   const res=await fetch(cfg.base+'/chat/completions',{method:'POST',
     headers:{Authorization:'Bearer '+cfg.key,'Content-Type':'application/json'},
     signal:AbortSignal.any([signal,AbortSignal.timeout(180000)]),
@@ -28,7 +33,7 @@ export async function agentModel({messages,tools,signal,delta}){
   for await(const raw of decodeSSE(res.body)){
     if(raw==='[DONE]'){done=true;break;}
     const frame=JSON.parse(raw);
-    if(frame.usage)usage=normalizeUsage(frame.usage);
+    if(frame.usage){usage=normalizeUsage(frame.usage);report(usage);}
     const choice=frame.choices?.[0]; const d=choice?.delta||{};
     if(choice?.finish_reason)finish=choice.finish_reason;
     if(d.content){text+=d.content;delta?.(d.content);}

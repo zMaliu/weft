@@ -354,7 +354,7 @@ function addResult(messages,call,result){
 function launch(thread,run,messages,services,resume){
   const controller=new AbortController();
   active.set(run.id,controller);
-  void (async()=>{
+  const work=async()=>{
     const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(1200000)]);
     const event=(type,data,actor=modelActor)=>append(thread,run.id,type,actor,data);
     const ctx={thread,run,services,signal};
@@ -402,7 +402,7 @@ function launch(thread,run,messages,services,resume){
         const call=prior()?.tool_calls?.[run.callIndex];
         if(!call)throw v2Error(409,'缺少挂起工具的上下文');
         const {pending,decision,note,answers,skip}=resume;
-        if(pending.kind==='question')addResult(messages,call,{ok:true,data:{answers,skipped:skip}});
+        if(pending.kind==='question')addResult(messages,call,{ok:true,data:{answers,skipped:skip,via:resume.message?'message':undefined,message:resume.message||undefined}});
         else if(decision==='rejected'){
           addResult(messages,call,{ok:false,error:'APPROVAL_REJECTED',note});
           await event('tool.result',{callId:call.id,name:call.function.name,ok:false,summary:'负责人驳回了这项操作'});
@@ -423,6 +423,7 @@ function launch(thread,run,messages,services,resume){
         }
         if(!await processCalls(run.callIndex+1))return;
       }
+      if(resume?.message)messages.push({role:'user',content:resume.message});
       const segment={step:run.step,toolCalls:run.toolCalls,tokens:run.usage.totalTokens};
       while(true){
         signal.throwIfAborted();
@@ -433,7 +434,6 @@ function launch(thread,run,messages,services,resume){
         }
         const {doc}=await services.current(thread);
         if(doc.project?.archived||doc.archived)throw v2Error(409,'归档会话只读');
-        if(await services.charge?.(thread,0)===false)throw v2Error(429,'项目今日模型预算已用完');
         let characters=0;
         const result=await services.model({messages,tools:toolSpecs(services.names(thread)),signal,delta:chunk=>{
           characters+=chunk.length;
@@ -442,9 +442,7 @@ function launch(thread,run,messages,services,resume){
         }});
         signal.throwIfAborted();
         run.step++;
-        for(const k of ['promptTokens','completionTokens','totalTokens'])run.usage[k]+=Math.max(0,Number(result.usage?.[k])||0);
-        run.usage.calls++;
-        await services.charge?.(thread,result.usage?.totalTokens||0);
+        if(!services.accountForModels)recordUsage({...result.usage,calls:1});
         const message=result.message;
         if(message.tool_calls?.length>8||new Set(message.tool_calls?.map(c=>c.id)).size!==(message.tool_calls||[]).length)throw v2Error(422,'工具批次无效');
         message.content=message.content?safeText(message.content,16000):null;
@@ -462,6 +460,13 @@ function launch(thread,run,messages,services,resume){
         if(!await processCalls())return;
       }
     }catch(e){
+      if(!signal.aborted&&e.code==='MODEL_DAILY_LIMIT'){
+        run.status='paused_budget';run.stopReason='budget';
+        run.error={code:e.code,message:safeText(e.message,500)};
+        await checkpoint(run,messages);
+        await event('run.paused',{status:run.status,usage:run.usage,error:run.error});
+        return;
+      }
       if(signal.aborted&&!controller.signal.aborted){
         run.status='interrupted';run.stopReason='interrupted';
         await put('runs',run);
@@ -479,7 +484,12 @@ function launch(thread,run,messages,services,resume){
         await event('run.ended',{status:run.status,usage:run.usage,error:run.error});
       }
     }
-  })().catch(()=>{}).finally(()=>active.delete(run.id));
+  };
+  const recordUsage=usage=>{
+    for(const key of ['promptTokens','completionTokens','totalTokens','calls'])run.usage[key]+=Math.max(0,Number(usage[key])||0);
+  };
+  const execution=services.accountForModels?services.accountForModels(thread,work,recordUsage):work();
+  void execution.catch(()=>{}).finally(()=>active.delete(run.id));
 }
 
 export function start(thread,body,services){
@@ -536,9 +546,10 @@ function allowed(run,services,access){
 export function resume(thread,runId,body,services,pendingId){
   return serialize('run:'+thread.id,async()=>{
     const run=await get('runs',runId);
-    const {access}=await services.current(thread);
+    const {doc:liveDoc,access}=await services.current(thread);
     if(!run||run.threadId!==thread.id)throw v2Error(404,'运行不存在');
     allowed(run,services,access);
+    if(thread.archived||liveDoc.project?.archived||liveDoc.archived)throw v2Error(409,'归档会话只读');
     if(active.has(run.id)&&!['waiting_user','waiting_approval'].includes(run.status))throw v2Error(409,'运行正在处理，请重试');
     if(active.has(run.id))throw v2Error(409,'请求即将就绪，请重试');
     if(run.status==='running'||run.status==='interrupted'){
@@ -551,16 +562,19 @@ export function resume(thread,runId,body,services,pendingId){
       const pending=await get('pending',pendingId);
       if(!pending||pending.status!=='pending'||run.pending?.id!==pendingId||Date.parse(pending.expiresAt)<Date.now())throw v2Error(409,'请求已处理或过期');
       if(pending.kind==='question'){
+        const message=typeof body.message==='string'?body.message.trim():'';
+        if(message.length>20000)throw v2Error(422,'请输入 1 至 20000 个有效字符');
         if(body.skip&&!pending.allowSkip)throw v2Error(422,'此问题不能跳过');
+        if(message&&body.skip)throw v2Error(422,'请选择回答或跳过');
         const rows=Array.isArray(body.answers)?body.answers:[];
-        if(!body.skip&&(rows.length!==pending.questions.length||new Set(rows.map(x=>x?.id)).size!==rows.length))throw v2Error(422,'请回答全部问题');
-        const answers=body.skip?[]:rows.map(row=>{
+        if(!message&&!body.skip&&(rows.length!==pending.questions.length||new Set(rows.map(x=>x?.id)).size!==rows.length))throw v2Error(422,'请回答全部问题');
+        const answers=message||body.skip?[]:rows.map(row=>{
           const q=pending.questions.find(x=>x.id===row?.id),selected=Array.isArray(row?.selected)?row.selected:[],custom=safeText(row?.custom,2000).trim();
           if(!q||(!selected.length&&!custom)||(selected.some(a=>!q.options.some(o=>o.label===a)))||
             (!q.multiSelect&&selected.length>1)||(custom&&!q.allowCustom))throw v2Error(422,'回答格式无效');
           return {id:q.id,selected,custom};
         });
-        pending.status=body.skip?'skipped':'answered';resolution={pending,answers,skip:!!body.skip};
+        pending.status=body.skip?'skipped':'answered';resolution={pending,answers,skip:!!body.skip,message:safeText(message)};
       }else{
         if(access.role!=='owner')throw v2Error(403,'只允许负责人审批');
         if(!['approved','rejected'].includes(body.decision))throw v2Error(422,'请选择批准或拒绝');
@@ -581,11 +595,16 @@ export function resume(thread,runId,body,services,pendingId){
         pending.status=body.decision;resolution={pending,decision:body.decision,note};
       }
       pending.resolvedAt=now();pending.resolvedBy=services.actor;
+      if(resolution.message&&body.idempotencyKey)pending.decisionKey=safeText(body.idempotencyKey,100);
       await put('pending',pending);
+      if(resolution.message){
+        await append(thread,run.id,'user.message',services.actor,{text:resolution.message,mode:'send'});
+        await pointThread(thread,{lastMessagePreview:resolution.message.slice(0,100)});
+      }
       await append(thread,run.id,pending.kind==='question'?'question.answered':'approval.decided',services.actor,
-        {id:pending.id,status:pending.status,note:resolution.note,answers:resolution.answers});
+        {id:pending.id,status:pending.status,note:resolution.note,answers:resolution.answers,via:resolution.message?'message':undefined});
     }else if(run.status!=='paused_budget')throw v2Error(409,'运行当前不可继续');
-    run.status='running';run.pending=null;run.resumeCount=(run.resumeCount||0)+1;
+    run.status='running';run.error=null;run.pending=null;run.resumeCount=(run.resumeCount||0)+1;
     await checkpoint(run,messages);
     launch(thread,run,messages,services,resolution||{budget:true});
     return {run};

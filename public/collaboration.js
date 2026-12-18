@@ -1,20 +1,21 @@
 import {api,esc,fmtWhen,stepMeta,skeleton} from './lib.js';
+import {roadmapHTML} from './roadmap.js';
 
 const statuses={todo:'待办',doing:'进行中',blocked:'阻塞',done:'完成',planned:'待开始',active:'进行中'};
 const baseline={confirmed:'基线已确认',stale:'基线待重新确认',pending:'尚未确认基线'};
 const href=(project,params={})=>'#/p/'+encodeURIComponent(project.id)+(Object.keys(params).length?'?'+new URLSearchParams(params):'');
-const views={work:'待办',plans:'交付计划',mentions:'收件箱',projects:'项目进度'};
+const views={work:'待办',plans:'交付计划',roadmap:'路线图',mentions:'收件箱',projects:'项目进度'};
 const agentStatus={waiting_user:'有问题待回答',waiting_approval:'有操作待批准',paused_budget:'预算暂停',interrupted:'可继续中断的运行'};
 const n=value=>Number(value)||0;
 const empty=message=>'<p class="collab-empty">'+message+'</p>';
 const card=(link,title,project,details,badge='')=>'<div class="collab-row-main"><a href="'+esc(link)+'">'+esc(title)+'</a>'+
   '<p>'+esc(project)+' · '+esc(details)+'</p></div>'+badge;
 
-export function collaborationHTML(data,view,filter=''){
+export function collaborationHTML(data,view,filter='',offset=0){
   const {totals,counts,personal}=data;
   const keys=Object.keys(views);
   const selected=keys.includes(view)?view:'work';
-  const all=data[selected];
+  const all=data[selected==='roadmap'?'plans':selected];
   const rows=all.filter(row=>(!filter||(row.project?.id||row.id)===filter));
   const attention=(data.agent||[]).filter(row=>!filter||row.project.id===filter);
   const report=[
@@ -47,18 +48,24 @@ export function collaborationHTML(data,view,filter=''){
     '<div data-collab-error role="alert"></div>'+
     (selected==='mentions'&&attention.length?'<h3>智能体等待处理</h3><ul class="collab-list">'+attention.map(row=>'<li>'+
       card(href(row.project),agentStatus[row.status]||'待处理',row.project.name,fmtWhen(row.at))+'</li>').join('')+'</ul><h3>消息与分工</h3>':'')+
-    (rows.length?'<ul class="collab-list">'+lists[selected]()+'</ul>':empty({work:'暂无未完成的待办。',plans:'还没有交付计划。可在项目看板中添加。',mentions:personal?'还没有分工或提及提醒。':'启用成员账号后，这里会显示分工和提及提醒。',projects:'还没有可见项目。'}[selected]))+
-    (counts[selected]>all.length?'<p class="collab-empty">仅显示前 '+all.length+' 条。可进入项目查看全部记录。</p>':'')+'</section></section>';
+    (selected==='roadmap'?roadmapHTML(rows,data.day,offset):rows.length?'<ul class="collab-list">'+lists[selected]()+'</ul>':empty({work:'暂无未完成的待办。',plans:'还没有交付计划。可在项目看板中添加。',mentions:personal?'还没有分工或提及提醒。':'启用成员账号后，这里会显示分工和提及提醒。',projects:'还没有可见项目。'}[selected]))+
+    (counts[selected==='roadmap'?'plans':selected]>all.length?'<p class="collab-empty">仅显示前 '+all.length+' 条。可进入项目查看全部记录。</p>':'')+'</section></section>';
 }
 
 export async function mountCollaboration(root,ctx){
   const path='/api/v2/workspace/collaboration';
   root.innerHTML='<div class="view-loading">'+skeleton(3)+'</div>';
-  let view=ctx.params.get('view')||'work',filter='',data;
+  let view=ctx.params.get('view')||'work',filter='',data,offset=0;
   const error=message=>{const target=root.querySelector('[data-collab-error]');if(target)target.textContent=message;};
   function paint(){
     if(ctx.signal.aborted)return;
-    root.innerHTML=collaborationHTML(data,view,filter);
+    root.innerHTML=collaborationHTML(data,view,filter,offset);
+    root.querySelectorAll('[data-roadmap-offset]').forEach(button=>button.onclick=()=>{
+      const shift=Number(button.dataset.roadmapOffset);
+      offset=shift?Math.max(-40,Math.min(40,offset+shift)):0;
+      paint();
+      root.querySelector('[data-roadmap-offset="'+shift+'"]')?.focus();
+    });
     root.querySelectorAll('[data-collab-view]').forEach(button=>button.onclick=()=>{
       view=button.dataset.collabView;
       history.replaceState(null,'','#/collaboration?view='+view);

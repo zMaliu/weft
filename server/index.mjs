@@ -16,6 +16,8 @@ import {updateBoard} from '../src/v2/planning.mjs';
 import {collaborationOverview,readMentionsThrough} from '../src/v2/collaboration.mjs';
 import {searchKinds,searchWorkspace} from '../src/v2/search.mjs';
 import {reviewContext} from '../src/v2/review-context.mjs';
+import { meterFor, modelUsage, withModelScope } from './model-usage.mjs';
+import { modelMeter } from '../src/ai/meter.mjs';
 import {setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
 import {checkBranch,runSnapshot} from '../src/v2/checks.mjs';
 import {assessMergeEvidence} from '../src/v2/merge-evidence.mjs';
@@ -777,18 +779,7 @@ async function handleAgent(req,res,url,importRepo){
     names:thread=>thread.kind==='idea'?['get_project_state','get_idea','update_plan','ask_user','request_approval','evaluate_idea','transfer_idea_to_project']:
       agent.toolNames.filter(name=>!['get_idea','evaluate_idea','transfer_idea_to_project'].includes(name)&&
         (!['list_github_repos','import_repo','create_repo','link_repo'].includes(name)||!githubOAuthRequired()||req.workspaceAdmin)),
-    async charge(thread,n){
-      if(thread.kind!=='project')return true;
-      const doc=await requireV2Doc(thread.projectId);
-      const day=new Date().toISOString().slice(0,10);
-      const limit=Math.max(8000,Number(process.env.LOOM_AGENT_DAILY_TOKENS)||300000);
-      if(n<=0)return doc.usage?.day!==day||doc.usage.tokens<limit;
-      await updateV2Project(thread.projectId,value=>{
-        const tokens=value.usage?.day===day?value.usage.tokens:0;
-        value.usage={day,tokens:tokens+Math.max(0,n),limit};
-      });
-      return true;
-    },
+    accountForModels:(thread,work,onUsage)=>withModelScope(thread.kind==='idea'?thread.ideaId:thread.projectId,work,onUsage),
     async guard(doc,args){
       if(!doc.github||!Number.isSafeInteger(args.pr)||args.pr<1)return null;
       const review=doc.reviews.find(r=>r.pr===args.pr);
@@ -964,6 +955,7 @@ async function handleAgent(req,res,url,importRepo){
       const after=q.has('eventsAfter')?Math.max(0,Number(q.get('eventsAfter'))||0):undefined;
       const tail=Math.min(500,Math.max(0,Number(q.get(after===undefined?'eventsTail':'eventsLimit')??200)||0));
       return sendJson(res,200,{...await agent.snapshotThread(thread,{after,tail}),
+        modelUsage:await modelUsage(thread.kind==='idea'?thread.ideaId:thread.projectId).catch(()=>null),
         ...(thread.kind==='project'?{project:projectPayloadFor(doc,access),stage:doc.project.step,policy:agent.policyOf(doc),checks:filterChecks(doc,{})}:{idea:doc})});
     }
     if(method==='PATCH'&&!action){
@@ -978,7 +970,24 @@ async function handleAgent(req,res,url,importRepo){
       return sendJson(res,200,{thread});
     }
     if(method==='POST'&&action==='turns'){
-      const run=await agent.start(thread,await readBody(req),services);
+      const body=await readBody(req);
+      const runId=thread.activeRunId;
+      const prior=runId?await agent.get('runs',runId):null;
+      if(body.questionId){
+        const question=await agent.get('pending',body.questionId);
+        if(question?.kind!=='question'||question.threadId!==thread.id)throw httpError(404,'问题不存在');
+        if(question.decisionKey&&question.decisionKey===body.idempotencyKey&&question.resolvedBy?.login===actor.login){
+          return sendJson(res,202,{ok:true,runId:question.runId,threadId:thread.id,resumed:true,idempotent:true});
+        }
+        if(question.id!==prior?.pending?.id||prior.status!=='waiting_user')throw httpError(409,'该问题已处理，请刷新会话');
+      }
+      if(prior?.status==='waiting_user'&&prior.pending&&typeof body.message==='string'&&body.message.trim()&&
+        (body.questionId||!(body.idempotencyKey&&body.idempotencyKey===prior.clientKey))){
+        const {run}=await agent.resume(thread,runId,{message:body.message,idempotencyKey:body.idempotencyKey},services,prior.pending.id);
+        return sendJson(res,202,{ok:true,runId:run.id,threadId:thread.id,resumed:true});
+      }
+      if(body.questionId)throw httpError(422,'请输入回答后发送');
+      const run=await agent.start(thread,body,services);
       return sendJson(res,202,{ok:true,runId:run.id,threadId:thread.id,accepted:true});
     }
   }else if(kind==='runs'){
@@ -1450,6 +1459,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { github });
   }
   if(path==='/api/v2/settings/backup'&&method==='GET')return sendJson(res,200,backupStatus());
+  if(path==='/api/v2/settings/model-usage'&&method==='GET')return sendJson(res,200,await modelUsage('workspace'));
 
   if (path === '/api/v2/settings/github' && method === 'POST') {
     const body = await readBody(req);
@@ -3031,7 +3041,16 @@ const server = createServer(async (req, res) => {
     if (url.pathname === '/healthz') {
       return sendJson(res, 200, { ok: true, app: 'weft', version: VERSION, ai: { configured: aiConfigured() } });
     }
-    if (url.pathname.startsWith('/api/')) return await requestContext.run(req, () => handleApi(req, res, url));
+    if (url.pathname.startsWith('/api/')) {
+      const path=url.pathname;
+      const resolveScope=()=>{
+        const body=req.parsedBody;
+        if(/^\/api\/v2\/(project|clarify|framework|architecture|progress)\//.test(path)&&/^p_[a-f0-9]{8}$/.test(body?.project||''))return body.project;
+        if(/^\/api\/v2\/ideas\/(ask|analyze)$/.test(path)&&/^i_[a-f0-9]{8}$/.test(body?.idea||''))return body.idea;
+        return 'workspace';
+      };
+      return await requestContext.run(req,()=>modelMeter.run(meterFor(resolveScope),()=>handleApi(req,res,url)));
+    }
     return await serveStatic(req, res, url);
   } catch (err) {
     const status = Number(err && err.status) || 500;

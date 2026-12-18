@@ -43,22 +43,24 @@ test('每日备份可重复确认、跳过秘密与链接并限制历史保留',
   try{
     await mkdir(projects);
     await mkdir(join(agent,'events'),{recursive:true});
+    await mkdir(join(agent,'usage'),{recursive:true});
     await writeFile(join(projects,'p_fixture.json'),'{"project":{"id":"p_fixture"}}\n');
     await writeFile(join(agent,'events','t_fixture.jsonl'),'{"type":"assistant.message"}\n');
+    await writeFile(join(agent,'usage','p_fixture.json'),'{"days":{"2026-01-01":{"totalTokens":192}}}\n');
     await writeFile(join(src,'.env'),'FIXTURE_ONLY=1');
     await symlink(join(src,'.env'),join(projects,'link.json'));
     assert.equal(backupStatus().enabled,false);
     const locations=[['projects',projects],['agent',agent]];
     const first={locations,now:new Date('2026-01-01T00:00:00Z')};
-    assert.deepEqual(await createDataBackup(output,first),{date:'2026-01-01',createdAt:first.now.toISOString(),files:2});
+    assert.deepEqual(await createDataBackup(output,first),{date:'2026-01-01',createdAt:first.now.toISOString(),files:3});
     assert.equal((await createDataBackup(output,{...first,now:new Date('2026-01-01T17:00:00Z')})).createdAt,first.now.toISOString());
     const path=join(output,'weft-data-2026-01-01');
     assert.equal((await stat(path)).mode&0o777,0o700);
     const manifest=JSON.parse(await readFile(join(path,'manifest.json'),'utf8'));
-    assert.deepEqual(manifest.files.map(x=>x.path),['data/v2/agent/events/t_fixture.jsonl','data/v2/projects/p_fixture.json']);
+    assert.deepEqual(manifest.files.map(x=>x.path),['data/v2/agent/events/t_fixture.jsonl','data/v2/agent/usage/p_fixture.json','data/v2/projects/p_fixture.json']);
     const verified=spawnSync(process.execPath,[restore,path],{encoding:'utf8'});
     assert.equal(verified.status,0,verified.stderr);
-    assert.match(verified.stdout,/restored_files=2/);
+    assert.match(verified.stdout,/restored_files=3/);
     await writeFile(join(agent,'events','t_fixture.jsonl'),'fixture-not-valid-json\n');
     await createDataBackup(output,{locations,now:new Date('2026-01-02T00:00:00Z')});
     const unreadable=spawnSync(process.execPath,[restore,join(output,'weft-data-2026-01-02')],{encoding:'utf8'});

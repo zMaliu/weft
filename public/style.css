@@ -2076,6 +2076,9 @@ html[data-theme="dark"] .btn--primary:hover:not(:disabled) {
 
 /* Agent workspace and work board */
 .agent-controls { display:flex; align-items:center; gap:14px; flex-wrap:wrap; color:var(--muted); font-size:12px; }
+.model-usage { color:var(--muted); font-size:12px; }
+.model-usage summary { cursor:pointer; color:var(--ink-soft); }
+.model-usage p,.model-usage ul { margin:7px 0; }
 .agent-chat .agent-user { margin-left:clamp(0px,6%,38px); background:var(--paper-2); }
 .agent-chat .agent-answer { margin-right:clamp(0px,6%,38px); }
 .agent-chat .agent-tool { color:var(--muted); padding:5px 10px; font:12px var(--mono); }
@@ -2142,6 +2145,23 @@ html[data-theme="dark"] .btn--primary:hover:not(:disabled) {
 .collab-badge.is-warn { color:var(--ink); border:1px solid currentColor; }
 .collab-progress { display:flex; align-items:center; gap:8px; }
 .collab-progress progress { width:75px; accent-color:var(--teal); }
+.roadmap header,.roadmap-actions { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+.roadmap header { justify-content:space-between; margin:14px 0; }
+.roadmap h2,.roadmap p { margin:0; }
+.roadmap p,.roadmap-row small,.roadmap-date span { color:var(--muted); font-size:12px; }
+.roadmap-rows { padding:0; margin:0 0 14px; list-style:none; }
+.roadmap-row { padding:10px 0; display:grid; grid-template-columns:minmax(115px,1fr) minmax(130px,3fr); gap:12px; align-items:center; border-top:1px solid var(--line); overflow-wrap:anywhere; }
+.roadmap-row a { color:var(--ink); font-weight:650; }
+.roadmap small { display:block; }
+.roadmap-axis { color:var(--muted); font-size:11px; }
+.roadmap-axis div { display:flex; }
+.roadmap-axis div span { border-inline-start:1px solid var(--line); padding-inline-start:5px; }
+.roadmap-track { position:relative; height:13px; margin-top:5px; border-radius:5px; background:var(--paper-2); overflow:hidden; }
+.roadmap-today { position:absolute; height:100%; border-left:1px solid var(--muted); z-index:1; }
+.roadmap-bar { position:absolute; top:2px; height:9px; min-width:4px; border-radius:4px; background:var(--teal); }
+.roadmap-bar.late { background:#a75940; }
+.roadmap-bar.done { opacity:.58; }
+.roadmap details li { margin:7px 0; }
 .delivery-jobs-list { margin:10px 0; padding:0; list-style:none; }
 .delivery-jobs-list li { padding:9px 0; border-top:1px solid var(--line); overflow-wrap:anywhere; }
 .delivery-jobs-list :is(p,small) { color:var(--muted); margin:3px 0; }

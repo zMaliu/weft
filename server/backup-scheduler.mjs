@@ -16,7 +16,7 @@ const privateDir=async path=>{
   return info.isDirectory()&&!info.isSymbolicLink()&&(info.mode&0o077)===0;
 };
 const roots=()=>[['projects',V2_DIR],['ideas',IDEA_DIR],['agent',AGENT_DIR]];
-const agentLocations=new Set(['threads','runs','messages','pending','events','history','backups','jobs','checks','logs']);
+const agentLocations=new Set(['threads','runs','messages','pending','events','history','backups','jobs','checks','logs','usage']);
 
 async function inventory(locations){
   const files=[];

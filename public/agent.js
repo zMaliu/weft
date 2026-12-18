@@ -5,6 +5,22 @@ const live=['running','cancelling','waiting_user','waiting_approval','paused_bud
 const labels={running:'执行中',cancelling:'停止中',waiting_user:'等你回答',waiting_approval:'待负责人批准',paused_budget:'预算暂停',interrupted:'服务重启后可继续',completed:'已完成',failed:'运行失败',cancelled:'已停止'};
 const tools={update_requirements:'更新需求',update_framework:'更新功能设计',update_interfaces:'更新接口',update_architecture:'更新架构',update_tasks:'调整任务',implement_task:'实现任务',review_pr:'独立审核',run_checks:'运行检查',request_baseline:'确认基线',merge_pr:'合并 PR',delete_repo:'删除 GitHub 仓库',delete_project:'删除 Weft 项目',close_pr:'关闭 PR',scaffold_project:'生成框架'};
 Object.assign(tools,{apply_design_change:'同步修改相关产物',get_delivery_plan:'读取交付计划',update_delivery_plan:'更新交付计划'});
+const amount=value=>Number(value||0).toLocaleString();
+
+export function usageHTML(usage,label) {
+  if(!usage)return '';
+  const {day,limit,today,days}=usage;
+  const scope=esc(label);
+  const remaining=Math.max(0,Number(limit)-Number(today.totalTokens));
+  const labels={conversation:'会话',code:'代码生成',review:'独立审核',generation:'其他生成',previous:'旧版累计'};
+  const sources=Object.entries(labels).filter(([key])=>Object.hasOwn(today.sources||{},key));
+  return '<details class="model-usage"><summary>'+scope+'今日 '+amount(today.totalTokens)+' / '+amount(limit)+' Token</summary>'+
+    '<p>'+esc(day)+' UTC · 剩余 '+amount(remaining)+' · '+amount(today.calls)+' 次调用</p>'+
+    '<p>输入 '+amount(today.promptTokens)+' · 输出 '+amount(today.completionTokens)+
+    (today.unreportedCalls?' · '+amount(today.unreportedCalls)+' 次未收到用量':'')+'</p>'+
+    (sources.length?'<ul aria-label="今日用量明细">'+sources.map(([key,name])=>'<li>'+name+' · '+amount(today.sources[key].totalTokens)+' Token</li>').join('')+'</ul>':'')+
+    (days.length>1?'<ul aria-label="历史用量">'+days.slice(0,7).map(row=>'<li>'+esc(row.day)+' · '+amount(row.totalTokens)+' Token</li>').join('')+'</ul>':'')+'</details>';
+}
 
 export function agentHTML(state,data){
   const a=state.snapshot||{};
@@ -22,10 +38,12 @@ export function agentHTML(state,data){
   }).join('');
   const busy=live.includes(run?.status);
   const readonly=Boolean(data.project.archived||a.thread?.archived);
+  const canReply=!!question&&canAct;
   return '<section class="desk-chat agent-chat"><header><div><span class="eyebrow">'+(state.ideaId?'想法验证':'项目执行台')+'</span><h2>Weft 智能体</h2></div><small>'+
     esc(labels[run?.status]||'准备就绪')+'</small></header>'+
     '<div class="agent-controls">'+(state.older?'<button class="btn btn--text" data-agent-older>加载更早消息</button>':'')+
-    (run?.usage?'<span>'+Number(run.usage.totalTokens||0).toLocaleString()+' Tokens</span>':'')+
+    (run?.usage?'<span>本次运行 '+amount(run.usage.totalTokens)+' Token</span>':'')+
+    usageHTML(a.modelUsage,state.ideaId?'想法':'项目')+
     (data.access.role==='owner'&&!state.ideaId?'<label>执行策略 <select data-agent-policy><option value="auto" '+(a.policy?.mode!=='stepwise'?'selected':'')+'>自动推进</option><option value="stepwise" '+(a.policy?.mode==='stepwise'?'selected':'')+'>逐步审批</option></select></label>':'')+'</div>'+
     '<div class="desk-feed" aria-live="polite">'+(items||(state.ideaId?
       '<h3>这个想法值得做吗？</h3><p>可以一起核对目标用户、风险、范围和成功标准。</p><button data-agent-prompt>帮我验证这个想法，先问清关键问题</button>':
@@ -42,10 +60,10 @@ export function agentHTML(state,data){
       (q.allowCustom?'<input name="'+esc(q.id)+'-custom" maxlength="2000" placeholder="补充回答">':'')+'</fieldset>').join('')+
       '<div><button class="btn btn--primary" value="answer">提交答案</button> '+(question.allowSkip?'<button class="btn" value="skip">跳过</button>':'')+'</div></form>':
       question.questions.map(q=>'<p>'+esc(q.question)+'</p>').join(''))+'</article>':'')+'</div>'+
-    '<form data-agent-send><textarea name="message" maxlength="20000" rows="3" aria-label="项目消息" placeholder="描述你要做的事，或让智能体同步改动相关产物。">'+esc(state.draft||'')+'</textarea>'+
-    '<footer><label class="agent-mode">本次 <select name="action"><option value="execute">执行</option><option value="discuss" '+(state.discuss?'selected':'')+'>只讨论</option></select></label><small data-agent-count>'+String((state.draft||'').length)+'/20000</small>'+
+    '<form data-agent-send><textarea name="message" maxlength="20000" rows="3" aria-label="项目消息" placeholder="'+(canReply?'直接在这里回答，继续当前运行。':'描述你要做的事，或让智能体同步改动相关产物。')+'">'+esc(state.draft||'')+'</textarea>'+
+    '<footer><label class="agent-mode">本次 <select name="action" '+(canReply?'disabled':'')+'><option value="execute">执行</option><option value="discuss" '+(state.discuss?'selected':'')+'>只讨论</option></select></label><small data-agent-count>'+String((state.draft||'').length)+'/20000</small>'+
     (busy&&canAct?(['paused_budget','interrupted'].includes(run.status)?'<button type="button" class="btn" data-agent-run="continue">继续</button>':'')+'<button type="button" class="btn" data-agent-run="cancel">停止</button>':'')+
-    '<button class="btn btn--primary" '+(busy||state.sending||readonly||!a.thread?'disabled':'')+'>发送</button></footer></form></section>';
+    '<button class="btn btn--primary" '+(busy&&!canReply||state.sending||readonly||!a.thread?'disabled':'')+'>'+(canReply?'发送回答':'发送')+'</button></footer></form></section>';
 }
 
 export function bindAgent(root,state,data,actions){
@@ -64,8 +82,11 @@ export function bindAgent(root,state,data,actions){
   form.message.onkeydown=e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();form.requestSubmit();}};
   form.onsubmit=e=>{
     e.preventDefault();
-    if(!form.message.value.trim()||live.includes(run?.status))return;
-    action(async()=>{await api(thread+'/turns',{method:'POST',body:{message:form.message.value,discuss:state.discuss===true,idempotencyKey:crypto.randomUUID()},signal:actions.signal});state.draft='';});
+    const message=form.message.value;
+    const question=pending?.questions?.[0];
+    const canReply=question&&(data.access.role==='owner'||run?.actor?.login===(data.access.login||'本地用户'));
+    if(!message.trim()||(live.includes(run?.status)&&!canReply))return;
+    action(async()=>{await api(thread+'/turns',{method:'POST',body:{message,discuss:state.discuss===true,idempotencyKey:crypto.randomUUID(),questionId:canReply?question.id:undefined},signal:actions.signal});if(state.draft===message)state.draft='';});
   };
   root.querySelector('[data-agent-prompt]')?.addEventListener('click',e=>{form.message.value=e.target.textContent;form.message.oninput();form.message.focus();});
   root.querySelector('[data-agent-older]')?.addEventListener('click',()=>{state.tail=Math.min(500,(state.tail||100)+100);action(async()=>{});});

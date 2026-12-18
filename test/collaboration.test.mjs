@@ -5,6 +5,7 @@ import {startServer} from '../server/index.mjs';
 import {createProject,updateProject,readProject} from '../src/v2/store.mjs';
 import {githubSessionCookie} from '../src/v2/auth.mjs';
 import {collaborationHTML} from '../public/collaboration.js';
+import {roadmapHTML} from '../public/roadmap.js';
 import {ensureThread,put} from '../server/agent/engine.mjs';
 
 test('协作总览仅汇总可见项目，分工与收件箱按当前成员区分',async()=>{
@@ -79,6 +80,10 @@ test('协作总览仅汇总可见项目，分工与收件箱按当前成员区�
     assert.equal(manager.projects.length,2);
     assert.match(collaborationHTML(ready,'work'),/view=board&amp;task=T1/);
     assert.match(collaborationHTML(ready,'plans'),/view=board&amp;plan=/);
+    const roadmap=collaborationHTML({...ready,day:'2026-12-18'},'roadmap');
+    assert.match(roadmap,/交付路线图/);
+    assert.match(roadmap,/web-1/);
+    assert.doesNotMatch(roadmap,/负责人私有项目|已归档项目/);
     assert.match(collaborationHTML(ready,'mentions'),/读到此处/);
     assert.match(collaborationHTML(manager,'mentions'),/有操作待批准/);
     await put('runs',{...run,actor:member,status:'waiting_user'});
@@ -88,4 +93,24 @@ test('协作总览仅汇总可见项目，分工与收件箱按当前成员区�
     server.closeAllConnections();await new Promise(r=>server.close(r));
     for(const key of ['LOOM_GITHUB_ADMIN_LOGIN','LOOM_GITHUB_OAUTH_CLIENT_ID','LOOM_GITHUB_OAUTH_CLIENT_SECRET','PORT'])delete process.env[key];
   }
+});
+
+test('交付路线图按日期切换，覆盖跨月、单日截止和未排期计划',()=>{
+  const plan={project:{id:'p_fixture',name:'示例团队'},kind:'milestone',label:'里程碑',total:3,done:1,status:'active'};
+  const rows=[
+    {...plan,name:'跨月交付',start:'2026-11-02',target:'2027-01-10'},
+    {...plan,name:'已逾期计划',target:'2026-12-10',overdue:true},
+    {...plan,name:'下个窗口',target:'2027-03-09'},
+    {...plan,name:'未定排期'},
+  ];
+  const now=roadmapHTML(rows,'2026-12-18');
+  assert.match(now,/2026\/12/);
+  assert.match(now,/跨月交付/);
+  assert.match(now,/roadmap-bar late/);
+  assert.match(now,/未排期 1 项/);
+  assert.doesNotMatch(now,/下个窗口/);
+  const next=roadmapHTML(rows,'2026-12-18',1);
+  assert.match(next,/2027\/3/);
+  assert.match(next,/下个窗口/);
+  assert.doesNotMatch(next,/跨月交付/);
 });

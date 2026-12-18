@@ -3,6 +3,7 @@
 // 不重试网络错误——重试语义属于生成层（校验失败才重试），网络层的重试留给调用方决定。
 
 import { AiError } from './errors.mjs';
+import { meteredModel } from './meter.mjs';
 
 export const AI_TIMEOUT_MS = 180000;
 export const AI_MAX_TOKENS = 8000;
@@ -16,11 +17,6 @@ export function deepseekConfig() {
   const base = String(process.env.DEEPSEEK_BASE || AI_DEFAULT_BASE).trim().replace(/\/+$/, '') || AI_DEFAULT_BASE;
   const model = String(process.env.DEEPSEEK_MODEL || AI_DEFAULT_MODEL).trim() || AI_DEFAULT_MODEL;
   return { configured: key.length > 0, key, base, model };
-}
-
-function clip(text, max = 400) {
-  const s = String(text == null ? '' : text);
-  return s.length > max ? s.slice(0, max) + '…（已截断）' : s;
 }
 
 export function emptyUsage() {
@@ -63,11 +59,11 @@ export function parseJsonObject(text) {
       throw new Error('顶层必须是 JSON 对象');
     }
     return value;
-  } catch (err) {
+  } catch {
     throw new AiError(
       502,
-      'AI 输出不是合法的 JSON 对象：' + (err && err.message ? err.message : String(err)),
-      { code: 'AI_BAD_JSON', rawPreview: clip(s, 300) }
+      'AI 输出不是合法的 JSON 对象',
+      { code: 'AI_BAD_JSON' }
     );
   }
 }
@@ -76,7 +72,7 @@ export function parseJsonObject(text) {
  * 发一次 chat/completions 请求。
  * @returns {Promise<{content: string, usage: object, model: string}>}
  */
-export async function chat({ messages, signal }) {
+export async function chat(options) {
   const cfg = deepseekConfig();
   if (!cfg.configured) {
     throw new AiError(503, 'AI 未配置：缺少 DEEPSEEK_API_KEY', {
@@ -86,7 +82,10 @@ export async function chat({ messages, signal }) {
       model: cfg.model,
     });
   }
+  return meteredModel(report=>requestChat(options,cfg,report),{signal:options.signal,source:options.source||'generation'});
+}
 
+async function requestChat({ messages, signal },cfg,report) {
   const url = cfg.base + '/chat/completions';
   const body = {
     model: cfg.model,
@@ -125,7 +124,6 @@ export async function chat({ messages, signal }) {
     throw new AiError(502, 'DeepSeek 返回 HTTP ' + res.status, {
       code: 'AI_UPSTREAM_HTTP',
       upstreamStatus: res.status,
-      body: clip(text, 400),
     });
   }
 
@@ -135,10 +133,11 @@ export async function chat({ messages, signal }) {
   } catch {
     throw new AiError(502, 'DeepSeek 响应不是合法 JSON', {
       code: 'AI_UPSTREAM_BAD_JSON',
-      body: clip(text, 200),
     });
   }
 
+  const usage = normalizeUsage(payload.usage);
+  report(usage);
   const content = payload && payload.choices && payload.choices[0] && payload.choices[0].message
     ? payload.choices[0].message.content
     : '';
@@ -150,7 +149,7 @@ export async function chat({ messages, signal }) {
 
   return {
     content,
-    usage: normalizeUsage(payload.usage),
+    usage,
     model: (payload && payload.model) || cfg.model,
   };
 }

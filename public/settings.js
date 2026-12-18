@@ -1,5 +1,6 @@
 // v6 设置：GitHub 授权 + 自动同步状态 / 立即同步。
 import { api, esc, emptyLine, errorLine, fmtWhen, pollJob, showToast, skeleton } from './lib.js';
+import { usageHTML } from './agent.js';
 
 function shortError(message) {
   const text = String(message || '操作失败').replace(/\s+/g, ' ').trim();
@@ -17,6 +18,7 @@ export async function mountSettings(root, ctx) {
   let error = null;
   let loaded = false;
   let backup=null;
+  let modelUsage=null;
 
   function backupHTML(){
     if(!backup)return '';
@@ -72,7 +74,9 @@ export async function mountSettings(root, ctx) {
             '<div class="pane-actions"><button type="submit" class="btn btn--primary" id="connect-btn">连接</button></div>' +
             '<div id="settings-error"></div>' +
           '</form>') +
-    '</section>'+backupHTML();
+    '</section>'+backupHTML()+(modelUsage?'<section class="settings-section"><h2 class="settings-title">工作台模型用量</h2>'+
+      '<p class="settings-note">这里显示未归入项目或想法的调用。项目和想法的用量可在各自的会话顶部查看。</p>'+
+      usageHTML(modelUsage,'工作台')+'</section>':'');
 
     const form = container.querySelector('#github-form');
     if (form) {
@@ -141,11 +145,13 @@ export async function mountSettings(root, ctx) {
 
   async function load() {
     try {
-      const [res,backupState] = await Promise.all([
+      const [res,backupState,usageState] = await Promise.all([
         api('/api/v2/github/status', { signal: ctx.signal }),
         api('/api/v2/settings/backup',{signal:ctx.signal,timeout:6000}).catch(()=>null),
+        api('/api/v2/settings/model-usage',{signal:ctx.signal,timeout:6000}).catch(()=>null),
       ]);
       backup=backupState;
+      modelUsage=usageState;
       github = (res && res.github) || { connected: false };
       sync = (res && res.sync) || null;
       error = null;

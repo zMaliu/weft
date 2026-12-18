@@ -143,3 +143,54 @@ test('创建想法会话后可以通过工具转入项目，旧会话变为只�
     server.closeAllConnections();await new Promise(r=>server.close(r));
   }
 });
+
+test('在输入框直接回答问题，复用同一运行且重试不会重复执行',async()=>{
+  const project=await createProject({idea:'通过会话验证自由文本回复'});
+  const env={DEEPSEEK_BASE:'http://127.0.0.1:1',DEEPSEEK_API_KEY:fakeKey,PORT:'0'};
+  const prior=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));
+  Object.assign(process.env,env);
+  const old=globalThis.fetch;
+  let calls=0;
+  const answer='给团队负责人使用\n先做看板';
+  globalThis.fetch=(url,opts)=>{
+    if(String(url)!==env.DEEPSEEK_BASE+'/chat/completions')return old(url,opts);
+    if(++calls===1)return modelStream(tool('ask_user',{questions:[{question:'主要为谁开发？',options:[{label:'团队负责人'},{label:'成员'}]}]}));
+    const messages=JSON.parse(opts.body).messages;
+    assert.equal(messages.at(-1).content,answer);
+    assert.equal(messages.at(-2).tool_call_id,'call_ask_user');
+    assert.equal(JSON.parse(messages.at(-2).content).data.via,'message');
+    return modelStream(reply('会将负责人列为首要用户'));
+  };
+  const server=startServer();
+  await once(server,'listening');
+  const url='http://127.0.0.1:'+server.address().port+'/api/v2/agent/threads/t_'+project.project.id.slice(2);
+  const turn=body=>fetch(url+'/turns',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  async function snapshot(status,eventType){
+    for(let i=0;i<180;i++){
+      const data=await fetch(url).then(r=>r.json());
+      if(data.run?.status===status&&data.events.at(-1)?.type===eventType)return data;
+      await tick();
+    }
+    assert.fail('未取得状态 '+status);
+  }
+  try{
+    const first=await turn({message:'完善想法'});
+    assert.equal(first.status,202);
+    const q=await snapshot('waiting_user','question.asked');
+    const payload={questionId:q.pending.questions[0].id,message:answer,idempotencyKey:'answer-replay-fixture'};
+    const sent=await turn(payload);
+    assert.equal(sent.status,202);
+    assert.equal((await sent.json()).runId,q.run.id);
+    const done=await snapshot('completed','run.ended');
+    assert.equal(done.run.id,q.run.id);
+    assert.equal((await (await turn(payload)).json()).idempotent,true);
+    assert.equal((await turn({...payload,idempotencyKey:'new-fixture'})).status,409);
+    assert.equal(done.events.filter(e=>e.type==='user.message'&&e.data.text===answer).length,1);
+    assert.equal(calls,2);
+  } finally {
+    globalThis.fetch=old;
+    for(const [key,value] of Object.entries(prior))if(value===undefined)delete process.env[key];else process.env[key]=value;
+    server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));
+  }
+});

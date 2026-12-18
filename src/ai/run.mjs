@@ -14,10 +14,11 @@ export async function generateValidated({ stage, messages, validate, signal }) {
   let msgs = messages;
   const usage = emptyUsage();
   let lastErrors = [];
+  const source=stage==='v2:reviewCode'?'review':stage==='v2:implementTask'||stage==='v2:generateScaffold'?'code':'generation';
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     signal?.throwIfAborted();
-    const res = await chat({ messages: msgs, signal });
+    const res = await chat({ messages: msgs, signal,source });
     signal?.throwIfAborted();
     addUsage(usage, res.usage);
 
