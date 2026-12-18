@@ -3,6 +3,7 @@
 import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 
 let server;
 let base;
@@ -43,6 +44,8 @@ const get = async (path) => {
 
 test('健康检查不依赖任何外部服务', async () => {
   const { status, body } = await get('/healthz');
+  const pkg=JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8'));
+  assert.equal(body.version,pkg.version);
   assert.equal(status, 200);
   assert.equal(body.ok, true);
   assert.equal(body.app, 'weft');

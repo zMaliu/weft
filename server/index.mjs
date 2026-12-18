@@ -147,7 +147,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '2.5.0';
+const { version: VERSION } = JSON.parse(await readFile(join(APP, 'package.json'), 'utf8'));
 const fsRoot = () => process.env.LOOM_FS_ROOT || homedir();
 
 function isInsideRoot(target, root) {
