@@ -138,7 +138,9 @@ async function ghFetch(path, { token, method = 'GET', body, page = false } = {})
   try { data = text ? JSON.parse(text) : null; } catch { /* ignore */ }
   if (!res.ok) {
     const message = (data && data.message) || ('GitHub HTTP ' + res.status);
-    throw githubError(res.status === 401 || res.status === 403 ? 401 : (res.status === 404 ? 404 : 400), message, data);
+    const error=githubError(res.status === 401 || res.status === 403 ? 401 : (res.status === 404 ? 404 : 400), message, data);
+    error.upstreamStatus=res.status;
+    throw error;
   }
   return page ? {data, hasNext:/;\s*rel="next"/.test(res.headers.get('link')||'')} : data;
 }
@@ -302,6 +304,7 @@ export async function getPullRequest(fullName, number) {
     mergeable: pr.mergeable,
     merged: Boolean(pr.merged),
     mergeCommit: String(pr.merge_commit_sha || ''),
+    mergedAt: typeof pr.merged_at==='string'&&Number.isFinite(Date.parse(pr.merged_at))?new Date(pr.merged_at).toISOString():null,
   };
 }
 
@@ -622,7 +625,7 @@ export async function syncRepo(github) {
   const base = await getRepo(github.owner + '/' + github.repo);
   const [commits, pulls] = await Promise.all([
     fetchCommits(base.fullName),
-    fetchPulls(base.fullName).catch(() => []),
+    fetchPulls(base.fullName).catch(()=>{throw githubError(502,'GitHub 暂时无法返回 PR 列表。请检查仓库权限后重试');}),
   ]);
   return { ...base, commits, pulls, syncedAt: nowIso() };
 }

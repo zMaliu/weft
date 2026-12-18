@@ -19,7 +19,7 @@ let moveBaseDuringCheck = false;
 let includeAutomaticFixture = false;
 let reviewVerdict='needs_work';
 let reviewState='open';
-let mergedHead,reportedMerge='',refuseMerge=false,mergeCalls=0,onMerge;
+let mergedHead,reportedMerge='',refuseMerge=false,mergeCalls=0,onMerge,prReadUnavailable=false;
 const mergeSha='f'.repeat(40);
 let externalIssueState='open',beforeIssueDetail;
 const externalIssue={number:21,state:'open',title:'接入交付日报',body:'显示当天已完成的任务'};
@@ -32,6 +32,7 @@ const gh = createServer((req, res) => {
     return send(200, [{ login: 'tester', id: 7 }, ...(includeCollaborator ? [{ login: 'colleague', id: 8 }] : [])]);
   }
   if (req.url === '/repos/tester/review-demo/pulls/7') {
+    if(prReadUnavailable)return send(503,{message:'PR temporarily unavailable'});
     return send(200, { number: 7, state: reportedMerge?'closed':reviewState, title: '更新测试', changed_files: 1,
       merged:Boolean(reportedMerge),merge_commit_sha:reportedMerge,
       head: { ref: 'feature', sha: reviewHead }, base: { ref: 'main', sha: reviewBase } });
@@ -829,7 +830,13 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
     assert.equal(delivered.body.reviews.find(r=>r.id===updatedReview).human.approvalId,deliveryApproval.path.split('/').at(-1));
 
     // Force the project write to fail after the mock confirms the remote merge.
-    await updateProject(id,d=>{d.framework.tasks.find(t=>t.id==='T1').status='doing';});
+    reviewHead='c'.repeat(40);
+    await updateProject(id,d=>{
+      const task=d.framework.tasks.find(t=>t.id==='T1');
+      task.status='doing';
+      Object.assign(task.pull,{state:'open',sha:reviewHead,mergeCommit:''});
+      d.scaffold={status:'pr_open',branch:'feature',pr:7,commit:reviewHead};
+    });
     const partialReview=(await aiReview()).result.review.id;
     const partial=await requestMergeFromReview(partialReview);
     const history=join(AGENT_DIR,'history',id);
@@ -854,6 +861,41 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
       onMerge=null;
       if(moved){await rm(history,{force:true});await rename(previousHistory,history);}
     }
+    const sync='/api/v2/project/github/sync';
+    reportedMerge=mergeSha;
+    const remoteCalls=mergeCalls;
+    try{
+      const before=(await act(owner,read)).body;
+      const beforeHuman=before.reviews.find(r=>r.id===partialReview).human;
+      assert.equal((await act(member,sync,{project:id})).status,403);
+      prReadUnavailable=true;
+      const unavailable=await act(owner,sync,{project:id});
+      assert.equal(unavailable.status,200);
+      assert.deepEqual(unavailable.body.pullSync,{recovered:[],unresolved:[],unavailable:[7]});
+      assert.equal((await act(owner,read)).body.reviews.find(r=>r.id===partialReview).status,'approved');
+      prReadUnavailable=false;
+      const recovered=await act(owner,sync,{project:id});
+      assert.equal(recovered.status,200);
+      assert.deepEqual(recovered.body.pullSync,{recovered:[7],unresolved:[],unavailable:[]});
+      const after=(await act(owner,read)).body;
+      const saved=after.reviews.find(r=>r.id===partialReview);
+      assert.deepEqual(saved.human,beforeHuman);
+      assert.equal(saved.status,'merged');
+      assert.equal(saved.mergeCommit,mergeSha);
+      assert.equal(after.framework.tasks.find(t=>t.id==='T1').status,'done');
+      assert.equal(after.framework.tasks.find(t=>t.id==='T1').pull.mergeCommit,mergeSha);
+      assert.equal(after.scaffold.status,'merged');
+      assert.equal(after.scaffold.mergedAt,saved.mergedAt);
+      assert.equal(after.reviewAudit.at(-1).action,'merge_synced');
+      assert.equal(after.reviewAudit.at(-1).actor,'GitHub 同步');
+      const synced=await agentSnapshot(s=>s.events.some(e=>e.data?.code==='GITHUB_MERGE_SYNCED'));
+      const notice=synced.events.find(e=>e.data?.code==='GITHUB_MERGE_SYNCED');
+      assert.match(notice.data.message,/PR #7.* ffffffffffff/);
+      assert.equal((await act(owner,sync,{project:id})).status,200);
+      assert.deepEqual((await act(owner,read)).body.reviewAudit,after.reviewAudit);
+      assert.equal((await act(owner,threads)).body.events.filter(e=>e.data?.code==='GITHUB_MERGE_SYNCED').length,1);
+      assert.equal(mergeCalls,remoteCalls);
+    }finally{reportedMerge='';prReadUnavailable=false;}
 
     await updateProject(id,d=>{d.framework.tasks.push({id:'T3',title:'验证交付作业找回',module:'M1'});});
     const journal=createDeliveryJournal(join(AGENT_DIR,'jobs'));

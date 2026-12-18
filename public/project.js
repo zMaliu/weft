@@ -475,8 +475,10 @@ export async function mount(root, ctx) {
           S.progressView='code';
           goStep('progress');
           const card=root.querySelector('.pr-card[data-pr="'+Number(pr)+'"]');
-          card?.querySelector('.pr-title')?.focus();
-          if(!card)showToast('该 PR 已不在开放审核列表中。');
+          const receipt=root.querySelector('[data-merged-pr="'+Number(pr)+'"]');
+          if(card)card.querySelector('.pr-title')?.focus();
+          else if(receipt){receipt.closest('details').open=true;receipt.querySelector('a')?.focus();}
+          else showToast('该 PR 已不在当前审核列表中。');
         }});
       overviewRoot.querySelector('[data-affected-work]')?.addEventListener('click',()=>goBoard(true));
       overviewRoot.querySelectorAll('[data-open-stage]').forEach(b=>b.onclick=()=>goStep(b.dataset.openStage));

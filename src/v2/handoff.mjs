@@ -15,6 +15,44 @@ export function setTaskPull(task,repo,pr,baseline) {
   return task.pull;
 }
 
+export function appendReviewAudit(doc,review,actor,action,at=new Date().toISOString()){
+  doc.reviewAudit=[...(doc.reviewAudit||[]),{at,actor,review:review.id,pr:review.pr,commit:review.commit,action}].slice(-100);
+}
+
+export function reviewedMergeMatches(pr,review){
+  return Boolean(pr.number===review.pr&&pr.merged&&/^[a-f0-9]{40}$/i.test(pr.mergeCommit)&&
+    /^[a-f0-9]{40}$/i.test(review.commit)&&pr.headSha===review.commit&&pr.base===review.base);
+}
+
+export function recordReviewedMerge(doc,review,pr,actor,{observed=false}={}){
+  if(!reviewedMergeMatches(pr,review)||review.status==='merged')return false;
+  const at=new Date().toISOString();
+  review.status='merged';
+  review.mergedAt=pr.mergedAt||at;
+  review.mergeCommit=pr.mergeCommit;
+  appendReviewAudit(doc,review,actor,observed?'merge_synced':'merged',at);
+  const repo=doc.github.fullName;
+  doc.github.pulls=doc.github.pulls.filter(item=>item.number!==pr.number);
+  for(const task of doc.framework.tasks){
+    const matchesPull=task.pull?.repo===repo&&task.pull.number===pr.number;
+    const matchesRun=task.aiRun?.pr===pr.number&&(!task.aiRun.repo||task.aiRun.repo===repo);
+    if(matchesPull&&task.pull.state!=='merged')setTaskPull(task,repo,pr);
+    if(matchesRun&&(matchesPull||!task.pull)){task.aiRun.status='merged';task.status='done';}
+  }
+  const scaffold=doc.scaffold;
+  if(scaffold?.pr===pr.number&&(scaffold.commit===pr.headSha||
+    scaffold.status==='pr_open'&&scaffold.branch===pr.head&&scaffold.prUrl===pr.url&&Boolean(pr.url))){
+    scaffold.status='merged';
+    scaffold.mergedAt=review.mergedAt;
+  }
+  return true;
+}
+
+export function canSyncApprovedReview(review){
+  return review.status==='approved'&&review.pr>0&&review.human?.approved===true&&review.human.via==='approval'&&
+    /^ap_[a-f0-9]{8}$/.test(review.human.approvalId||'');
+}
+
 export function taskEvidence(doc,task) {
   const pull=task.pull||null;
   const baseline=pullBaseline(doc,task);

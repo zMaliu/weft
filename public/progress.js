@@ -14,6 +14,14 @@ function tasksOf(data) {
   return (data.framework && Array.isArray(data.framework.tasks)) ? data.framework.tasks : [];
 }
 
+export function pullSyncNotice({recovered=[],unresolved=[],unavailable=[]}={}){
+  const parts=[];
+  if(recovered.length)parts.push('已补登记 '+recovered.length+' 个 PR 的合并结果');
+  if(unresolved.length)parts.push('还有 '+unresolved.length+' 个 PR 未确认匹配的合并');
+  if(unavailable.length)parts.push('暂时无法读取 '+unavailable.length+' 个 PR，请重试');
+  return {message:parts.join('。')||'已同步 GitHub，暂无需要补登记的合并',tone:unavailable.length?'bad':'ok'};
+}
+
 function counts(tasks) {
   return {
     total: tasks.length,
@@ -353,6 +361,14 @@ function reviewHTML(data, busy) {
   if (!github) return '';
   const pulls = (Array.isArray(github.pulls) ? github.pulls : []).filter((p) => p && p.state === 'open');
   const reviews = Array.isArray(data.reviews) ? data.reviews : [];
+  const delivering=[...new Set(reviews.filter(review=>review.status==='approved'&&review.human?.approved&&review.human.via==='approval'&&
+    review.human.approvalId&&!reviews.some(other=>other.pr===review.pr&&other.status==='merged'&&other.commit===review.commit&&other.base===review.base))
+    .map(review=>review.pr))];
+  const merged=reviews.filter(review=>review.status==='merged'&&review.pr>0&&review.mergeCommit)
+    .sort((left,right)=>String(right.mergedAt).localeCompare(String(left.mergedAt))).slice(0,8);
+  const githubLink=number=>/^[\w.-]+\/[\w.-]+$/.test(github.fullName||'')?
+    '<a href="https://github.com/'+esc(github.fullName)+'/pull/'+Number(number)+'" target="_blank" rel="noopener">PR #'+Number(number)+' ↗</a>':'PR #'+Number(number);
+  const canSync=data.access.role==='owner'&&!data.project.archived;
   const tasks = tasksOf(data);
   const items = pulls.map((pr) => {
     const related = tasks.filter(task=>(task.pull?.repo===github.fullName&&task.pull.number===pr.number)||
@@ -369,7 +385,15 @@ function reviewHTML(data, busy) {
       '</p><button type="button" class="btn" data-review-overview>打开智能体工作台</button></section>':'')+
     (pulls.length
       ? '<div class="pr-list">' + items + '</div>'
-      : '<p class="review-empty">成员推送 feature 分支后在这里提 PR。</p>') +
+      : '<p class="review-empty">当前没有打开的 PR。</p>') +
+    (delivering.length?'<section class="merge-history"><h3>已批准，合并结果未登记</h3><p>'+
+      delivering.map(githubLink).join(' · ')+'</p><p>同步只读取 GitHub。已合并的提交与原审核匹配时，Weft 会补登记结果。</p>'+
+      (canSync?'<button class="btn" type="button" data-sync-review-results>同步合并结果</button>':'')+'</section>':'')+
+    (merged.length?'<details class="merge-history"><summary>最近合并 · '+merged.length+'</summary><ul>'+merged.map(review=>{
+      const observed=data.reviewAudit?.some(entry=>entry.review===review.id&&entry.action==='merge_synced');
+      return '<li data-merged-pr="'+Number(review.pr)+'">'+githubLink(review.pr)+' · <code>'+esc(review.mergeCommit.slice(0,12))+'</code>'+
+        (review.mergedAt?' · '+esc(fmtWhen(review.mergedAt)):'')+(observed?' · 从 GitHub 同步':'')+'</li>';
+    }).join('')+'</ul></details>':'')+
   '</section>';
 }
 
@@ -727,7 +751,8 @@ export function createProgressStep(ctx) {
             ctx.data().github = github;
           }
           await refreshGithubCard();
-          showToast('GitHub 已同步');
+          const notice=pullSyncNotice(res?.pullSync);
+          showToast(notice.message,notice.tone);
         } catch (err) {
           ghSync.disabled = false;
           ghSync.textContent = '同步';
@@ -1055,6 +1080,18 @@ export function createProgressStep(ctx) {
     }
 
     bindGithubActions(root);
+    root.querySelector('[data-sync-review-results]')?.addEventListener('click',async event=>{
+      const button=event.currentTarget;
+      button.disabled=true;
+      button.textContent='正在核对 GitHub…';
+      try{
+        const result=await api('/api/v2/project/github/sync',{method:'POST',body:{project:ctx.id},signal:ctx.signal});
+        await ctx.refresh();
+        const notice=pullSyncNotice(result.pullSync);
+        showToast(notice.message,notice.tone);
+      }catch(error){ctx.showError(error);}
+      finally{button.disabled=false;button.textContent='同步合并结果';}
+    });
     updateDirtyUI();
 
     root.querySelectorAll('[data-pr-checks]').forEach(details => {

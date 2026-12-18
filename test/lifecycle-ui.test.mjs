@@ -6,7 +6,7 @@ import { runtimeHTML,runtimeTargets } from '../public/runtime.js';
 import { createClarifyStep } from '../public/clarify.js';
 import {agentHTML,bindAgent} from '../public/agent.js';
 import {boardHTML} from '../public/board.js';
-import {createProgressStep} from '../public/progress.js';
+import {createProgressStep,pullSyncNotice} from '../public/progress.js';
 import {issueImportHTML} from '../public/issue-import.js';
 import {modelUsageOverview} from '../public/model-usage.js';
 import {checkRecordHTML} from '../public/checks.js';
@@ -212,6 +212,32 @@ test('合并审批展示提交、检查和预览，只有负责人可以提交�
   snapshot.pending.approvals=[];
   assert.match(view('owner'),/合并审批已中断[\s\S]*data-agent-run="cancel"/);
   assert.doesNotMatch(view('owner'),/data-agent-run="continue"/);
+});
+
+test('代码审核可找回未登记的合并，结果能在审核和会话中核对',()=>{
+  const approved={id:'rv_partial',status:'approved',pr:7,commit:'a'.repeat(40),base:'main',
+    human:{approved:true,via:'approval',approvalId:'ap_12345678'}};
+  const data={project:{step:'progress'},access:{role:'owner',canReview:true},team:{members:[]},
+    framework:{tasks:[],modules:[]},github:{fullName:'owner/repo',pulls:[]},reviews:[approved]};
+  const render=()=>createProgressStep({data:()=>data,taskEdits:()=>new Map(),job:()=>null,
+    progressView:()=>'code',workspaceAdmin:()=>true}).html();
+  assert.match(render(),/已批准，合并结果未登记[\s\S]*data-sync-review-results/);
+  data.access.role='member';
+  assert.doesNotMatch(render(),/data-sync-review-results/);
+  data.access.role='owner';
+  data.reviews.unshift({...approved,id:'rv_result',status:'merged',mergeCommit:'f'.repeat(40),mergedAt:'2026-12-18T00:00:00.000Z'});
+  data.reviewAudit=[{review:'rv_result',action:'merge_synced'}];
+  assert.match(render(),/最近合并 · 1[\s\S]*data-merged-pr="7"[\s\S]*ffffffffffff[\s\S]*从 GitHub 同步/);
+  assert.doesNotMatch(render(),/data-sync-review-results/);
+  const snapshot={thread:{},run:{id:'r_fixture',status:'interrupted',fixedTool:'merge_pr'},
+    events:[{type:'approval.decided',runId:'r_fixture',actor:{login:'owner'},data:{status:'approved',id:'ap_12345678'}}]};
+  const html=agentHTML({snapshot},data);
+  assert.match(html,/已补登记合并[\s\S]*合并结果已从 GitHub 同步[\s\S]*data-evidence-review="7"/);
+  assert.doesNotMatch(html,/请先在代码审核同步/);
+  assert.match(html,/data-agent-run="cancel">结束这次运行/);
+  assert.deepEqual(pullSyncNotice({recovered:[7],unresolved:[8],unavailable:[9]}),{
+    message:'已补登记 1 个 PR 的合并结果。还有 1 个 PR 未确认匹配的合并。暂时无法读取 1 个 PR，请重试',tone:'bad'
+  });
 });
 
 test('版本比较局限于所选产物并按字段展开，保留未填写与 HTML 转义',()=>{

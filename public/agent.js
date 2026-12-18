@@ -39,7 +39,7 @@ function evidenceHTML(event,data,projectView){
       review?'<p>'+(review.verdict==='pass'?'AI 审核通过':'AI 建议返修')+(review.summary?' · '+esc(review.summary):'')+'</p>':
         merged?'<p>已合并到 '+esc(merged.base)+'</p>':'')+
     (projectView&&pull?.taskId?'<button type="button" class="btn" data-evidence-task="'+esc(pull.taskId)+'">查看工作项</button>':'')+
-    (projectView&&(pull||review)&&data.project.step==='progress'?'<button type="button" class="btn" data-evidence-review="'+Number(number)+'">打开代码审核</button>':'')+
+    (projectView&&(pull||review||merged)&&data.project.step==='progress'?'<button type="button" class="btn" data-evidence-review="'+Number(number)+'">打开代码审核</button>':'')+
     (projectView&&data.workspace?.enabled&&preview?'<button type="button" class="btn" data-evidence-preview="'+Number(event.seq)+'">打开 Web 运行</button>':'')+
     (projectView&&data.workspace?.enabled&&pull&&pin?'<button type="button" class="btn" data-evidence-preview="'+Number(event.seq)+'">在 Web 运行中选中此提交</button>':'')+
     '</article>';
@@ -110,6 +110,9 @@ export function agentHTML(state,data){
   const run=a.run;
   const canAct=canManageRun(run,data.access);
   const approval=a.pending?.approvals?.[0], question=a.pending?.questions?.[0];
+  const decisions=(a.events||[]).filter(e=>e.type==='approval.decided'&&e.data.status==='approved'&&e.runId===run?.id).map(e=>e.data.id);
+  const mergedReview=['interrupted','failed','cancelled'].includes(run?.status)&&
+    data.reviews?.find(r=>r.status==='merged'&&decisions.includes(r.human?.approvalId)&&r.mergeCommit);
   const items=(a.events||[]).map(e=>{
     if(['user.message','assistant.message'].includes(e.type)){
       return '<article class="'+(e.type==='user.message'?'agent-user':'agent-answer')+'"><strong>'+
@@ -134,7 +137,7 @@ export function agentHTML(state,data){
   const approveLabel=deleting?'确认删除':baseline?.length===1?baselineLabel[baseline[0].name]||'确认所列版本':
     baseline?.length?'确认所列版本':approval?.kind==='merge'?'通过并合并':'批准';
   return '<section class="desk-chat agent-chat"><header><div><span class="eyebrow">'+(state.ideaId?'想法验证':'项目执行台')+'</span><h2>Weft 智能体</h2></div><small>'+
-    esc(run?.status==='interrupted'&&run.fixedTool?'合并审批已中断':labels[run?.status]||'准备就绪')+'</small></header>'+
+    esc(mergedReview?'已补登记合并':run?.status==='interrupted'&&run.fixedTool?'合并审批已中断':labels[run?.status]||'准备就绪')+'</small></header>'+
     '<div class="agent-controls">'+(state.older?'<button class="btn btn--text" data-agent-older>加载更早消息</button>':'')+
     (run?.usage?'<span>本次运行 '+amount(run.usage.totalTokens)+' Token</span>':'')+
     usageHTML(a.modelUsage,state.ideaId?'想法':'项目')+
@@ -143,8 +146,11 @@ export function agentHTML(state,data){
       '<h3>这个想法值得做吗？</h3><p>可以一起核对目标用户、风险、范围和成功标准。</p><button data-agent-prompt>帮我验证这个想法，先问清关键问题</button>':
       '<h3>下一步想推进什么？</h3><p>可以请我梳理需求、同步修改接口和任务，或为选定任务准备 PR。</p><button data-agent-prompt>先核对项目现状，给出下一步计划</button>'))+
     (run?.plan?.length?'<article><strong>执行计划</strong><ol>'+run.plan.map(p=>'<li>'+esc(p.title)+' · '+esc(({done:'完成',in_progress:'进行中',pending:'待处理',blocked:'阻塞',skipped:'跳过'})[p.status])+'</li>').join('')+'</ol></article>':'')+
-    (run?.error?'<p role="alert">'+esc(run.error.message)+'</p>':'')+
-    (run?.status==='interrupted'&&run.fixedTool?'<p role="alert">请在 GitHub 核对 PR 状态。确认后可结束这次运行，再发起新的审批。</p>':'')+
+    (mergedReview?'<article class="agent-evidence"><strong>合并结果已从 GitHub 同步</strong><p>PR #'+Number(mergedReview.pr)+
+      ' · <code>'+esc(mergedReview.mergeCommit.slice(0,12))+'</code></p>'+
+      (data.project.step==='progress'?'<button type="button" class="btn" data-evidence-review="'+Number(mergedReview.pr)+'">查看合并记录</button>':'')+'</article>':
+      (run?.error?'<p role="alert">'+esc(run.error.message)+'</p>':'')+
+      (run?.status==='interrupted'&&run.fixedTool?'<p role="alert">请先在代码审核同步合并结果，核对后可以结束这次运行。</p>':''))+
     '<article data-agent-preview aria-live="off" aria-hidden="true" '+(!preview?'hidden':'')+'><strong>Weft · 正在回复</strong><p>'+esc(preview)+'</p></article>'+
     '<p data-agent-progress role="status">'+(run?.status==='running'?'正在处理…':'')+'</p>'+
     (approval?'<article class="agent-pending" data-approval-card tabindex="-1"><strong>负责人审批</strong><p>'+esc(approval.details?.tool==='request_approval'?approval.title:labelOf(approval.details?.tool)||approval.title)+'</p>'+
@@ -172,7 +178,8 @@ export function agentHTML(state,data){
       question.questions.map(q=>'<p>'+esc(q.question)+'</p>').join(''))+'</article>':'')+'</div>'+
     '<form data-agent-send><textarea name="message" maxlength="20000" rows="3" aria-label="项目消息" placeholder="'+(canReply?'直接在这里回答，继续当前运行。':'描述你要做的事，或让智能体同步改动相关产物。')+'">'+esc(state.draft||'')+'</textarea>'+
     '<footer><label class="agent-mode">本次 <select name="action" '+(canReply?'disabled':'')+'><option value="execute">执行</option><option value="discuss" '+(state.discuss?'selected':'')+'>只讨论</option></select></label><small data-agent-count>'+String((state.draft||'').length)+'/20000</small>'+
-    (busy&&canAct?(['paused_budget','interrupted'].includes(run.status)&&!run.fixedTool?'<button type="button" class="btn" data-agent-run="continue">继续</button>':'')+'<button type="button" class="btn" data-agent-run="cancel">停止</button>':'')+
+    (busy&&canAct?(['paused_budget','interrupted'].includes(run.status)&&!run.fixedTool?'<button type="button" class="btn" data-agent-run="continue">继续</button>':'')+
+      '<button type="button" class="btn" data-agent-run="cancel">'+(run.status==='interrupted'?'结束这次运行':'停止')+'</button>':'')+
     '<button class="btn btn--primary" '+(busy&&!canReply||state.sending||readonly||!a.thread?'disabled':'')+'>'+(canReply?'发送回答':'发送')+'</button></footer></form></section>';
 }
 
@@ -331,7 +338,7 @@ export function connectAgent(id,state,{signal,change,progress,error}){
   const openStream=()=>{
     if(stopped)return;
     source=new EventSource(path()+'/events?format=sse&after='+latest);
-    for(const type of ['thread.updated','user.message','assistant.message','run.started','run.interrupted','run.ended','run.resumed','run.paused','tool.result','plan.updated','question.asked','question.answered','approval.requested','approval.decided','artifact.updated','baseline.updated','policy.updated','board.updated']){
+    for(const type of ['thread.updated','user.message','assistant.message','run.started','run.interrupted','run.ended','run.resumed','run.paused','tool.result','plan.updated','question.asked','question.answered','approval.requested','approval.decided','artifact.updated','baseline.updated','policy.updated','board.updated','system.notice']){
       source.addEventListener(type,()=>{
         if(['assistant.message','run.started','run.interrupted','run.ended','run.paused','question.asked','approval.requested'].includes(type))resetPreview();
         refresh();

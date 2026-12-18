@@ -20,7 +20,7 @@ import {reviewContext} from '../src/v2/review-context.mjs';
 import { meterFor, modelUsage, withModelScope, workspaceModelUsage } from './model-usage.mjs';
 import { importIssues, previewIssueImport } from '../src/v2/issue-import.mjs';
 import { modelMeter } from '../src/ai/meter.mjs';
-import {setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
+import {appendReviewAudit as writeReviewAudit,recordReviewedMerge,reviewedMergeMatches,setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
 import {pullBaseline,reviewBlock,reviewScope} from '../src/v2/delivery-review.mjs';
 import {checkBranch,runSnapshot,validCheckCommand} from '../src/v2/checks.mjs';
 import {projectChecks,writeCheckEvidence,checkLog,checkSummary} from '../src/v2/check-evidence.mjs';
@@ -113,6 +113,8 @@ import {
   ensureProjectGithubFresh,
   ensureWebhookForDoc,
   githubSyncState,
+  saveRepositoryRefresh,
+  setMergeSyncListener,
   startAutoSync,
   syncAll as syncAllGithub,
   syncProjectByRepo,
@@ -414,8 +416,7 @@ function cacheOpenPull(doc,pr,details){
   else doc.github.pulls.unshift({number:pr.number,url:pr.url,state:pr.state,...details});
 }
 function appendReviewAudit(doc, req, review, action) {
-  doc.reviewAudit = [...(doc.reviewAudit || []), { at: new Date().toISOString(), actor: req.actor?.login || '本地用户',
-    review: review.id, pr: review.pr, commit: review.commit, action }].slice(-100);
+  writeReviewAudit(doc,review,req.actor?.login||'本地用户',action);
 }
 
 function recordHumanReview(doc,req,review,approved,note,via) {
@@ -725,21 +726,7 @@ function matchesReview(pr,review){
   return Boolean(review.commit&&review.baseCommit&&pr.headSha===review.commit&&pr.baseSha===review.baseCommit&&pr.base===review.base);
 }
 function recordedMerge(pr,review){
-  return review.status==='merged'&&pr.merged&&pr.headSha===review.commit&&pr.base===review.base&&
-    pr.mergeCommit&&pr.mergeCommit===review.mergeCommit?{merged:true,sha:pr.mergeCommit}:null;
-}
-function applyMergeResult(doc,review,pr,result,reviewer){
-  review.status='merged';
-  review.mergedAt=new Date().toISOString();
-  review.mergeCommit=result.sha;
-  if(!doc.reviewAudit?.some(item=>item.review===review.id&&item.action==='merged'))appendReviewAudit(doc,reviewer,review,'merged');
-  const repo=doc.github.fullName;
-  doc.github.pulls=doc.github.pulls.filter(item=>item.number!==pr.number);
-  for(const task of doc.framework.tasks){
-    if(task.pull?.repo===repo&&task.pull.number===pr.number)setTaskPull(task,repo,{...pr,merged:true,mergeCommit:result.sha});
-    if(task.aiRun?.pr===pr.number&&(!task.aiRun.repo||task.aiRun.repo===repo)){task.aiRun.status='merged';task.status='done';}
-  }
-  if(doc.scaffold?.pr===pr.number){doc.scaffold.status='merged';doc.scaffold.mergedAt=review.mergedAt;}
+  return review.status==='merged'&&reviewedMergeMatches(pr,review)&&pr.mergeCommit===review.mergeCommit?{merged:true,sha:pr.mergeCommit}:null;
 }
 async function recordCheck(doc,body,req,signal){
   if(!doc.github||!doc.workspace.enabled||doc.project.archived)throw httpError(409,'请先关联仓库并启用工作区');
@@ -1976,11 +1963,17 @@ async function handleApi(req, res, url) {
 
   if (path === '/api/v2/project/github/sync' && method === 'POST') {
     const body = await readBody(req);
-    const doc = await requireV2Doc(body.project);
+    const {doc}=await requireProject(req,body.project,'owner');
     if (!doc.github) throw httpError(400, '这个项目还没有关联仓库');
+    if(doc.project.archived)throw httpError(409,'归档项目只读');
+    const authorize=(current,repo)=>{
+      if(projectAccess(current,req).role!=='owner')throw httpError(403,'只有项目负责人可以同步仓库');
+      if(current.project.archived||current.github?.fullName!==repo)throw httpError(409,'项目或仓库已变化');
+    };
     const repo = await syncGithubRepo(doc.github);
-    const next = await syncTaskPulls(await saveV2Github(doc, repo));
-    return sendJson(res, 200, { ok: true, github: next.github });
+    const latest=await saveRepositoryRefresh(doc,repo,{authorize:current=>authorize(current,doc.github.fullName)});
+    const {doc:next,pullSync}=await syncTaskPulls(latest,undefined,{authorize});
+    return sendJson(res, 200, { ok: true, github: next.github, pullSync });
   }
 
   if (path === '/api/v2/project/workspace' && method === 'GET') {
@@ -2934,14 +2927,16 @@ async function handleApi(req, res, url) {
         try{
           const response=await mergeGithubPullRequest(repo,review.pr,'merge',review.commit);
           if(!response.merged)throw httpError(409,'GitHub 未合并 PR，请检查仓库规则');
-          result={merged:true,sha:/^[a-f0-9]{7,40}$/i.test(response.sha)?response.sha:''};
+          result={merged:true,sha:/^[a-f0-9]{40}$/i.test(response.sha)?response.sha:''};
         }catch(error){
-          if(error.status&&error.status<500)throw httpError(409,'GitHub 拒绝合并。请检查分支保护、冲突和集成权限后重新发起审批。');
-          throw httpError(409,'Weft 未收到 GitHub 的合并确认。请先到 GitHub 核对 PR 状态。');
+          const status=error.upstreamStatus??error.status;
+          if(status>=400&&status<500&&![408,429].includes(status))throw httpError(409,'GitHub 拒绝合并。请检查分支保护、冲突和集成权限后重新发起审批。');
+          throw httpError(409,'Weft 未收到 GitHub 的合并确认。请同步并核对 PR 状态。');
         }
       }
       if(selected.status==='merged'&&selected.mergeCommit===result.sha)return false;
-      applyMergeResult(current,selected,pr,result,reviewer);
+      if(!recordReviewedMerge(current,selected,{...pr,merged:true,mergeCommit:result.sha},reviewer.actor.login||'本地用户'))
+        throw httpError(409,'GitHub 合并记录与审核不一致，请同步仓库状态');
     });
     let next;
     try{next=await saveResult(true);}
@@ -3347,6 +3342,11 @@ export function startServer() {
   const port = Number(process.env.PORT || 3410);
   const host = process.env.HOST || '127.0.0.1';
   const interval = Number(process.env.LOOM_GITHUB_SYNC_MS || 60 * 1000);
+  setMergeSyncListener(async(doc,recovered)=>{
+    const thread=await agent.ensureThread(doc);
+    for(const {pr,commit} of recovered)await appendAgent(thread,null,'system.notice',{kind:'system'},
+      {code:'GITHUB_MERGE_SYNCED',message:'已从 GitHub 补登记 PR #'+pr+' 的合并提交 '+commit.slice(0,12)+'。'});
+  });
   startAutoSync(interval > 0 ? interval : 60 * 1000);
   startBackupScheduler();
   server.listen(port, host, () => {

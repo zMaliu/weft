@@ -3,10 +3,11 @@
 
 import { createProjectFromGithub, deleteProject, findProjectByGithub, listGithubProjectDocs, readProject, updateProject, projectMember, projectOwnerLogin, v2Error, V2_DIR } from './store.mjs';
 import { ensureWebhook, getIssueByNumber, getPullRequest, getRepoExtras, githubStatus, listIssues, listRepoCollaborators, listUserRepos, syncBranches, syncRepo } from './github.mjs';
-import {setTaskPull} from './handoff.mjs';
+import {canSyncApprovedReview,recordReviewedMerge,setTaskPull} from './handoff.mjs';
 import { syncWorkspace } from './workspace.mjs';
 import { copyFile, mkdir, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
+import { safeText } from './redact.mjs';
 
 const state = {
   running: false,
@@ -18,6 +19,11 @@ const state = {
 
 let timer = null;
 let inflight = null;
+let onMergeSynced;
+
+export function setMergeSyncListener(listener){
+  onMergeSynced=listener;
+}
 
 export function githubSyncState() {
   return { ...state };
@@ -59,19 +65,37 @@ function applyIssues(doc, issues) {
   return changed;
 }
 
-export async function syncTaskPulls(doc,number){
+export async function syncTaskPulls(doc,number,{authorize}={}){
+  const pullSync={recovered:[],unresolved:[],unavailable:[]};
   const repo=doc.github?.fullName;
-  if(!repo||doc.project.archived)return doc;
-  const ids=[...new Set(doc.framework.tasks.filter(t=>t.pull?.repo===repo&&(number?t.pull.number===number:t.pull.state==='open')).map(t=>t.pull.number))];
-  if(!ids.length)return doc;
+  if(!repo||doc.project.archived)return {doc,pullSync};
+  const eligible=pr=>!number||pr===number;
+  const approvals=doc.reviews.filter(review=>canSyncApprovedReview(review)&&eligible(review.pr)&&
+    !doc.reviews.some(other=>other.pr===review.pr&&other.status==='merged'&&other.commit===review.commit&&other.base===review.base));
+  const linked=doc.framework.tasks.filter(t=>t.pull?.repo===repo&&(number?t.pull.number===number:t.pull.state==='open')).map(t=>t.pull.number);
+  const ids=[...new Set([...approvals.map(review=>review.pr),...linked])];
+  if(!ids.length)return {doc,pullSync};
   const updates=new Map();
   for(let i=0;i<ids.length;i+=6){
     const batch=await Promise.all(ids.slice(i,i+6).map(id=>getPullRequest(repo,id).catch(()=>null)));
-    for(const pr of batch)if(pr?.headSha)updates.set(pr.number,pr);
+    for(const [index,pr] of batch.entries())if(pr?.headSha&&pr.number===ids[i+index])updates.set(pr.number,pr);
   }
-  return updateProject(doc.project.id,current=>{
+  const recovered=[];
+  const next=await updateProject(doc.project.id,current=>{
+    authorize?.(current,repo);
     if(current.github?.fullName!==repo||current.project.archived)return false;
     let changed=false;
+    for(const prior of approvals){
+      const pr=updates.get(prior.pr);
+      const review=current.reviews.find(r=>r.id===prior.id);
+      if(!pr||!review||!canSyncApprovedReview(review)||review.human.approvalId!==prior.human.approvalId||
+        review.commit!==prior.commit||review.base!==prior.base||
+        current.reviews.some(other=>other.pr===review.pr&&other.status==='merged'&&other.commit===review.commit&&other.base===review.base))continue;
+      if(recordReviewedMerge(current,review,pr,'GitHub 同步',{observed:true})){
+        recovered.push({pr:review.pr,commit:review.mergeCommit});
+        changed=true;
+      }
+    }
     for(const task of current.framework.tasks){
       if(task.pull?.repo!==repo||task.pull.state==='merged')continue;
       const pr=updates.get(task.pull.number);
@@ -88,6 +112,16 @@ export async function syncTaskPulls(doc,number){
     }
     return changed;
   });
+  if(recovered.length&&onMergeSynced){
+    try{await onMergeSynced(next,recovered);}catch{/* Project JSON remains authoritative. */}
+  }
+  pullSync.recovered=recovered.map(({pr})=>pr);
+  pullSync.unavailable=ids.filter(id=>!updates.has(id));
+  pullSync.unresolved=[...new Set(approvals.filter(prior=>updates.has(prior.pr)&&next.reviews.some(review=>
+    review.id===prior.id&&canSyncApprovedReview(review)&&review.human.approvalId===prior.human.approvalId)&&
+    !next.reviews.some(review=>review.status==='merged'&&review.pr===prior.pr&&review.commit===prior.commit&&review.base===prior.base))
+    .map(review=>review.pr))];
+  return {doc:next,pullSync};
 }
 
 async function updateTasksFromIssues(doc,number) {
@@ -159,28 +193,9 @@ async function syncOne(doc,number,issueNumber) {
       syncRepo(doc.github),
       syncBranches(doc.github.fullName, doc.github.branches).catch(() => doc.github.branches || []),
     ]);
-    const renamed = previousFullName && repo.fullName && previousFullName.toLowerCase() !== repo.fullName.toLowerCase();
-    const latest = await updateProject(doc.project.id, (current) => {
-      if (current.project.archived || current.github?.fullName !== previousFullName) return false;
-      current.github = { ...current.github, ...repo, branches, syncError: null, lastAttemptAt: new Date().toISOString() };
-      if (renamed) {
-        const previousOwner = previousFullName.split('/')[0].toLowerCase();
-        if (projectOwnerLogin(current) === previousOwner && repo.owner.toLowerCase() !== previousOwner) {
-          current.team.owner = repo.owner;
-          current.team.ownerLogin = repo.owner;
-          current.team.githubSyncedAt = null;
-        }
-        current.github.webhookId = 0;
-        current.github.webhookUrl = null;
-        current.github.webhookError = null;
-      }
-      if (current.project.origin?.kind === 'github') {
-        if (current.project.name.includes('/')) current.project.name = repo.fullName;
-        current.project.origin.repo = repo.fullName;
-      }
-    });
+    const latest=await saveRepositoryRefresh(doc,{...repo,branches});
     if (latest.project.archived || latest.github?.fullName !== repo.fullName) return latest.github;
-    const updated = await syncTaskPulls(await updateTasksFromIssues(latest,issueNumber),number);
+    const {doc:updated} = await syncTaskPulls(await updateTasksFromIssues(latest,issueNumber),number);
     if (!updated.project.archived && updated.github?.fullName === repo.fullName) {
       const lastTeamSync = Date.parse(updated.team.githubSyncedAt || '') || 0;
       if (Date.now() - lastTeamSync > 5 * 60 * 1000) await syncProjectTeam(updated).catch(() => {});
@@ -226,7 +241,7 @@ async function syncOne(doc,number,issueNumber) {
       if (current.project.archived || current.github?.fullName !== previousFullName) return false;
       const attemptedAt = new Date().toISOString();
       Object.assign(current.github, {
-        syncError: missing ? '仓库已在 GitHub 删除或无权访问' : err.message,
+        syncError: missing ? '仓库已在 GitHub 删除或无权访问' : safeText(err.message,500),
         repoMissing: missing,
         missingSince: missing ? (current.github.missingSince || attemptedAt) : null,
         lastAttemptAt: attemptedAt,
@@ -234,6 +249,31 @@ async function syncOne(doc,number,issueNumber) {
     });
     throw err;
   }
+}
+
+export function saveRepositoryRefresh(doc,repo,{authorize}={}){
+  const previousFullName=doc.github.fullName;
+  const renamed=repo.fullName&&previousFullName.toLowerCase()!==repo.fullName.toLowerCase();
+  return updateProject(doc.project.id,current=>{
+    authorize?.(current);
+    if(current.project.archived||current.github?.fullName!==previousFullName)return false;
+    current.github={...current.github,...repo,syncError:null,repoMissing:false,missingSince:null,lastAttemptAt:new Date().toISOString()};
+    if(renamed){
+      const previousOwner=previousFullName.split('/')[0].toLowerCase();
+      if(projectOwnerLogin(current)===previousOwner&&repo.owner.toLowerCase()!==previousOwner){
+        current.team.owner=repo.owner;
+        current.team.ownerLogin=repo.owner;
+        current.team.githubSyncedAt=null;
+      }
+      current.github.webhookId=0;
+      current.github.webhookUrl=null;
+      current.github.webhookError=null;
+    }
+    if(current.project.origin?.kind==='github'){
+      if(current.project.name.includes('/'))current.project.name=repo.fullName;
+      current.project.origin.repo=repo.fullName;
+    }
+  });
 }
 
 export async function syncProjectByRepo(fullName,number,issueNumber) {

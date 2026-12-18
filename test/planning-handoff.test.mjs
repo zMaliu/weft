@@ -111,15 +111,68 @@ test('关联 PR 的后台更新覆盖全部开放项，按 webhook 编号同步�
       merge_commit_sha:'b'.repeat(40),head:{sha:'a'.repeat(40),ref:'feature'},base:{ref:'main'}}));
   };
   try{
-    const next=await syncTaskPulls(doc);
+    const {doc:next}=await syncTaskPulls(doc);
     assert.equal(calls.length,13);
     assert.equal(next.framework.tasks[12].status,'done');
     assert.equal(next.framework.tasks[12].pull.state,'merged');
-    const last=await syncTaskPulls(next,14);
+    const {doc:last}=await syncTaskPulls(next,14);
     assert.equal(last.framework.tasks[13].pull.state,'open');
     assert.equal(calls.at(-1),14);
   }finally{
     globalThis.fetch=net;
     if(previous===undefined)delete process.env.GITHUB_TOKEN;else process.env.GITHUB_TOKEN=previous;
+  }
+});
+
+test('PR 同步核对已批准的源提交与目标分支，保留人工决定并幂等补登记',async()=>{
+  const preset=await createProject({idea:'验证重启后补登记独立审核的结果'});
+  const project=preset.project.id,repo='example/recover';
+  const head='a'.repeat(40),base='b'.repeat(40),commit='f'.repeat(40);
+  const human={approved:true,by:'负责人',note:'已验证',via:'approval',approvalId:'ap_12345678'};
+  const doc=await updateProject(project,d=>{
+    d.github={owner:'example',repo:'recover',defaultBranch:'main',pulls:[{number:7,state:'open'}]};
+    d.scaffold={status:'pr_open',branch:'feature',pr:7,commit:head};
+    d.reviews=[
+      {id:'rv_keeper',pr:7,base:'main',commit:head,baseCommit:base,status:'approved',human},
+      {id:'rv_no_approval',pr:8,base:'main',commit:head,baseCommit:base,status:'approved',human:{approved:true}}
+    ];
+  });
+  const oldToken=process.env.GITHUB_TOKEN,net=globalThis.fetch;
+  let remoteHead='c'.repeat(40),remoteTarget='main',remoteState='closed',calls=0;
+  process.env.GITHUB_TOKEN='fixture-only';
+  globalThis.fetch=(url,options)=>{
+    const path=new URL(url).pathname;
+    if(path!=='/repos/'+repo+'/pulls/7')return net(url,options);
+    assert.equal(options.method,'GET');
+    calls++;
+    return Promise.resolve(Response.json({number:7,state:remoteState,merged:remoteState==='closed',merge_commit_sha:commit,
+      merged_at:'2026-12-15T12:30:00Z',head:{sha:remoteHead,ref:'feature'},base:{ref:remoteTarget,sha:'d'.repeat(40)}}));
+  };
+  try{
+    const differentHead=await syncTaskPulls(doc);
+    assert.equal(differentHead.doc.reviews[0].status,'approved');
+    assert.deepEqual(differentHead.pullSync,{recovered:[],unresolved:[7],unavailable:[]});
+    remoteHead=head;
+    remoteTarget='other';
+    assert.equal((await syncTaskPulls(doc)).doc.reviews[0].status,'approved');
+    remoteTarget='main';
+    remoteState='open';
+    assert.equal((await syncTaskPulls(doc)).doc.reviews[0].status,'approved');
+    remoteState='closed';
+    const {doc:next,pullSync}=await syncTaskPulls(doc,7);
+    assert.deepEqual(pullSync,{recovered:[7],unresolved:[],unavailable:[]});
+    assert.equal(next.reviews[0].mergeCommit,commit);
+    assert.equal(next.reviews[0].mergedAt,'2026-12-15T12:30:00.000Z');
+    assert.deepEqual(next.reviews[0].human,human);
+    assert.equal(next.reviews[1].status,'approved');
+    assert.equal(next.scaffold.status,'merged');
+    assert.equal(next.github.pulls.length,0);
+    assert.equal(next.reviewAudit.filter(e=>e.action==='merge_synced').length,1);
+    assert.deepEqual((await syncTaskPulls(doc,7)).doc.reviewAudit,next.reviewAudit);
+    await syncTaskPulls(next);
+    assert.equal(calls,5);
+  }finally{
+    globalThis.fetch=net;
+    if(oldToken===undefined)delete process.env.GITHUB_TOKEN;else process.env.GITHUB_TOKEN=oldToken;
   }
 });

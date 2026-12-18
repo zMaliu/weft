@@ -2,7 +2,7 @@
 // application modules so no test can inherit production credentials or paths.
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 process.env.NODE_ENV = 'test';
 for (const key of [
@@ -36,7 +36,7 @@ globalThis.fetch = (input, init = {}) => {
   try { local = ['127.0.0.1', 'localhost', '::1'].includes(new URL(address).hostname); } catch { /* relative URL */ }
   const method = String(init.method || 'GET').toUpperCase();
   if (!local) {
-    globalThis.__weftTestExternalCalls.push(address);
+    globalThis.__weftTestExternalCalls.push(true);
     return Promise.reject(new Error('外部网络已在测试环境禁用'));
   }
   if (['GET', 'HEAD', 'OPTIONS'].includes(method)) return nativeFetch(input, init);
@@ -45,10 +45,12 @@ globalThis.fetch = (input, init = {}) => {
   return nativeFetch(input, { ...init, headers });
 };
 
-if (process.env.WEFT_TEST_ISOLATION_REPORT) {
+const testFile=basename(process.argv[1]||'');
+if (process.env.WEFT_TEST_ISOLATION_REPORT_DIR && testFile.endsWith('.test.mjs')) {
   process.on('exit', () => {
     try {
-      writeFileSync(process.env.WEFT_TEST_ISOLATION_REPORT, JSON.stringify({ externalCalls: globalThis.__weftTestExternalCalls || [] }));
-    } catch { /* verification script reports a missing report file */ }
+      writeFileSync(join(process.env.WEFT_TEST_ISOLATION_REPORT_DIR,testFile+'.json'),
+        JSON.stringify({externalCallCount:globalThis.__weftTestExternalCalls.length}),{flag:'wx'});
+    } catch { /* Verification reports missing files. */ }
   });
 }
