@@ -5,7 +5,7 @@ import { mountMain } from './main.js';
 import { mountSettings } from './settings.js';
 import { mountGithub } from './github.js';
 import { mount as mountProject } from './project.js';
-import { esc, skeleton } from './lib.js';
+import { api, esc, showToast, skeleton } from './lib.js';
 
 const main = document.getElementById('main');
 const header = document.getElementById('site-header');
@@ -26,9 +26,13 @@ function parseHash() {
 
 function setHeader(html) {
   header.innerHTML = html;
-  header.querySelector('[data-logout]')?.addEventListener('click', async () => {
-    await fetch('/api/v2/auth/logout', { method: 'POST' });
-    location.assign('/');
+  header.querySelector('[data-logout]')?.addEventListener('click', async e => {
+    const button=e.currentTarget;
+    button.disabled=true;
+    try{
+      await api('/api/v2/auth/logout', { method: 'POST' });
+      location.assign(authState.portalLogout||'/');
+    }catch(error){button.disabled=false;showToast(error.message,'bad');}
   });
 }
 function navigate(hash) { if (location.hash !== hash) location.hash = hash; }
@@ -83,9 +87,12 @@ async function route() {
       setTitle('登录');
       const loginError = new URLSearchParams(location.search).has('login_error');
       const next = encodeURIComponent(location.hash);
-      view.innerHTML = '<section class="auth-panel"><h1>' + (authState.configured ? '使用 GitHub 登录' : 'GitHub 登录尚未配置') + '</h1>' +
+      view.innerHTML = '<section class="auth-panel"><h1>登录织序 Weft</h1>' +
         (loginError ? '<p class="inline-error" role="alert">登录未完成，请重试。</p>' : '') +
-        (authState.configured ? '<a class="btn btn--primary" href="/api/v2/auth/github/start?next=' + next + '">继续前往 GitHub</a>' : '') + '</section>';
+        (authState.portalLogin ? '<p>项目成员可用 GitHub 账号进入已授权的项目。管理员也可通过 MLserver 门户登录。</p>' : '') +
+        (authState.configured ? '<a class="btn btn--primary" href="/api/v2/auth/github/start?next=' + next + '">使用 GitHub 登录</a>' : '') +
+        (authState.portalLogin ? '<a class="btn" href="'+esc(authState.portalLogin)+'">使用 MLserver 门户</a>' : '') +
+        (!authState.configured&&!authState.portalLogin ? '<p>GitHub 登录尚未配置，请联系管理员。</p>' : '') + '</section>';
       main.focus({ preventScroll: true });
       return;
     }

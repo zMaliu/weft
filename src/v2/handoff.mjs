@@ -1,0 +1,29 @@
+import {safeText} from './redact.mjs';
+
+export function setTaskPull(task,repo,pr) {
+  task.pull={
+    repo,number:pr.number,branch:pr.head,base:pr.base,sha:pr.headSha,
+    state:pr.merged?'merged':pr.state==='closed'?'closed':'open',
+    mergeCommit:pr.merged?pr.mergeCommit:'',
+  };
+  if(pr.merged)task.status='done';
+  else if(pr.state==='open'&&task.status==='todo')task.status='doing';
+  return task.pull;
+}
+
+export function taskHandoff(doc,task) {
+  if(!doc.delivery?.baseline||!doc.baseline)throw Object.assign(new Error('请先确认当前开发基线'),{status:409});
+  const project=doc.project,repo=doc.github;
+  const module=doc.framework.modules.find(x=>x.id===task.module);
+  const related=doc.framework.interfaces.filter(x=>x.module===task.module);
+  const dependencies=(task.dependsOn||[]).map(id=>doc.framework.tasks.find(t=>t.id===id)).filter(Boolean);
+  const rows=[['项目',project.name],['工作项',task.id+' · '+task.title],['负责人',task.assignee||'待分配'],
+    ['仓库',repo?'https://github.com/'+repo.fullName:'未关联'],['建议开发分支',task.branch||'由团队协商'],
+    ['目标分支',repo?.defaultBranch||'由团队协商'],['设计基线',JSON.stringify(doc.baseline.revs)],
+    ['需求目标',doc.clarify.summary?.goal],['模块',module&&module.id+' · '+module.name+' · '+module.responsibility],
+    ['任务说明',task.note],['验收标准',task.acceptance?.map(text=>'- '+text).join('\n')],
+    ['相关接口',related.map(api=>'- '+api.id+' '+api.method+' '+api.path+' · '+api.name+'\n  请求 '+api.request+'\n  响应 '+api.response+'\n  权限 '+api.auth).join('\n')],
+    ['前置工作项',dependencies.map(t=>'- '+t.id+' '+t.title+' · '+t.status).join('\n')]];
+  const content=rows.filter(([,value])=>value).map(([heading,value])=>'## '+heading+'\n\n'+safeText(value,3000)).join('\n\n');
+  return '# Weft 开发交接\n\n'+content+'\n\n## 反馈交付\n\n在团队确认的分支上完成工作和检查。发起 PR 后在 Weft 的工作项录入 PR 编号，负责人将复核代码和检查。\n';
+}

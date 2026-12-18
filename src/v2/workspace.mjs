@@ -26,7 +26,7 @@ function gitEnv(token) {
   if (token) {
     const header = 'AUTHORIZATION: basic ' + Buffer.from('x-access-token:' + token).toString('base64');
     env.GIT_CONFIG_COUNT = '1';
-    env.GIT_CONFIG_KEY_0 = 'http.extraheader';
+    env.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader';
     env.GIT_CONFIG_VALUE_0 = header;
   }
   return env;
@@ -211,7 +211,7 @@ export async function syncWorkspace(doc, { initialize = false } = {}) {
   if (!(await isCheckout(path))) {
     if (!initialize) return { enabled: false, status: 'not_initialized', path: '', branch: '', dirty: false, ahead: 0, behind: 0 };
     const full = await realpath(WORKSPACE_DIR);
-    const target = resolve(path);
+    const target = join(full, id);
     if (!target.startsWith(full + '/') || target === full) throw githubError(400, '工作区路径不安全');
     await execFile('git', ['clone', '--origin', 'origin', '--', 'https://github.com/' + doc.github.fullName + '.git', target], {
       cwd: full,

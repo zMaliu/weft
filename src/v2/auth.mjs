@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import {readFile} from 'node:fs/promises';
 
 const SESSION_COOKIE = 'weft_github_session';
 const STATE_COOKIE = 'weft_github_oauth_state';
@@ -14,9 +15,12 @@ export function githubOAuthConfigured() {
 }
 
 export function githubOAuthRequired() {
-  return process.env.LOOM_REQUIRE_GITHUB_OAUTH === '1' || Boolean(clientId() || clientSecret());
+  return hybridAuth() || process.env.LOOM_REQUIRE_GITHUB_OAUTH === '1' || Boolean(clientId() || clientSecret());
 }
 
+export const hybridAuth=()=>process.env.LOOM_AUTH_MODE==='hybrid';
+export const portalLoginUrl=()=>new URL('/login?next='+encodeURIComponent(oauthOrigin()+'/'),process.env.LOOM_PORTAL_URL||'https://mlserver.us.ci').href;
+const portalLogoutUrl=()=>new URL('/logout',process.env.LOOM_PORTAL_URL||'https://mlserver.us.ci').href;
 function cookie(req, name) {
   const raw = String(req.headers.cookie || '');
   for (const part of raw.split(';')) {
@@ -59,12 +63,35 @@ export function githubSession(req) {
   return { id: Number(session.id), login: String(session.login), name: String(session.name || '') };
 }
 
-export function sessionStatus(req) {
-  const user = githubSession(req);
+export async function requestIdentity(req) {
+  const github=githubSession(req);
+  if(github)return {...github,provider:'github'};
+  if(!hybridAuth())return null;
+  const portalName=process.env.LOOM_PORTAL_LOGIN;
+  const login=process.env.LOOM_GITHUB_ADMIN_LOGIN;
+  const keyFile=process.env.LOOM_PORTAL_SESSION_KEY_FILE;
+  if(!portalName||!login||!keyFile||!/^[a-z0-9-]{1,39}$/i.test(login))return null;
+  const token=cookie(req,'mlserver_session');
+  const match=/^([a-zA-Z0-9_-]{1,384})\.([a-f0-9]{64})$/.exec(token);
+  if(!match)return null;
+  const key=await readFile(keyFile,'utf8').then(s=>s.trim()).catch(()=>'');
+  if(!/^[a-f0-9]{64}$/i.test(key))return null;
+  const payload=Buffer.from(match[1],'base64url');
+  const expected=createHmac('sha256',Buffer.from(key,'hex')).update(payload).digest();
+  if(!timingSafeEqual(Buffer.from(match[2],'hex'),expected))return null;
+  const split=payload.toString('utf8').split('|');
+  if(split.length!==2||split[0]!==portalName||!/^\d{1,15}$/.test(split[1])||Number(split[1])*1000<=Date.now())return null;
+  return {id:'portal:'+login.toLowerCase(),login,name:portalName,provider:'portal'};
+}
+
+export async function sessionStatus(req) {
+  const user = await requestIdentity(req);
   return {
     configured: githubOAuthConfigured(),
     required: githubOAuthRequired(),
     authenticated: !githubOAuthRequired() || Boolean(user),
+    portalLogin:hybridAuth()?portalLoginUrl():null,
+    portalLogout:user?.provider==='portal'?portalLogoutUrl():null,
     user,
   };
 }

@@ -995,6 +995,7 @@ function validateTaskImplementation(raw, existingPaths = []) {
   if (!node.summary) errors.push('summary: 不能为空');
   if (node.notes.length > 1800) errors.push('notes: 不能超过 1800 字');
   if (node.testCommand.length > 300) errors.push('testCommand: 不能超过 300 字');
+  if (findSecret([node.summary,node.notes,node.testCommand].join('\n'))) errors.push('summary/notes/testCommand: 疑似包含密钥');
   const seen = new Set();
   const known = new Set(existingPaths);
   const knownDirs = existingPaths.map((path) => path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '').filter(Boolean);

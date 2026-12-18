@@ -70,6 +70,26 @@ test('仅讨论模式即使模型要求修改也不会写入',async()=>{
   assert.equal((await readProject(doc.project.id)).clarify.summary,null);
 });
 
+test('智能体读取并更新项目交付计划，旧版本写入被拒绝',async()=>{
+  let step=0;
+  const plan={kind:'sprint',name:'验证迭代',target:'2027-01-04',expectedBoardRev:0,expectedTaskRev:0};
+  const {thread,services,doc}=await fixture(async()=>[
+    call('get_delivery_plan',{}),
+    call('update_delivery_plan',plan),
+    call('update_delivery_plan',{...plan,summary:'不能覆盖旧版本'}),
+    reply('已创建迭代')
+  ][step++]);
+  services.names=()=>['get_delivery_plan','update_delivery_plan'];
+  await start(thread,{message:'创建一项验证迭代计划'},services);
+  await wait(thread,'completed');
+  const current=await readProject(doc.project.id);
+  assert.equal(current.board.plans[0].target,plan.target);
+  assert.equal(current.board.plans[0].summary,'');
+  const trail=await events(thread.id);
+  assert.equal(trail.filter(e=>e.type==='board.updated').length,1);
+  assert.ok(trail.some(e=>e.type==='tool.result'&&e.data.ok===false));
+});
+
 test('取消等待中的工具后，不执行同批次剩余修改',async()=>{
   let entered;
   const started=new Promise(resolve=>{entered=resolve;});

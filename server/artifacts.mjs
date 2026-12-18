@@ -21,10 +21,10 @@ export function restore(doc,snapshot) {
   const restored=tasks.map(t=>{
     const live=current.get(t.id);
     current.delete(t.id);
-    if(!live)return {...t,status:'todo',issue:0,branch:'',aiRun:null,assignee:'',blocker:'',note:''};
-    return {...t,...Object.fromEntries(['status','issue','branch','aiRun','assignee','blocker','note','createdAt','startedAt','completedAt'].map(k=>[k,live[k]]))};
+    if(!live)return {...t,status:'todo',issue:0,branch:'',pull:undefined,aiRun:null,assignee:'',blocker:'',note:''};
+    return {...t,...Object.fromEntries(['status','issue','branch','pull','aiRun','assignee','blocker','note','createdAt','startedAt','completedAt'].map(k=>[k,live[k]]))};
   });
-  if([...current.values()].some(t=>t.aiRun||t.issue||t.status!=='todo'||t.branch||t.assignee)) throw v2Error(409,'恢复将移除已分配或执行的任务，请手动合并');
+  if([...current.values()].some(t=>t.pull||t.aiRun||t.issue||t.status!=='todo'||t.branch||t.assignee)) throw v2Error(409,'恢复将移除已分配或执行的任务，请手动合并');
   validateGraph(restored);
   retainModuleGrants(doc,modules);
   Object.assign(doc.framework,{modules,tech,interfaces,tasks:restored,status:'draft'});

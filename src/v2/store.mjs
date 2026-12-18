@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { backup, snapshot } from './history.mjs';
-import { planningFields, trackBoard } from './planning.mjs';
+import { planningFields, trackBoard,validateGraph } from './planning.mjs';
 import { deliveryContext, recordDelivery } from './delivery.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -258,7 +258,13 @@ function normalizeFramework(raw) {
     issue: Number(t.issue) || 0,
     assignee: str(t.assignee),
     branch: str(t.branch),
+    ...(t.pull&&Number.isSafeInteger(t.pull.number)&&t.pull.number>0?{pull:{
+      repo:str(t.pull.repo),number:t.pull.number,branch:str(t.pull.branch),base:str(t.pull.base),
+      sha:str(t.pull.sha).slice(0,40),state:['open','closed','merged'].includes(t.pull.state)?t.pull.state:'open',
+      mergeCommit:str(t.pull.mergeCommit).slice(0,40),
+    }}:{}),
     aiRun: t.aiRun && typeof t.aiRun === 'object' ? {
+      ...(t.aiRun.repo?{repo:str(t.aiRun.repo)}:{}),
       at: t.aiRun.at || null,
       status: ['pr_open', 'approved', 'merged', 'closed'].includes(str(t.aiRun.status)) ? str(t.aiRun.status) : 'pr_open',
       branch: str(t.aiRun.branch),
@@ -733,6 +739,7 @@ export function projectOwnerLogin(doc) {
 
 export function isProjectOwner(doc, actor) {
   const owner = projectOwnerLogin(doc);
+  if(actor.provider==='portal')return owner===actor.login.toLowerCase();
   const member = doc.team.members.find((item) => item.login.toLowerCase() === owner);
   return member?.githubId ? member.githubId === actor.id : owner === actor.login.toLowerCase();
 }
@@ -748,6 +755,7 @@ export function retainModuleGrants(doc, nextModules) {
 }
 
 export function projectMember(doc, actor) {
+  if(actor.provider==='portal')return doc.team.members.find(member=>member.login&&member.login.toLowerCase()===actor.login.toLowerCase());
   return doc.team.members.find((member) => member.githubId
     ? member.githubId === actor.id
     : member.login && member.login.toLowerCase() === actor.login.toLowerCase());
@@ -787,6 +795,16 @@ export async function saveAnswers(doc, answers) {
 export async function saveFramework(doc, framework) {
   const next = await updateProject(doc.project.id, (current) => {
     const normalized = normalizeFramework(framework);
+    const old=new Map(current.framework.tasks.map(t=>[t.id,t]));
+    const tasks=normalized.tasks.map(t=>{
+      const previous=old.get(t.id);
+      return previous?{...previous,title:t.title,module:t.module,estimate:t.estimate}:{...t,pull:undefined,aiRun:null,issue:0};
+    });
+    const ids=new Set(tasks.map(t=>t.id));
+    tasks.push(...current.framework.tasks.filter(t=>!ids.has(t.id)));
+    if(tasks.some(t=>!normalized.modules.some(m=>m.id===t.module)))throw v2Error(409,'请先迁移关联工作项，再移除模块');
+    validateGraph(tasks);
+    normalized.tasks=tasks;
     retainModuleGrants(current, normalized.modules);
     current.framework = normalized;
   });
@@ -796,7 +814,15 @@ export async function saveFramework(doc, framework) {
 
 export async function saveTasks(doc, tasks) {
   const next = await updateProject(doc.project.id, (current) => {
-    current.framework = normalizeFramework({ ...current.framework, tasks });
+    const old=new Map(current.framework.tasks.map(t=>[t.id,t]));
+    const rows=tasks.map((row,i)=>{
+      const id=str(row.id)||'T'+(i+1),previous=old.get(id);
+      return {...previous,...row,id,pull:previous?.pull,aiRun:previous?.aiRun||row.aiRun};
+    });
+    const ids=new Set(rows.map(row=>row.id));
+    for(const task of old.values())if(!ids.has(task.id))rows.push(task);
+    validateGraph(rows);
+    current.framework=normalizeFramework({...current.framework,tasks:rows});
   });
   doc.framework = next.framework;
   return next;
@@ -822,9 +848,12 @@ export async function applyProjectChange(doc, change) {
       });
       proposed.tasks = proposed.tasks.map((task) => {
         const previous = previousTasks.get(task.id);
-        return previous ? { ...task, status: previous.status, blocker: previous.blocker, note: previous.note,
-          issue: previous.issue, assignee: previous.assignee, branch: previous.branch, aiRun: previous.aiRun } : task;
+        return previous ? { ...previous, module:task.module,title:task.title,estimate:task.estimate } : task;
       });
+      const existing=new Set(proposed.tasks.map(task=>task.id));
+      proposed.tasks.push(...current.framework.tasks.filter(task=>!existing.has(task.id)));
+      if(proposed.tasks.some(t=>!proposed.modules.some(m=>m.id===t.module)))throw v2Error(409,'请先迁移关联工作项，再移除模块');
+      validateGraph(proposed.tasks);
       retainModuleGrants(current, proposed.modules);
       current.framework = proposed;
       current.framework.status = 'draft';

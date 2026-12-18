@@ -2,7 +2,8 @@
 // 并在打开项目时做 stale-while-revalidate。
 
 import { createProjectFromGithub, deleteProject, findProjectByGithub, listGithubProjectDocs, readProject, updateProject, projectMember, projectOwnerLogin, v2Error, V2_DIR } from './store.mjs';
-import { ensureWebhook, getRepoExtras, githubStatus, listIssues, listRepoCollaborators, listUserRepos, syncBranches, syncRepo } from './github.mjs';
+import { ensureWebhook, getPullRequest, getRepoExtras, githubStatus, listIssues, listRepoCollaborators, listUserRepos, syncBranches, syncRepo } from './github.mjs';
+import {setTaskPull} from './handoff.mjs';
 import { syncWorkspace } from './workspace.mjs';
 import { copyFile, mkdir, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -48,7 +49,7 @@ function applyIssues(doc, issues) {
       if (!issue) continue;
       let next = task.status;
       if (issue.state === 'closed') next = 'done';
-      else if (next !== 'done' && commitMentions(task.issue)) next = 'doing';
+      else if (next === 'todo' && commitMentions(task.issue)) next = 'doing';
       if (next !== task.status) {
         task.status = next;
         changed = true;
@@ -56,6 +57,37 @@ function applyIssues(doc, issues) {
     }
   }
   return changed;
+}
+
+export async function syncTaskPulls(doc,number){
+  const repo=doc.github?.fullName;
+  if(!repo||doc.project.archived)return doc;
+  const ids=[...new Set(doc.framework.tasks.filter(t=>t.pull?.repo===repo&&(number?t.pull.number===number:t.pull.state==='open')).map(t=>t.pull.number))];
+  if(!ids.length)return doc;
+  const updates=new Map();
+  for(let i=0;i<ids.length;i+=6){
+    const batch=await Promise.all(ids.slice(i,i+6).map(id=>getPullRequest(repo,id).catch(()=>null)));
+    for(const pr of batch)if(pr?.headSha)updates.set(pr.number,pr);
+  }
+  return updateProject(doc.project.id,current=>{
+    if(current.github?.fullName!==repo||current.project.archived)return false;
+    let changed=false;
+    for(const task of current.framework.tasks){
+      if(task.pull?.repo!==repo||task.pull.state==='merged')continue;
+      const pr=updates.get(task.pull.number);
+      if(!pr)continue;
+      const original=doc.framework.tasks.find(t=>t.id===task.id);
+      if(JSON.stringify(original?.pull)!==JSON.stringify(task.pull))continue;
+      const before=JSON.stringify([task.pull,task.status]);
+      setTaskPull(task,repo,pr);
+      if(task.aiRun?.pr===pr.number&&(!task.aiRun.repo||task.aiRun.repo===repo)){
+        const status=pr.merged?'merged':pr.state==='closed'?'closed':'pr_open';
+        if(task.aiRun.status!==status){task.aiRun.status=status;changed=true;}
+      }
+      if(JSON.stringify([task.pull,task.status])!==before)changed=true;
+    }
+    return changed;
+  });
 }
 
 async function updateTasksFromIssues(doc) {
@@ -114,7 +146,7 @@ export async function syncProjectTeam(doc) {
   });
 }
 
-async function syncOne(doc) {
+async function syncOne(doc,number) {
   if (doc.project.archived) return doc.github;
   const previousFullName = doc.github.fullName;
   try {
@@ -143,7 +175,7 @@ async function syncOne(doc) {
       }
     });
     if (latest.project.archived || latest.github?.fullName !== repo.fullName) return latest.github;
-    const updated = await updateTasksFromIssues(latest);
+    const updated = await syncTaskPulls(await updateTasksFromIssues(latest),number);
     if (!updated.project.archived && updated.github?.fullName === repo.fullName) {
       const lastTeamSync = Date.parse(updated.team.githubSyncedAt || '') || 0;
       if (Date.now() - lastTeamSync > 5 * 60 * 1000) await syncProjectTeam(updated).catch(() => {});
@@ -199,11 +231,11 @@ async function syncOne(doc) {
   }
 }
 
-export async function syncProjectByRepo(fullName) {
+export async function syncProjectByRepo(fullName,number) {
   const doc = await findProjectByGithub(fullName);
   if (!doc) return null;
   try {
-    return await syncOne(doc);
+    return await syncOne(doc,number);
   } catch {
     return null;
   }

@@ -3,6 +3,7 @@ import {updateProject,v2Error} from '../../src/v2/store.mjs';
 import {alternateThreadId,seedThread} from '../../src/v2/agent-seed.mjs';
 import {parseJsonObject} from '../../src/ai/client.mjs';
 import {artifact,patchArtifact} from '../artifacts.mjs';
+import {updateBoard} from '../../src/v2/planning.mjs';
 import {agentModel} from './model.mjs';
 import {append,bus,events,get,list,put,pointThread,safeText,serialize} from './storage.mjs';
 
@@ -12,7 +13,7 @@ const active=new Map();
 const waiting=['waiting_user','waiting_approval','paused_budget','interrupted'];
 const policyOf=doc=>({...{mode:'auto',baselineApproval:'confirm',github:{autoCreateRepo:true},sandbox:{maxCommandTimeoutMs:120000,maxOutputBytes:32768}},...doc.policy});
 const KEYS=['requirements','framework','interfaces','architecture','tasks','scenarios','decisions'];
-const WRITES=['update_requirements','update_framework','update_interfaces','update_architecture','update_tasks','update_scenarios','record_decision','request_baseline'];
+const WRITES=['update_requirements','update_framework','update_interfaces','update_architecture','update_tasks','update_scenarios','update_delivery_plan','record_decision','request_baseline'];
 const text={type:'string'}, integer={type:'integer'}, boolean={type:'boolean'}, obj={type:'object'}, array={type:'array',items:obj};
 const properties={
   get_project_state:{},get_idea:{},get_artifact:{artifact:{type:'string',enum:KEYS}},get_github_summary:{},get_pr_diff:{pr:integer,page:integer},
@@ -21,6 +22,7 @@ const properties={
   update_requirements:{requirements:obj,expectedRev:integer},update_framework:{modules:array,tech:array,techConstraints:text,expectedRev:integer},
   update_interfaces:{items:array,expectedRev:integer},update_architecture:{layers:array,folders:array,decisions:array,expectedRev:integer},
   update_tasks:{tasks:array,mode:text,expectedRev:integer},update_scenarios:{items:array,mode:text,expectedRev:integer},
+  get_delivery_plan:{},update_delivery_plan:{kind:{type:'string',enum:['sprint','milestone','release']},name:text,status:{type:'string',enum:['planned','active','done']},start:text,target:text,summary:text,expectedBoardRev:integer,expectedTaskRev:integer},
   record_decision:{text},request_baseline:{artifacts:{type:'array',items:text}},
   evaluate_idea:{},transfer_idea_to_project:{name:text,createRepo:boolean},
   analyze_repository:{apply:boolean},implement_task:{taskId:text,instruction:text,baseBranch:text},
@@ -42,6 +44,8 @@ const summary={
   run_checks:'在隔离环境中执行检查，检查 status 以判断是否通过。',
   transfer_idea_to_project:'在用户明确要求后转入项目。仅在用户要求建仓时传 createRepo=true。',
   merge_pr:'请求负责人批准后尝试合并。',update_tasks:'按 ID 更新工作项。支持 module、title、type、status、priority、acceptance、assignee、parent、dependsOn、sprint、milestone、release、due。',
+  get_delivery_plan:'读取迭代、里程碑和发布计划，以及保存计划所需的两个版本。',
+  update_delivery_plan:'创建或更新迭代、里程碑和发布计划。先读取计划，传入 expectedBoardRev 和 expectedTaskRev。日期用 YYYY-MM-DD，或空白。通过 update_tasks 按同名计划分配工作项。',
 };
 export const toolNames=Object.freeze(Object.keys(properties));
 const toolSpecs=(names)=>names.map(name=>({type:'function',function:{name,description:summary[name]||'Weft 操作 '+name,
@@ -181,6 +185,7 @@ const approvedKind=(name,args,policy)=>{
   if((name==='transfer_idea_to_project'&&args.createRepo===true)||name==='create_repo'||name==='link_repo')return 'custom';
   if(name==='scaffold_project'&&args.force)return 'custom';
   if(name==='request_approval')return 'custom';
+  if(name==='update_delivery_plan'&&args.status==='done')return 'custom';
   if(policy.mode==='stepwise'&&!low.has(name))return 'custom';
   return null;
 };
@@ -199,6 +204,7 @@ async function useTool(name,args,ctx){
   if(name==='get_project_state'){run.verifyFirst=false;return state(doc,thread);}
   if(name==='get_idea'&&thread.kind==='idea')return doc;
   if(name==='get_artifact')return artifact(doc,args.artifact);
+  if(name==='get_delivery_plan')return {plans:doc.board?.plans||[],boardRev:doc.board?.rev||0,taskRev:artifact(doc,'tasks').rev};
   if(name==='update_plan'){
     if(!args.steps?.length||args.steps.length>12||args.steps.some(s=>!s?.title||!['pending','in_progress','done','blocked','skipped'].includes(s.status)))throw v2Error(422,'计划格式无效');
     run.plan=args.steps.map((s,i)=>({id:'s'+(i+1),title:safeText(s.title,180),status:s.status,note:safeText(s.note,300)}));
@@ -232,6 +238,12 @@ async function useTool(name,args,ctx){
       const permission=services.access(current);
       if(current.project.archived)throw v2Error(409,'项目已归档');
       if(ctx.approval&&current.delivery?.rev!==ctx.approval.details.rev)throw v2Error(409,'项目产物已变化，请重新申请审批');
+      if(name==='update_delivery_plan'){
+        const {expectedBoardRev,expectedTaskRev,...plan}=args;
+        if(expectedBoardRev!==(current.board?.rev||0)||expectedTaskRev!==artifact(current,'tasks').rev)throw v2Error(409,'交付计划或工作项已更新，请重新读取');
+        updateBoard(current,{plan},permission);
+        return;
+      }
       if(name==='record_decision'){
         const message=safeText(args.text,2000).trim();if(!message)throw v2Error(422,'请填写决策');
         if(permission.role!=='owner'&&!permission.editTasks.length&&!permission.editModules.length)throw v2Error(403,'没有记录决策的权限');
@@ -266,6 +278,11 @@ async function useTool(name,args,ctx){
       const expectedRev=args.expectedRev??artifact(doc,key).rev;
       patchArtifact(current,key,{value,expectedRev},permission);
     });
+    if(name==='update_delivery_plan'){
+      const plan=next.board.plans.find(p=>p.kind===args.kind&&p.name===args.name.trim());
+      await append(thread,run.id,'board.updated',modelActor,{kind:plan.kind,name:plan.name,status:plan.status,rev:next.board.rev});
+      return {plan,boardRev:next.board.rev};
+    }
     const key=name==='request_baseline'?'requirements':name==='record_decision'?'decisions':artifactKey(name);
     await append(thread,run.id,name==='request_baseline'?'baseline.updated':'artifact.updated',modelActor,
       name==='request_baseline'?{baseline:next.baseline,artifacts:args.artifacts.map(name=>({name,rev:artifact(next,name).rev}))}:{artifact:key,rev:artifact(next,key).rev,by:'agent'});

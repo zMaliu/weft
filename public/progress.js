@@ -350,7 +350,7 @@ function reviewHTML(data, busy) {
   const reviews = Array.isArray(data.reviews) ? data.reviews : [];
   const tasks = tasksOf(data);
   const items = pulls.map((pr) => {
-    const related = tasks.filter((task) => task.branch && pr.head && task.branch === pr.head).map((task) => task.title);
+    const related = tasks.filter(task=>(task.pull?.repo===github.fullName&&task.pull?.number===pr.number)||task.aiRun?.pr===pr.number||(task.branch&&pr.head&&task.branch===pr.head)).map((task) => task.title);
     const review = latestReviewForPr(reviews, pr);
     return prReviewHTML(pr, review, related, data.access.canReview, busy);
   }).join('');

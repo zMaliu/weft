@@ -108,7 +108,7 @@ export function connectAgent(id,state,{signal,change,progress,error}){
     if(stopped)return;
     if(!globalThis.EventSource){usePolling();return;}
     source=new EventSource(path()+'/events?format=sse&after='+latest);
-    for(const type of ['thread.updated','user.message','assistant.message','run.started','run.interrupted','run.ended','run.resumed','run.paused','tool.result','plan.updated','question.asked','question.answered','approval.requested','approval.decided','artifact.updated','baseline.updated','policy.updated','resync'])source.addEventListener(type,refresh);
+    for(const type of ['thread.updated','user.message','assistant.message','run.started','run.interrupted','run.ended','run.resumed','run.paused','tool.result','plan.updated','question.asked','question.answered','approval.requested','approval.decided','artifact.updated','baseline.updated','policy.updated','board.updated','resync'])source.addEventListener(type,refresh);
     source.addEventListener('run.progress',e=>{try{progress(JSON.parse(e.data));}catch{/* invalid frame */}});
     source.onerror=()=>{source.close();usePolling();};
   };
