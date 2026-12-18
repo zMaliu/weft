@@ -65,6 +65,7 @@ export async function mount(root, ctx) {
   };
   let destroyed = false;
   let connection;
+  let initialDeliveryJobs;
   let stepCleanup = null;
   function runStepCleanup() {
     if (typeof stepCleanup === 'function') {
@@ -384,11 +385,20 @@ export async function mount(root, ctx) {
       });
     }
     if(S.board&&!S.panel){
-      bindBoard(root.querySelector('#board-root'),S.data,S.boardState,{paint:()=>{syncUrl();paint();},save:data=>{S.data=data;S.error=null;if(S.boardState.selected==='new')S.boardState.selected='';syncUrl();paint();},error:message=>showToast(message,'bad')});
+      bindBoard(root.querySelector('#board-root'),S.data,S.boardState,{
+        signal:ctx.signal,initialDeliveryJobs,
+        paint:()=>{syncUrl();paint();},
+        save:data=>{S.data=data;initialDeliveryJobs=null;S.error=null;if(S.boardState.selected==='new')S.boardState.selected='';syncUrl();paint();},
+        error:message=>showToast(message,'bad'),
+      });
       return;
     }
     if (S.runtime && !S.panel) {
-      bindDeliveryJobs(root,S.data.project.id,S.data.access,{refresh:data=>{S.data=data;}});
+      bindDeliveryJobs(root,S.data.project.id,S.data.access,{
+        signal:ctx.signal,
+        readInitial:()=>{const rows=initialDeliveryJobs;initialDeliveryJobs=null;return rows;},
+        refresh:data=>{S.data=data;initialDeliveryJobs=null;},
+      });
       root.querySelector('[data-runtime-branch]')?.addEventListener('change', event => { S.runtimeState.branch = event.target.value; });
       root.querySelectorAll('[data-runtime-action]').forEach(button => {
         button.onclick = () => void runtimeAction(button.dataset.runtimeAction);
@@ -397,7 +407,7 @@ export async function mount(root, ctx) {
     }
     if (S.overview && !S.panel) {
       const overviewRoot = root.querySelector('#overview-root');
-      bindAgent(overviewRoot,S.agent,S.data,{signal:ctx.signal,refresh:()=>connection.refresh(),error:message=>showToast(message,'bad')});
+      bindAgent(overviewRoot,S.agent,S.data,{signal:ctx.signal,refresh:async()=>connection?.refresh(),error:message=>showToast(message,'bad')});
       overviewRoot.querySelectorAll('[data-open-stage]').forEach(b=>b.onclick=()=>goStep(b.dataset.openStage));
       overviewRoot.querySelector('[data-team-review]')?.addEventListener('click',()=>{S.panel='team';paint();});
       overviewRoot.querySelectorAll('[data-history-rev]').forEach(b=>b.onclick=async()=>{
@@ -479,6 +489,7 @@ export async function mount(root, ctx) {
     ]);
     if (!data || !data.project) throw new Error('项目不存在');
     S.data = data;
+    initialDeliveryJobs = data.deliveryJobs;
     S.settings = settingsRes || null;
     const requested = S.step || ctx.params?.get('step');
     if (!S.dataLoaded) S.overview = !ctx.params?.has('step') || ctx.params?.get('view') === 'overview';

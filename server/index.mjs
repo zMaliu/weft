@@ -146,7 +146,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '2.4.0';
+const VERSION = '2.4.1';
 const fsRoot = () => process.env.LOOM_FS_ROOT || homedir();
 
 function isInsideRoot(target, root) {
@@ -412,6 +412,12 @@ function currentReviewBaseline(doc,review) {
 
 function projectPayloadFor(doc, access) {
   return { ...v2Payload(doc), access };
+}
+
+async function visibleDeliveryJobs(req,doc,access,taskId) {
+  return (await deliveryJournal.list(doc.project.id))
+    .filter(row=>(!taskId||row.taskId===taskId)&&(access.role==='owner'||row.actorId===req.actor?.id))
+    .slice(0,20).map(jobRecord);
 }
 
 async function requireV2Idea(id) {
@@ -1152,10 +1158,7 @@ async function handleApi(req, res, url) {
   }
   if(path==='/api/v2/project/delivery-jobs'&&method==='GET'){
     const {doc,access}=req.projectContext||await requireProject(req,url.searchParams.get('project'));
-    const taskId=url.searchParams.get('task');
-    const rows=await deliveryJournal.list(doc.project.id);
-    return sendJson(res,200,{jobs:rows.filter(row=>(!taskId||row.taskId===taskId)&&
-      (access.role==='owner'||row.actorId===req.actor?.id)).slice(0,20).map(jobRecord)});
+    return sendJson(res,200,{jobs:await visibleDeliveryJobs(req,doc,access,url.searchParams.get('task'))});
   }
   if(path==='/api/v2/project/delivery-jobs/reconcile'&&method==='POST'){
     const body=await readBody(req);
@@ -1527,12 +1530,16 @@ async function handleApi(req, res, url) {
 
   if (path === '/api/v2/project' && method === 'GET') {
     let { doc, access } = req.projectContext || await requireProject(req, url.searchParams.get('id'));
+    if(url.searchParams.get('view')==='delivery-jobs'){
+      return sendJson(res,200,{jobs:await visibleDeliveryJobs(req,doc,access,url.searchParams.get('task'))});
+    }
     if (doc.github && !doc.team.githubSyncedAt && access.role === 'owner') {
       doc = await syncProjectTeam(doc).catch(() => doc);
       access = projectAccess(doc, req);
     }
     if (doc.github) ensureProjectGithubFresh(doc.project.id).catch(() => {});
-    return sendJson(res, 200, projectPayloadFor(doc, access));
+    const deliveryJobs=await visibleDeliveryJobs(req,doc,access).catch(()=>null);
+    return sendJson(res, 200, { ...projectPayloadFor(doc, access), deliveryJobs });
   }
 
   if (path === '/api/v2/project/github' && method === 'GET') {

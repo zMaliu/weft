@@ -23,19 +23,21 @@ export function jobsHTML(rows,canRecover){
   }).join('')+'</ul>';
 }
 
-export function bindDeliveryJobs(root,project,access,{task,refresh}={}){
+export function bindDeliveryJobs(root,project,access,{task,refresh,readInitial,signal}={}){
   const details=root.querySelector('[data-delivery-jobs]');
   if(!details)return;
   const path='/api/v2/project/delivery-jobs',result=details.querySelector('[data-job-list]');
-  const query=new URLSearchParams({project});
+  const query=new URLSearchParams({id:project,view:'delivery-jobs'});
   if(task)query.set('task',task);
   let loading=false;
-  async function load(){
+  async function load({fresh=false}={}){
     if(loading)return;
     loading=true;
     result.textContent='正在读取交付记录…';
     try{
-      const data=await api(path+'?'+query,{timeout:9000,retryRead:true});
+      const initial=readInitial?.();
+      const data=!fresh&&Array.isArray(initial)?{jobs:initial}:
+        await api('/api/v2/project?'+query,{signal,timeout:12000,retryRead:true});
       if(!details.isConnected)return;
       result.innerHTML=jobsHTML(data.jobs,access.role==='owner');
       result.querySelectorAll('[data-reconcile-job]').forEach(button=>button.onclick=async()=>{
@@ -49,11 +51,11 @@ export function bindDeliveryJobs(root,project,access,{task,refresh}={}){
           await refresh?.(saved.project);
         }catch(e){status.textContent=e.message;button.disabled=false;}
       });
-    }catch(e){result.textContent=e.message;}
+    }catch(e){if(details.isConnected&&!signal?.aborted)result.textContent=e.message;}
     finally{loading=false;}
   }
   details.addEventListener('toggle',()=>{if(details.open)void load();});
-  details.querySelector('[data-jobs-refresh]').onclick=()=>void load();
+  details.querySelector('[data-jobs-refresh]').onclick=()=>void load({fresh:true});
 }
 
 export const deliveryJobsPanel='<details data-delivery-jobs><summary>交付作业记录</summary>'+

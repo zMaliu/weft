@@ -459,6 +459,13 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
       [{id:job.id,kind:'v2:review',status:'done',stage:'saved',pr:7}]);
     assert.deepEqual((await act(member,journalPath)).body.jobs,[]);
     assert.equal((await act(stranger,journalPath)).status,403);
+    const journalView=read+'&view=delivery-jobs';
+    assert.deepEqual((await act(owner,read)).body.deliveryJobs,records.body.jobs);
+    assert.deepEqual((await act(member,read)).body.deliveryJobs,[]);
+    assert.deepEqual((await act(owner,journalView)).body,records.body);
+    assert.deepEqual((await act(owner,journalView+'&task=T1')).body.jobs,[]);
+    assert.deepEqual((await act(member,journalView)).body.jobs,[]);
+    assert.equal((await act(stranger,journalView)).status,403);
     const review = job.result.review.id;
     const approval = '/api/v2/project/review/human';
     assert.equal((await act(member, approval, { project: id, review, approved: true, by: 'tester' })).status, 403);

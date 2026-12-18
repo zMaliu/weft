@@ -95,8 +95,13 @@ function historyChart(rows){
   const max=Math.max(1,...recent.map(h=>Number(h.left)||0));
   return '<ol class="board-history">'+recent.map(h=>'<li><time>'+esc(h.day)+'</time><progress aria-label="剩余点数" max="'+max+'" value="'+(Number(h.left)||0)+'"></progress><span>'+Number(h.left)+' 点 · 已完成 '+Number(h.done)+'/'+Number(h.total)+(h.points!=null?' · '+Number(h.points)+' 点':'')+'</span></li>').join('')+'</ol>';
 }
-export function bindBoard(root,data,s,{paint,save,error}){
-  bindDeliveryJobs(root,data.project.id,data.access,{task:s.selected,refresh:save});
+export function bindBoard(root,data,s,{paint,save,error,signal,initialDeliveryJobs}){
+  let initial=Array.isArray(initialDeliveryJobs)&&initialDeliveryJobs.length<20
+    ?initialDeliveryJobs.filter(row=>row.taskId===s.selected):null;
+  bindDeliveryJobs(root,data.project.id,data.access,{
+    task:s.selected,refresh:save,signal,
+    readInitial:()=>{const rows=initial;initial=null;return rows;},
+  });
   const write=async body=>{
     try{await save(await api('/api/v2/project/board',{method:'PATCH',body:{project:data.project.id,expectedRev:data.delivery?.versions.tasks.rev||0,expectedBoardRev:data.board?.rev||0,...body}}));}
     catch(e){error(e.message);}
