@@ -61,8 +61,7 @@ export function overviewHTML(data, agentState = {}, agentMarkup = '') {
     ...blocked.map((task) => ({ title: task.title, detail: task.blocker || '任务需要处理', kind: 'blocked' })),
     ...(syncIssue ? [{ title: '仓库同步需要关注', detail: data.github?.syncError || data.workspace?.message || '检查 GitHub 连接', kind: 'sync' }] : []),
   ];
-  const scaffoldReady = data.access?.role === 'owner' && data.github?.fullName && data.clarify?.summary &&
-    data.framework?.status === 'confirmed' && data.architecture?.status === 'confirmed';
+  const scaffoldReady = data.access?.role === 'owner' && !project.archived && data.github?.fullName && data.delivery?.baseline;
   const scaffoldAction = data.scaffold?.prUrl
       ? '<a class="btn" href="' + esc(data.scaffold.prUrl) + '" target="_blank" rel="noopener">查看初始框架 PR #' + Number(data.scaffold.pr || 0) + '</a>'
     : data.access?.role === 'owner'

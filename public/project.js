@@ -6,6 +6,7 @@ import { createArchitectureStep } from './architecture.js';
 import { createProgressStep } from './progress.js';
 import { createTeamPanel } from './team.js';
 import { runtimeHTML } from './runtime.js';
+import {bindCheckForm,checkHistoryHTML} from './checks.js';
 import {bindDeliveryJobs,deliveryStageLabel} from './delivery-jobs.js';
 import {agentHTML,agentView,bindAgent,connectAgent,paintAgentProgress} from './agent.js';
 import {boardHTML,bindBoard} from './board.js';
@@ -152,6 +153,8 @@ export async function mount(root, ctx) {
   async function runtimeAction(action) {
     const state = S.runtimeState;
     if (state.busy) return;
+    const selected=root.querySelector('[data-runtime-branch]')?.value;
+    if(selected&&['start','restart'].includes(action))state.branch=selected;
     state.busy = true;
     state.error = '';
     paint();
@@ -163,13 +166,14 @@ export async function mount(root, ctx) {
         S.data.workspace = result.workspace;
         showToast(action==='sync'?'工作区同步已完成':'工作区已启用');
       } else if(action==='restart'){
-        const branch=state.preview?.branch||state.branch||S.data.workspace?.branch||S.data.github?.defaultBranch;
+        const branch=state.branch||state.preview?.branch||S.data.workspace?.branch||S.data.github?.defaultBranch;
         state.preview=(await api(path+query,{method:'DELETE'})).preview;
         state.preview=(await api(path,{method:'POST',body:{project:id,branch},timeout:240000})).preview;
       } else {
         const result = action === 'start' ? await api(path, { method: 'POST', body: { project: id, branch: state.branch || S.data.scaffold?.branch || S.data.workspace?.branch || S.data.github?.defaultBranch || '' }, timeout: 240000 })
           : await api(path + query, { method: action === 'stop' ? 'DELETE' : 'GET' });
         state.preview = result.preview;
+        if(action==='refresh'&&result.preview?.branch&&!state.branch)state.branch=result.preview.branch;
       }
     } catch (error) {
       state.error = error.message;
@@ -182,6 +186,7 @@ export async function mount(root, ctx) {
   function stepCtx() {
     return {
       id: S.id,
+      signal:ctx.signal,
       data: () => S.data,
       replaceData: (data) => { S.data = data; },
       settings: () => S.settings,
@@ -400,7 +405,32 @@ export async function mount(root, ctx) {
         readInitial:()=>{const rows=initialDeliveryJobs;initialDeliveryJobs=null;return rows;},
         refresh:data=>{S.data=data;initialDeliveryJobs=null;},
       });
-      root.querySelector('[data-runtime-branch]')?.addEventListener('change', event => { S.runtimeState.branch = event.target.value; });
+      const panel=root.querySelector('[data-runtime-checks]');
+      const branch=root.querySelector('[data-runtime-branch]');
+      let historyRequest=0;
+      const refreshChecks=async()=>{
+        if(!panel)return;
+        const request=++historyRequest;
+        const history=panel.querySelector('[data-check-history]');
+        const query=new URLSearchParams({project:id,limit:'10'});
+        if(branch?.value)query.set('branch',branch.value);
+        const owner=S.data.access.role==='owner';
+        history.textContent='正在读取检查记录…';
+        try{
+          const {checks}=await api('/api/v2/project/checks?'+query,{signal:ctx.signal,timeout:12000,retryRead:true});
+          if(panel.isConnected&&request===historyRequest)history.innerHTML=checkHistoryHTML(checks,id,owner);
+        }catch(e){if(panel.isConnected&&request===historyRequest&&!ctx.signal?.aborted)history.textContent=e.message;}
+      };
+      if(panel){
+        void refreshChecks();
+        bindCheckForm(panel,{project:id,target:()=>({branch:branch?.value||undefined}),signal:ctx.signal,refresh:refreshChecks});
+      }
+      branch?.addEventListener('change',event=>{
+        S.runtimeState.branch=event.target.value;
+        const restart=root.querySelector('[data-runtime-action="restart"]');
+        if(restart)restart.textContent=S.runtimeState.preview?.branch===event.target.value?'运行最新代码':'切换分支并运行';
+        void refreshChecks();
+      });
       root.querySelectorAll('[data-runtime-action]').forEach(button => {
         button.onclick = () => void runtimeAction(button.dataset.runtimeAction);
       });
@@ -448,8 +478,7 @@ export async function mount(root, ctx) {
           api('/api/v2/project/scaffold', { method: 'POST', body: { project: id }, timeout: 240000 }) });
         if (result?.scaffold) {
           await loadData();
-          S.agent.reply = '初步框架已生成并创建 PR。负责人可先查看文件和检查结果，再决定是否合并。';
-          S.agent.suggestions = ['PR #' + result.scaffold.pr + ' 已创建', result.scaffold.testCommand ? '建议运行 ' + result.scaffold.testCommand : '查看生成文件'];
+          showToast('初版框架 PR #'+result.scaffold.pr+' 已创建，可在代码审核中查看差异和运行检查。');
           paint();
         }
       });

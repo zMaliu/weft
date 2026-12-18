@@ -1,4 +1,5 @@
 import {api,esc} from './lib.js';
+import {checkRecordHTML} from './checks.js';
 
 const base='/api/v2/agent';
 const live=['running','cancelling','waiting_user','waiting_approval','paused_budget','interrupted'];
@@ -54,6 +55,10 @@ export function agentHTML(state,data){
         (e.type==='user.message'?esc(e.actor.login||'用户'):'Weft')+'</strong><p>'+esc(e.data.text||e.data.summary)+'</p></article>';
     }
     if(e.type==='system.notice')return '<div class="agent-tool">'+esc(e.data.message||e.data.summary)+'</div>';
+    if(e.type==='tool.result'&&e.data.data?.check){
+      const check=(a.checks||[]).find(c=>c.id===e.data.checkId)||e.data.data.check;
+      return checkRecordHTML(check,data.project.id,data.access.role==='owner');
+    }
     if(e.type==='tool.result')return '<div class="agent-tool">'+(e.data.ok?'✓ ':'! ')+esc(tools[e.data.name]||e.data.name)+' · '+esc(e.data.summary)+'</div>';
     if(e.type==='question.asked'&&question&&e.data.questionId===question.id)return '';
     return timelineEvent(e);
@@ -80,6 +85,9 @@ export function agentHTML(state,data){
     (run?.actor?.login?'<p>发起人 '+esc(run.actor.login)+'</p>':'')+
     (approval.details?.tool==='request_approval'?'<p>'+esc(approval.summary||'')+'</p><p>批准会把决定交还智能体，后续操作仍按发起人的权限执行。</p>':
       '<p>批准仅适用于这项操作。后续操作仍按发起人的权限执行。</p>')+
+    (guard?.pr?'<p>PR #'+Number(guard.pr)+' · '+esc(guard.branch)+' → '+esc(guard.baseBranch)+' · <code>'+esc(guard.head?.slice(0,12))+'</code></p>'+
+      (guard.checks?.length?'<details><summary>当前提交的 Weft 检查</summary>'+
+        guard.checks.map(check=>checkRecordHTML(check,data.project.id,data.access.role==='owner')).join('')+'</details>':''):'')+
     (guard?.needsNote?'<p class="review-hint">'+esc(guard.reasons?.join('。')||'需要说明批准理由')+'。</p>':'')+
     (deleting?'<p><strong>'+esc(target||'删除目标已失效，请拒绝后重新发起')+'</strong></p>'+
       (approval.details?.effects?.length?'<ul>'+approval.details.effects.map(effect=>'<li>'+esc(effect)+'</li>').join('')+'</ul>':'')+

@@ -60,10 +60,10 @@ async function fixture(t,model,options={}){
     headers:{cookie:githubSessionCookie({headers:{},socket:{}},who).split(';')[0],'Content-Type':'application/json'},
     ...(body?{body:JSON.stringify(body)}:{})});
   const snapshot=()=>api(owner,thread).then(r=>r.json());
-  const wait=async status=>{
+  const wait=async(status,visible=()=>true)=>{
     for(let i=0;i<200;i++){
       const view=await snapshot();
-      if(view.run?.status===status)return view;
+      if(view.run?.status===status&&visible(view))return view;
       if(view.run?.status==='failed')assert.fail(view.run.error.message);
       await delay(10);
     }
@@ -148,7 +148,9 @@ test('撤销编辑授权后，代答仍可继续讨论，保存被阻止',async 
 test('成员被移除后，原订阅停止推送，负责人可取消该运行',async t=>{
   const {id,thread,api,turn,wait,tryAction}=await fixture(t,()=>[ask()]);
   assert.equal((await turn(member,'需要继续澄清')).status,202);
-  const view=await wait('waiting_user');
+  // Use the persisted question event as the subscription cursor, since the
+  // run can already be waiting while the event is still being appended.
+  const view=await wait('waiting_user',view=>view.events.some(e=>e.type==='question.asked'&&e.runId===view.run.id));
   const stream=await api(member,thread+'/events?format=sse&after='+view.lastSeq);
   assert.equal(stream.status,200);
   const reader=stream.body.getReader();

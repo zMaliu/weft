@@ -1,9 +1,15 @@
 const acceptedConclusions=new Set(['success','neutral','skipped']);
 
 export function assessMergeEvidence(checks,local,review){
-  const latest=local.find(item=>item.kind==='check');
-  const passed=latest?.status==='passed'||checks.items.some(item=>item.status==='completed'&&item.conclusion==='success');
-  const blocked=latest?.status==='failed'?'当前提交的 Weft 隔离检查未通过':
+  const commands=new Map();
+  for(const item of local){
+    if(item.kind==='check'&&['passed','failed','timeout'].includes(item.status)&&!commands.has(item.command)){
+      commands.set(item.command,item);
+    }
+  }
+  const latest=[...commands.values()];
+  const passed=latest.some(item=>item.status==='passed')||checks.items.some(item=>item.status==='completed'&&item.conclusion==='success');
+  const blocked=latest.some(item=>['failed','timeout'].includes(item.status))?'当前提交的 Weft 隔离检查未通过':
     checks.partial||checks.items.some(item=>item.status!=='completed'||!acceptedConclusions.has(item.conclusion))?
       '当前提交的 GitHub 检查仍在运行、未通过或结果不完整':'';
   const reasons=[

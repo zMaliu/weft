@@ -130,7 +130,10 @@ async function exerciseDelivery({revoke=false}={}){
     assert.equal(job.result.testCommand,'npm test');
     const doc=await readProject(id);
     assert.equal(doc.framework.tasks[0].pull.number,42);
-    assert.deepEqual(doc.checks.map(({status,commit})=>({status,commit})),[
+    const {checks}=await fetch(base+'/api/v2/project/checks?project='+id).then(r=>r.json());
+    assert.equal(doc.checks,undefined);
+    assert.equal(doc.github.pulls[0].number,42);
+    assert.deepEqual(checks.map(({status,commit})=>({status,commit})),[
       {status:'passed',commit:candidateSha},{status:'failed',commit:undefined},
     ]);
     const {jobs}=await fetch(base+'/api/v2/project/delivery-jobs?task=T1&project='+id).then(r=>r.json());

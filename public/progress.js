@@ -1,5 +1,6 @@
 // v6.2 进度步骤：任务 × GitHub Issues、自动同步卡片、任务状态静默更新。
 import { api, esc, fmtWhen, showToast } from './lib.js';
+import {bindCheckForm,checkFormHTML,checkHistoryHTML} from './checks.js';
 
 const STATUS = [
   { key: 'todo', label: '待办' },
@@ -322,7 +323,7 @@ function prReviewHTML(pr, review, related, canReview, busy) {
     '<div class="pr-head">' +
       '<a class="pr-title" href="' + esc(pr.url || '#') + '" target="_blank" rel="noopener">#' + Number(pr.number) + ' ' + esc(pr.title || '未命名 PR') + ' <span aria-hidden="true">↗</span></a>' +
       '<span class="pr-branch mono">' + esc(pr.head || '—') + ' → ' + esc(pr.base || '—') + '</span>' +
-      '<details class="pr-checks" data-pr-checks="' + Number(pr.number) + '"><summary>提交检查结果</summary><p data-check-result role="status"></p></details>' +
+      '<details class="pr-checks" data-pr-checks="' + Number(pr.number) + '"><summary>提交检查结果</summary><div data-check-result aria-live="polite"></div></details>' +
       (canReview ? '<button type="button" class="btn" data-action="view-diff" data-pr="' + Number(pr.number) + '">查看代码变更</button>' +
       '<button type="button" class="btn btn--primary" data-action="review-pr" data-pr="' + Number(pr.number) + '"' + (busy ? ' disabled' : '') + '>' +
         (busy ? '审核中…' : 'AI 审核') +
@@ -1049,19 +1050,29 @@ export function createProgressStep(ctx) {
     updateDirtyUI();
 
     root.querySelectorAll('[data-pr-checks]').forEach(details => {
-      const result = details.querySelector('[data-check-result]');
-      details.addEventListener('toggle', async () => {
-        if (!details.open) return;
-        result.textContent = '正在读取提交的检查结果…';
-        try {
-          const checks = await api('/api/v2/project/review/checks?' + new URLSearchParams({ id: ctx.id, pr: details.dataset.prChecks }));
-          result.textContent = '提交 ' + checks.sha.slice(0,8) + ' · ' +
-            (checks.items.map(item => item.name + '：' + (item.conclusion || item.status)).join('；') || 'GitHub 未报告检查') +
-            (checks.partial ? '（仅显示部分结果）' : '') +
-            (checks.local?.length?' · Weft '+checks.local.map(c=>({passed:'通过',failed:'失败',not_run:'未运行'})[c.status]||c.status).join('、'):'')+
-            (checks.assessment?.reasons?.length?' · '+checks.assessment.reasons.join('。'):'');
-        } catch (error) { result.textContent = error.message; }
-      });
+      const result=details.querySelector('[data-check-result]');
+      const pr=Number(details.dataset.prChecks);
+      const load=async latest=>{
+        result.textContent='正在读取当前 PR 提交的检查结果…';
+        try{
+          const data=await api('/api/v2/project/review/checks?'+new URLSearchParams({id:ctx.id,pr}),{signal:ctx.signal});
+          if(!result.isConnected)return;
+          const project=ctx.data();
+          const canCheck=owner&&!project.project.archived&&data.prState==='open'&&project.workspace?.enabled;
+          const command=latest?.command||(project.scaffold?.pr===pr?project.scaffold.testCommand:tasks.find(t=>t.aiRun?.pr===pr)?.aiRun?.testCommand);
+          const githubChecks=data.items.length?'<ul>'+data.items.map(item=>'<li>'+esc(item.name)+' · '+esc(item.conclusion||item.status)+'</li>').join('')+'</ul>':
+            '<p>GitHub 暂未报告检查。</p>';
+          result.innerHTML='<p>本次 PR 提交 <code>'+esc(data.sha.slice(0,12))+'</code></p>'+
+            '<h4>GitHub 检查</h4>'+githubChecks+(data.partial?'<p>仅显示部分结果。</p>':'')+
+            '<h4>Weft 隔离检查</h4>'+checkHistoryHTML(data.local||[],ctx.id,owner)+
+            (data.assessment?.reasons?.length?'<p>'+esc(data.assessment.reasons.join('。'))+'。</p>':'')+
+            (latest&&latest.commit!==data.sha?'<p role="status">刚完成的检查属于此前的提交。请对当前提交重新运行。</p>':'')+
+            (data.checking?'<p role="status">此项目已有隔离检查正在运行。</p>':'')+
+            (canCheck?checkFormHTML(command||'npm test'):owner&&!project.workspace?.enabled?'<p>在「Web 运行」启用工作区后，可以检查这个 PR。</p>':'');
+          if(canCheck)bindCheckForm(result,{project:ctx.id,target:()=>({pr,commit:data.sha}),signal:ctx.signal,refresh:load});
+        }catch(e){if(result.isConnected)result.textContent=e.message;}
+      };
+      details.addEventListener('toggle',()=>{if(details.open&&!result.querySelector('button:disabled'))void load();});
     });
     root.querySelectorAll('[data-action="close-pr"]').forEach(button=>{
       button.onclick=async()=>{

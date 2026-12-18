@@ -61,6 +61,10 @@ test('只有匹配提交上的成功检查可作为通过证据，失败和待�
   assert.equal(assessMergeEvidence(github(),[{kind:'check',status:'passed'}],pass).needsNote,false);
   assert.equal(assessMergeEvidence(github(),[{kind:'install',status:'passed'}],pass).needsNote,true);
   assert.match(assessMergeEvidence(github(success),[{kind:'check',status:'failed'}],pass).blocked,/隔离检查/);
+  const local=(status,command)=>({kind:'check',status,command});
+  assert.match(assessMergeEvidence(github(success),[local('error','npm test'),local('failed','npm test')],pass).blocked,/隔离检查/);
+  assert.match(assessMergeEvidence(github(success),[local('passed','npm run lint'),local('failed','npm test')],pass).blocked,/隔离检查/);
+  assert.equal(assessMergeEvidence(github(),[local('passed','npm test'),local('failed','npm test')],pass).blocked,'');
   assert.match(assessMergeEvidence(github(success,{status:'in_progress'}),[],pass).blocked,/GitHub/);
   assert.match(assessMergeEvidence({items:[success],partial:true},[],pass).blocked,/结果不完整/);
   assert.equal(assessMergeEvidence(github(success),[],{...pass,stats:{partial:true}}).needsNote,true);

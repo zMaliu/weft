@@ -74,7 +74,7 @@ export async function deleteWorkspace(id) {
   return true;
 }
 
-export async function createWorkspaceBranchSnapshot(id, branch) {
+export async function createWorkspaceBranchSnapshot(id, branch,{pr,repo}={}) {
   const path = workspacePath(id);
   const token = await githubToken();
   if (!token) throw githubError(400, '需要 GitHub 集成 Token 才能预览指定分支');
@@ -84,11 +84,27 @@ export async function createWorkspaceBranchSnapshot(id, branch) {
   const name = String(branch || '').trim();
   if (!name || name.length > 240 || name.startsWith('-') || name.includes('..')) throw githubError(400, '分支名称无效');
   await git(checkout, ['check-ref-format', '--branch', name], token);
-  const ref = 'refs/remotes/origin/' + name;
-  await git(checkout, ['fetch', '--no-tags', 'origin', 'refs/heads/' + name + ':' + ref], token, { timeout: 120000 });
-  const sha = await git(checkout, ['rev-parse', '--verify', ref + '^{commit}'], token);
   const snapshot = join(tmpdir(), 'weft-preview-source-' + String(id).toLowerCase() + '-' + randomBytes(8).toString('hex'));
-  await git(checkout, ['worktree', 'add', '--detach', snapshot, sha], token, { timeout: 30000 });
+  let sha;
+  if(repo||pr!==undefined){
+    if(pr!==undefined&&(!Number.isSafeInteger(pr)||pr<1))throw githubError(400,'PR 编号无效');
+    if(repo&&!/^[\w.-]+\/[\w.-]+$/.test(repo))throw githubError(400,'仓库名称无效');
+    const ref='refs/weft/checks/'+randomBytes(12).toString('hex');
+    const source=pr===undefined?'refs/heads/'+name:'refs/pull/'+pr+'/head';
+    const remote=repo?'https://github.com/'+repo+'.git':'origin';
+    try{
+      await git(checkout,['fetch','--no-tags','--no-write-fetch-head',remote,source+':'+ref],token,{timeout:120000});
+      sha=await git(checkout,['rev-parse','--verify',ref+'^{commit}'],token);
+      await git(checkout,['worktree','add','--detach',snapshot,sha],token,{timeout:30000});
+    }finally{
+      await git(checkout,['update-ref','-d',ref],token).catch(()=>{});
+    }
+  }else{
+    const ref='refs/remotes/origin/'+name;
+    await git(checkout,['fetch','--no-tags','origin','+refs/heads/'+name+':'+ref],token,{timeout:120000});
+    sha=await git(checkout,['rev-parse','--verify',ref+'^{commit}'],token);
+    await git(checkout,['worktree','add','--detach',snapshot,sha],token,{timeout:30000});
+  }
   return {
     path: snapshot, sha,
     cleanup: async () => {

@@ -155,7 +155,7 @@ export async function pollJob(jobId, { interval = 1300, timeout = 360000, onTick
       throw err;
     }
   }
-  throw new Error('AI 任务超时（360 秒）');
+  throw new Error('等待作业超时（'+Math.round(timeout/1000)+' 秒），可在交付作业记录查看后续状态。');
 }
 
 export function showToast(message, tone = 'ok', detail = '', action = null) {

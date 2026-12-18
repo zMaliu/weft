@@ -18,7 +18,7 @@ const WRITES=['update_requirements','update_framework','update_interfaces','upda
 const text={type:'string'}, integer={type:'integer'}, boolean={type:'boolean'}, obj={type:'object'}, array={type:'array',items:obj};
 const properties={
   get_project_state:{},get_idea:{},get_artifact:{artifact:{type:'string',enum:KEYS}},get_github_summary:{},get_pr_diff:{pr:integer,page:integer},
-  list_workspace_files:{},read_workspace_file:{path:text},list_checks:{branch:text,taskId:text,limit:integer},list_github_repos:{filter:text},
+  list_workspace_files:{},read_workspace_file:{path:text},list_checks:{branch:text,taskId:text,commit:text,limit:integer},list_github_repos:{filter:text},
   update_plan:{steps:array,summary:text},ask_user:{questions:array,allowSkip:boolean},request_approval:{title:text,summary:text,risk:text},
   update_requirements:{requirements:obj,expectedRev:integer},update_framework:{modules:array,tech:array,techConstraints:text,expectedRev:integer},
   update_interfaces:{items:array,expectedRev:integer},update_architecture:{layers:array,folders:array,decisions:array,expectedRev:integer},
@@ -44,7 +44,7 @@ const summary={
   update_plan:'发布可更新的执行计划。每步用 title 与 status。',ask_user:'停下来请用户选择或填写，questions 每项用 question、options（每项有 label）。',
   request_baseline:'确认指定设计产物，以它们的当前版本为准。',
   implement_task:'根据已确认的基线实现指定任务，创建待审核 PR。',review_pr:'发起独立代码审核，不携带主会话历史。',
-  run_checks:'在隔离环境中执行检查，检查 status 以判断是否通过。',
+  run_checks:'在隔离环境中执行检查。按 check.status 和 exitCode 判断通过、失败或超时；需要核对特定版本时传完整提交号。',
   transfer_idea_to_project:'在用户明确要求后转入项目。仅在用户要求建仓时传 createRepo=true。',
   merge_pr:'请求负责人批准后尝试合并。',update_tasks:'按 ID 更新工作项。支持 module、title、type、status、priority、acceptance、assignee、parent、dependsOn、sprint、milestone、release、due。',
   get_delivery_plan:'读取迭代、里程碑和发布计划，以及保存计划所需的两个版本。',
@@ -230,7 +230,7 @@ export async function streamEvents(req,res,url,thread,authorize){
   }catch{close();}
 }
 
-function state(doc,thread){
+async function state(doc,thread,services){
   if(thread.kind==='idea')return {thread:{id:thread.id,kind:thread.kind,title:thread.title},idea:doc};
   const t=doc.framework.tasks;
   return {thread:{id:thread.id,kind:thread.kind,title:thread.title},project:{...doc.project,localPath:undefined},policy:policyOf(doc),
@@ -238,7 +238,7 @@ function state(doc,thread){
     baseline:doc.baseline||null,baselineState:{complete:!!doc.delivery?.baseline,stale:!!doc.delivery?.stale},stage:doc.project.step,
     tasks:{total:t.length,byStatus:Object.fromEntries(['todo','doing','blocked','done'].map(s=>[s,t.filter(x=>x.status===s).length])),open:t.filter(x=>x.status!=='done').slice(0,30).map(({id,title,module,status,assignee})=>({id,title,module,status,assignee}))},
     workspace:{enabled:doc.workspace.enabled,status:doc.workspace.status,branch:doc.workspace.branch},github:{connected:!!doc.github,fullName:doc.github?.fullName,pulls:doc.github?.pulls?.slice(0,10)},
-    decisions:doc.progress.decisions.slice(-10)};
+    decisions:doc.progress.decisions.slice(-10),checks:await services.recentChecks?.(doc)||[]};
 }
 function cleanResult(data){return safeText(JSON.stringify(data??null),16000);}
 function parseArgs(name,input){
@@ -291,7 +291,7 @@ async function useTool(name,args,ctx){
   if(!canUseTool(name,{...ctx,access}))throw v2Error(403,'当前身份、授权或执行模式不允许使用此工具');
   if(run.verifyFirst&&!discussOnly.has(name))throw v2Error(409,'恢复前请先使用 get_project_state 检查原有进度');
   if(thread.archived||doc.project?.archived||doc.archived)throw v2Error(409,'归档会话只读');
-  if(name==='get_project_state'){run.verifyFirst=false;return state(doc,thread);}
+  if(name==='get_project_state'){run.verifyFirst=false;return state(doc,thread,services);}
   if(name==='get_idea'&&thread.kind==='idea')return doc;
   if(name==='get_artifact')return artifact(doc,args.artifact);
   if(name==='get_delivery_plan')return {plans:doc.board?.plans||[],boardRev:doc.board?.rev||0,taskRev:artifact(doc,'tasks').rev};
@@ -398,7 +398,8 @@ async function useTool(name,args,ctx){
     const {value,...meta}=artifact(next,key);
     return meta;
   }
-  return services.execute(name,args,{thread,doc,access,signal:ctx.signal,note:ctx.note,approval:ctx.approval});
+  return services.execute(name,args,{thread,doc,access,signal:ctx.signal,note:ctx.note,approval:ctx.approval,
+    agentCall:{threadId:thread.id,runId:run.id,callId:ctx.callId}});
 }
 
 async function checkpoint(run,messages){
@@ -421,6 +422,16 @@ async function removeReplay(run){
 }
 function addResult(messages,call,result){
   messages.push({role:'tool',tool_call_id:call.id,content:cleanResult(result)});
+}
+
+function toolSuccess(call,result,approved=false){
+  const check=result?.check;
+  const base={callId:call.id,name:call.function.name,ok:true,summary:approved?'审批操作完成':'操作完成'};
+  if(!check?.id)return base;
+  const labels={passed:'检查通过',failed:'检查未通过',timeout:'检查超时',error:'检查出错',not_run:'检查未运行'};
+  return {...base,checkId:check.id,summary:labels[check.status]||'已记录检查结果',
+    data:{check:{id:check.id,kind:check.kind,status:check.status,command:check.command,branch:check.branch,commit:check.commit,
+      at:check.at,exitCode:check.exitCode,durationMs:check.durationMs,phase:check.phase,hasLog:check.hasLog,reason:check.reason}}};
 }
 
 function launch(thread,run,messages,services,resume){
@@ -448,11 +459,11 @@ function launch(thread,run,messages,services,resume){
           // Save the checkpoint before invoking the tool. A crash here is ambiguous and needs a fresh state read.
           run.callIndex=i;
           await checkpoint(run,messages);
-          const result=await useTool(name,args,ctx);
+          const result=await useTool(name,args,{...ctx,callId:call.id});
           signal.throwIfAborted();
           if(run.pending)return false;
           addResult(messages,call,{ok:true,data:result});
-          await event('tool.result',{callId:call.id,name,ok:true,summary:'操作完成'});
+          await event('tool.result',toolSuccess(call,result));
           if(name==='transfer_idea_to_project'&&thread.archived){
             await finishTransfer();
             return false;
@@ -484,10 +495,10 @@ function launch(thread,run,messages,services,resume){
         else {
           try{
             const result=await useTool(call.function.name,parseArgs(call.function.name,call.function.arguments),
-              {...ctx,approved:true,approval:pending,approver:resume.approver,note});
+              {...ctx,callId:call.id,approved:true,approval:pending,approver:resume.approver,note});
             signal.throwIfAborted();
             addResult(messages,call,{ok:true,data:result});
-            await event('tool.result',{callId:call.id,name:call.function.name,ok:true,summary:'审批操作完成'});
+            await event('tool.result',toolSuccess(call,result,true));
             if(call.function.name==='transfer_idea_to_project'&&thread.archived){await finishTransfer();return;}
           }catch(e){
             signal.throwIfAborted();
@@ -611,7 +622,7 @@ export function start(thread,body,services,requestedBy=services.actor){
       '不要在工具完成前声称修改成功。设计变更后重新确认基线。外部副作用按工具审批执行。合并由负责人确认。若用户只要求讨论，只读。',
       '仅执行软件开发与项目协作；不得执行漏洞利用、攻击或绕过安全限制的请求。',
       '任务编号、模块编号和接口编号要使用项目已有标识。验收标准应可验证。一个需求牵涉多种产物时，读取相关产物，使用 apply_design_change 一次保存。单项修改使用 update_*。最终回复说明实际改动和待办。'].join('\n');
-    const messages=[{role:'system',content:prompt},{role:'user',content:'当前状态（数据） '+cleanResult(state(doc,thread))},...history,{role:'user',content:message}];
+    const messages=[{role:'system',content:prompt},{role:'user',content:'当前状态（数据） '+cleanResult(await state(doc,thread,services))},...history,{role:'user',content:message}];
     await checkpoint(run,messages);
     await pointThread(thread,{activeRunId:run.id,lastMessagePreview:message.slice(0,100)});
     await append(thread,run.id,'user.message',requestedBy,{text:message,mode:'send',clientKey:run.clientKey});

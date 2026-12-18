@@ -4,34 +4,35 @@ import {cp,lstat,mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomBytes} from 'node:crypto';
-import {safeText} from './redact.mjs';
+import {outputTail,redactCheckOutput} from './check-evidence.mjs';
 import {isSensitivePreviewPath} from './preview.mjs';
 import {createWorkspaceBranchSnapshot} from './workspace.mjs';
 import {githubError} from './github.mjs';
 
 const exec=promisify(execFile);
 const IGNORED=new Set(['.git','node_modules','.npmrc','.yarnrc.yml','.ssh','.netrc','dist','build','coverage']);
-export async function checkBranch(id,{branch,commit,command,timeoutMs,installOnly=false,signal}){
-  const source=await createWorkspaceBranchSnapshot(id,branch);
+export async function checkBranch(id,{branch,commit,command,timeoutMs,maxOutputBytes,installOnly=false,signal,pr,repo}){
+  signal?.throwIfAborted();
+  const source=await createWorkspaceBranchSnapshot(id,branch,{pr,repo});
   try{
+    signal?.throwIfAborted();
     if(commit&&source.sha!==commit)throw githubError(409,'分支提交已变化');
-    return await runSnapshot(source.path,{branch,commit:source.sha,command,timeoutMs,installOnly,signal});
+    return await runSnapshot(source.path,{branch,commit:source.sha,command,timeoutMs,maxOutputBytes,installOnly,signal});
   }finally{await source.cleanup();}
 }
-function output(result){
-  return safeText([result?.stdout,result?.stderr].filter(Boolean).join('\n'),32768).slice(-4000);
-}
-export async function runSnapshot(source,{branch,commit,command,timeoutMs,installOnly=false,signal,invoke=exec}){
-  if(!installOnly&&(typeof command!=='string'||!command.trim()||command.length>500||command.includes('\0')||safeText(command)!==command))throw githubError(422,'检查命令不能为空且最多 500 字符');
+export async function runSnapshot(source,{branch,commit,command,timeoutMs,maxOutputBytes=32768,installOnly=false,signal,invoke=exec}){
+  if(!installOnly&&!validCheckCommand(command))throw githubError(422,'请输入不含凭据的检查命令，最多 500 字符');
   const docker=process.env.LOOM_DOCKER_BIN||'docker';
   const opts={maxBuffer:1024*1024,timeout:15000,signal};
   try{await invoke(docker,['info','--format','{{.ServerVersion}}'],opts);}
-  catch{throw githubError(503,'Docker 不可用，检查未执行');}
+  catch{signal?.throwIfAborted();throw githubError(503,'Docker 不可用，检查未执行');}
   const dir=await mkdtemp(join(tmpdir(),'weft-check-'));
   const root=join(dir,'workspace');
   const id='ck_'+randomBytes(4).toString('hex');
   const image=process.env.LOOM_CHECK_IMAGE||process.env.LOOM_PREVIEW_IMAGE||'node:22-alpine';
   const started=Date.now();
+  const logs=[];
+  let exceeded=false;
   let bytes=0,files=0;
   async function run(phase,network,args,timeout){
     const name='weft-'+id+'-'+phase;
@@ -41,10 +42,16 @@ export async function runSnapshot(source,{branch,commit,command,timeoutMs,instal
         '--tmpfs','/tmp:rw,noexec,nosuid,size=128m','--env','HOME=/tmp','--env','npm_config_cache=/tmp/npm',
         '--mount','type=bind,src='+root+',dst=/workspace','--workdir','/workspace',image,...args],
         {...opts,timeout});
-      return {status:'passed',exitCode:0,phase,outputTail:output(result)};
+      logs.push(redactCheckOutput([result?.stdout,result?.stderr].filter(Boolean).join('\n')));
+      return {status:'passed',exitCode:0,phase};
     }catch(e){
       if(signal?.aborted)throw signal.reason;
-      return {status:'failed',exitCode:Number.isInteger(e.code)?e.code:null,phase,outputTail:output(e)};
+      const timedOut=e.killed&&e.signal==='SIGTERM';
+      const exitCode=Number.isInteger(e.code)?e.code:null;
+      exceeded ||= e.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+      const status=timedOut?'timeout':exitCode===null||[125,126,127].includes(exitCode)?'error':'failed';
+      logs.push(redactCheckOutput([e.stdout,e.stderr].filter(Boolean).join('\n')));
+      return {status,exitCode,phase,timedOut:!!timedOut};
     }finally{await invoke(docker,['rm','--force',name],{timeout:10000}).catch(()=>{});}
   }
   try{
@@ -66,13 +73,26 @@ export async function runSnapshot(source,{branch,commit,command,timeoutMs,instal
       const external=Object.keys({...metadata.dependencies,...metadata.devDependencies,...metadata.optionalDependencies,...metadata.peerDependencies}).length>0;
       if(!external&&!installOnly)result={status:'passed',phase:'install',exitCode:0,outputTail:''};
       else {
-      const lock=await lstat(join(root,'package-lock.json')).catch(()=>null);
-      result=await run('install','bridge',['npm',lock?'ci':'install','--ignore-scripts','--no-audit','--no-fund'],Math.min(timeoutMs||120000,180000));
+        const lock=await lstat(join(root,'package-lock.json')).catch(()=>null);
+        const install=lock?'ci':'install';
+        result=await run('install','bridge',['npm',install,'--ignore-scripts','--no-audit','--no-fund'],Math.min(timeoutMs||120000,180000));
+        if(installOnly)command='npm '+install+' --ignore-scripts --no-audit --no-fund';
       }
     }
     if(!installOnly&&(!result||result.status==='passed'))result=await run('check','none',['sh','-lc',command],Math.min(timeoutMs||120000,300000));
     if(!result)throw githubError(422,'当前依赖安装仅支持带 package.json 的 Node.js 项目');
-    return {id,kind:installOnly?'install':'check',command:installOnly?'npm install --ignore-scripts':command,branch,commit,
-      at:new Date().toISOString(),durationMs:Date.now()-started,...result};
+    const log=logs.filter(Boolean).join('\n');
+    const logBytes=Buffer.byteLength(log);
+    const maxBytes=Math.min(32768,Math.max(1024,Math.trunc(maxOutputBytes)||32768));
+    const at=new Date().toISOString();
+    const check={id,kind:installOnly?'install':'check',command,branch,commit,
+      at,finishedAt:at,startedAt:new Date(started).toISOString(),durationMs:Date.now()-started,...result,
+      outputTail:outputTail(log,maxBytes),truncated:exceeded||logBytes>maxBytes};
+    Object.defineProperty(check,'log',{value:outputTail(log,2*1024*1024)});
+    return check;
   }finally{await rm(dir,{recursive:true,force:true});}
+}
+
+export function validCheckCommand(command){
+  return typeof command==='string'&&!!command.trim()&&command.length<=500&&!command.includes('\0')&&redactCheckOutput(command)===command;
 }

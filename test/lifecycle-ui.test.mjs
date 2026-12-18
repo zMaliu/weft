@@ -7,6 +7,7 @@ import { createClarifyStep } from '../public/clarify.js';
 import {agentHTML} from '../public/agent.js';
 import {issueImportHTML} from '../public/issue-import.js';
 import {modelUsageOverview} from '../public/model-usage.js';
+import {checkRecordHTML} from '../public/checks.js';
 
 test('项目会话优先，仍提供手动进入阶段的入口', () => {
   const html = overviewHTML({ project: { step: 'framework' }, access: { role: 'owner' } }, { focus: 'architecture' });
@@ -25,10 +26,25 @@ test('Web 运行提供分支配置、沙箱内嵌与角色限制', () => {
   const preview = { running: true, url: '/p/p_demo/' + 'x'.repeat(43) + '/', branch: 'feature/web' };
   const html = runtimeHTML(data, { preview });
   assert.match(html, /data-runtime-action="stop"/);
+  assert.match(html, /data-runtime-branch/);
+  assert.match(runtimeHTML(data,{preview,branch:'main'}),/切换分支并运行/);
   assert.match(html, /<iframe[^>]+sandbox="allow-scripts"[^>]+referrerpolicy="no-referrer"/);
   assert.doesNotMatch(runtimeHTML({ ...data, access: { role: 'member' } }, { preview }), /data-runtime-action="stop"/);
   assert.doesNotMatch(runtimeHTML(data, { preview: { ...preview, url: 'https://example.com/' } }), /<iframe/);
   assert.match(runtimeHTML(data, { error: '<script>error</script>' }), /&lt;script&gt;/);
+});
+
+test('隔离检查展示退出码和输出，负责人可运行与下载日志',()=>{
+  const data={access:{role:'owner'},github:{defaultBranch:'main'},workspace:{enabled:true}};
+  assert.match(runtimeHTML(data),/data-check-form/);
+  assert.doesNotMatch(runtimeHTML({...data,access:{role:'member'}}),/data-check-form/);
+  assert.doesNotMatch(runtimeHTML({...data,project:{archived:true}}),/data-check-form/);
+  const check={id:'ck_aabbccdd',status:'failed',hasLog:true,outputTail:'<script>test</script>',command:'npm test',exitCode:1,commit:'a'.repeat(40)};
+  const owner=checkRecordHTML(check,'p_demo',true);
+  assert.match(owner,/未通过[\s\S]*退出码 1[\s\S]*&lt;script&gt;test/);
+  assert.match(owner,/href="\/api\/v2\/project\/checks\/ck_aabbccdd\/log\?project=p_demo"/);
+  assert.doesNotMatch(owner,/<script>/);
+  assert.doesNotMatch(checkRecordHTML(check,'p_demo',false),/下载日志/);
 });
 
 test('会话显示额度和用量来源，仅运行发起人或负责人可直接回答',()=>{
