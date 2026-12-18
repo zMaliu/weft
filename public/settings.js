@@ -16,6 +16,17 @@ export async function mountSettings(root, ctx) {
   let syncing = false;
   let error = null;
   let loaded = false;
+  let backup=null;
+
+  function backupHTML(){
+    if(!backup)return '';
+    const last=backup.result;
+    return '<section class="settings-section"><div class="settings-head"><h2 class="settings-title">项目备份</h2></div>'+
+      '<p class="settings-note">'+(backup.enabled?'每天自动保存在服务器的私有目录，保留 '+Number(backup.retentionDays)+' 天。':'自动备份未启用。')+'</p>'+
+      '<p>'+esc(backup.running?'正在备份…':backup.error?'最近一次备份失败，稍后会自动重试。':last?
+        '最近一次成功备份 '+fmtWhen(last.createdAt)+' · '+Number(last.files)+' 个文件':backup.enabled?'正在等待首次备份。':'')+'</p>'+
+      (last&&backup.error?'<p>最近一次成功备份 '+esc(fmtWhen(last.createdAt))+'。</p>':'')+'</section>';
+  }
 
   function syncResultHTML() {
     const result = sync && sync.lastResult;
@@ -61,7 +72,7 @@ export async function mountSettings(root, ctx) {
             '<div class="pane-actions"><button type="submit" class="btn btn--primary" id="connect-btn">连接</button></div>' +
             '<div id="settings-error"></div>' +
           '</form>') +
-    '</section>';
+    '</section>'+backupHTML();
 
     const form = container.querySelector('#github-form');
     if (form) {
@@ -130,7 +141,11 @@ export async function mountSettings(root, ctx) {
 
   async function load() {
     try {
-      const res = await api('/api/v2/github/status', { signal: ctx.signal });
+      const [res,backupState] = await Promise.all([
+        api('/api/v2/github/status', { signal: ctx.signal }),
+        api('/api/v2/settings/backup',{signal:ctx.signal,timeout:6000}).catch(()=>null),
+      ]);
+      backup=backupState;
       github = (res && res.github) || { connected: false };
       sync = (res && res.sync) || null;
       error = null;

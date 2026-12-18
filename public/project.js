@@ -106,6 +106,7 @@ export async function mount(root, ctx) {
 
   function goStep(key) {
     if (destroyed || S.job || (S.step === key && !S.panel && !S.overview && !S.runtime && !S.board) || !allowedKeys().includes(key)) return;
+    stopAgentConnection();
     S.step = key;
     S.agent.focus = key;
     S.board = false;
@@ -130,11 +131,12 @@ export async function mount(root, ctx) {
     paint();
     window.scrollTo(0, 0);
     root.querySelector('[data-overview]')?.focus({ preventScroll: true });
-    void connection?.refresh().catch(e=>showToast(e.message,'bad'));
+    startAgentConnection();
   }
 
   function goRuntime() {
     if (destroyed || S.job || S.runtimeState.busy) return;
+    stopAgentConnection();
     S.board = false;
     S.runtime = true;
     S.panel = '';
@@ -291,6 +293,7 @@ export async function mount(root, ctx) {
         '<div class="project-meta">' + (project.archived ? '<span>已归档</span>' : '') + repoLink + localPathHTML + '</div>' +
       '</div>' + (S.panel ? '' : '<details class="row-menu project-menu"><summary aria-label="项目操作">⋯</summary><div class="row-menu-list">' +
         '<button type="button" data-team-open>团队与权限</button>' +
+        '<a href="#/search?project='+encodeURIComponent(project.id)+'">搜索本项目</a>' +
         '<button type="button" data-export-project>导出 Markdown</button>' +
         (S.data.access.role === 'owner' ? '<button type="button" data-delete-local>删除 Weft 项目</button>' : '') +
         (S.data.access.role === 'owner' && github?.fullName ? '<button type="button" class="is-danger" data-delete-repository>删除 GitHub 仓库</button>' : '') +
@@ -304,6 +307,7 @@ export async function mount(root, ctx) {
     root.querySelector('[data-overview]')?.addEventListener('click', goOverview);
     root.querySelector('[data-board-open]')?.addEventListener('click',()=>{
       if(S.job)return;
+      stopAgentConnection();
       S.board=true;S.overview=false;S.runtime=false;S.panel='';S.error=null;syncUrl();paint();
     });
     root.querySelector('[data-web-runtime]')?.addEventListener('click', goRuntime);
@@ -470,8 +474,8 @@ export async function mount(root, ctx) {
 
   async function loadData() {
     const [data, settingsRes] = await Promise.all([
-      api('/api/v2/project?id=' + encodeURIComponent(id), { signal: ctx.signal }),
-      api('/api/v2/settings', { signal: ctx.signal }).catch(() => null),
+      api('/api/v2/project?id=' + encodeURIComponent(id), { signal: ctx.signal,timeout:12000,retryRead:true }),
+      api('/api/v2/settings', { signal: ctx.signal,timeout:8000 }).catch(() => null),
     ]);
     if (!data || !data.project) throw new Error('项目不存在');
     S.data = data;
@@ -503,25 +507,36 @@ export async function mount(root, ctx) {
     if (notice) { sessionStorage.removeItem('loom:notice'); showToast(notice, 'bad'); }
   } catch { /* ignore */ }
   paint();
-  connection=connectAgent(id,S.agent,{signal:ctx.signal,change:()=>{
-    if(destroyed)return;
-    if(S.overview&&!S.runtime&&!S.board&&!S.panel&&!S.job){
-      const active=document.activeElement;
-      const typing=active?.matches('#overview-root input,#overview-root textarea');
-      const pending=S.agent.snapshot?.run?.status;
-      if(typing&&['waiting_user','waiting_approval'].includes(pending)&&active.closest('.agent-pending'))return;
-      if(S.agent.snapshot?.project?.project &&
-        String(S.agent.snapshot.project.project.updatedAt)>=String(S.data.project.updatedAt))S.data=S.agent.snapshot.project;
-      const start=typing?active.selectionStart:null,end=typing?active.selectionEnd:null;
-      paint();
-      if(typing&&active.name==='message'){
-        const field=root.querySelector('[data-agent-send] textarea');
-        field?.focus({preventScroll:true});if(start!=null)field?.setSelectionRange(start,end);
-      }
-    }
-  },progress:data=>{
-    const line=root.querySelector('[data-agent-progress]');
-    if(line)line.textContent='正在生成 · 第 '+data.step+' 步';
-  },error:message=>showToast(message,'bad')});
+  function stopAgentConnection(){
+    connection?.close();
+    connection=null;
+  }
+  function startAgentConnection(){
+    if(connection||destroyed)return;
+    connection=connectAgent(id,S.agent,{
+      signal:ctx.signal,
+      change:()=>{
+        if(destroyed||!S.overview||S.runtime||S.board||S.panel||S.job)return;
+        const active=document.activeElement;
+        const typing=active?.matches('#overview-root input,#overview-root textarea');
+        const pending=S.agent.snapshot?.run?.status;
+        if(typing&&['waiting_user','waiting_approval'].includes(pending)&&active.closest('.agent-pending'))return;
+        if(S.agent.snapshot?.project?.project &&
+          String(S.agent.snapshot.project.project.updatedAt)>=String(S.data.project.updatedAt))S.data=S.agent.snapshot.project;
+        const start=typing?active.selectionStart:null,end=typing?active.selectionEnd:null;
+        paint();
+        if(typing&&active.name==='message'){
+          const field=root.querySelector('[data-agent-send] textarea');
+          field?.focus({preventScroll:true});if(start!=null)field?.setSelectionRange(start,end);
+        }
+      },
+      progress:data=>{
+        const line=root.querySelector('[data-agent-progress]');
+        if(line)line.textContent='正在生成 · 第 '+data.step+' 步';
+      },
+      error:message=>showToast(message,'bad'),
+    });
+  }
+  if(S.overview&&!S.board&&!S.runtime)startAgentConnection();
   if (S.runtime && S.data.workspace?.enabled) void runtimeAction('refresh');
 }

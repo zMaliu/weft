@@ -241,7 +241,7 @@ export async function mountMain(root, ctx) {
   async function load({ background = false } = {}) {
     const version = ++loadVersion;
     const keys = Object.keys(paths);
-    const results = await Promise.allSettled(keys.map((key) => api(paths[key], { signal: ctx.signal })));
+    const results = await Promise.allSettled(keys.map((key) => api(paths[key], { signal: ctx.signal, timeout:12000,retryRead:true })));
     if (ctx.signal?.aborted || version !== loadVersion) return;
     if (background && (list.contains(document.activeElement) || list.querySelector('details[open]') ||
       query('[data-resume]').contains(document.activeElement))) return;

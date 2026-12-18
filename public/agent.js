@@ -81,12 +81,17 @@ export function bindAgent(root,state,data,actions){
 }
 
 export function connectAgent(id,state,{signal,change,progress,error}){
+  const controller=new AbortController();
+  const lifetime=controller.signal;
   const path=()=>base+'/threads/'+(state.snapshot?.thread?.id||'t_'+id.slice(2));
   const scope=(state.ideaId?'&idea=':'&project=')+encodeURIComponent(id);
   let source,timer,pollTimer,stopped=false,polling=false,latest=0,chain=Promise.resolve();
+  let failures=0;
   const read=()=>{chain=chain.catch(()=>{}).then(async()=>{
     if(stopped)return;
-    state.snapshot=await api(path()+'?eventsTail='+(state.tail||100)+scope,{signal});
+    const snapshot=await api(path()+'?eventsTail='+(state.tail||100)+scope,{signal:lifetime,timeout:11000,retryRead:true});
+    if(stopped)return;
+    state.snapshot=snapshot;
     state.older=(state.snapshot.eventsFromSeq||0)>1&&(state.tail||100)<500;
     latest=state.snapshot.lastSeq;
     change();
@@ -98,10 +103,11 @@ export function connectAgent(id,state,{signal,change,progress,error}){
     const tick=async()=>{
       try{
         if(!state.snapshot)await read();
-        const r=await api(path()+'/events?format=json&wait=1&after='+latest,{signal});
+        const r=await api(path()+'/events?format=json&wait=1&after='+latest,{signal:lifetime,timeout:30000});
         if(r.lastSeq!==latest||r.resync)await read();
-      }catch(e){if(!stopped)error(e.message);}
-      if(!stopped)pollTimer=setTimeout(tick,1000);
+        failures=0;
+      }catch(e){if(!stopped&&++failures===3)error('智能体连接暂时中断，正在重连。');}
+      if(!stopped)pollTimer=setTimeout(tick,Math.min(15000,1000*2**Math.min(failures,4)));
     };
     pollTimer=setTimeout(tick,1000);
   };
@@ -114,7 +120,12 @@ export function connectAgent(id,state,{signal,change,progress,error}){
     source.addEventListener('run.progress',e=>{try{progress(JSON.parse(e.data));}catch{/* invalid frame */}});
     source.onerror=()=>{source.close();usePolling();};
   };
-  const close=()=>{stopped=true;source?.close();clearTimeout(timer);clearTimeout(pollTimer);};
+  const close=()=>{
+    if(stopped)return;
+    stopped=true;controller.abort();source?.close();clearTimeout(timer);clearTimeout(pollTimer);
+    signal?.removeEventListener('abort',close);
+  };
+  if(signal?.aborted){close();return {refresh:read,close};}
   signal?.addEventListener('abort',close,{once:true});
   boot().catch(e=>{if(!stopped){error(e.message);usePolling();}});
   return {refresh:read,close};

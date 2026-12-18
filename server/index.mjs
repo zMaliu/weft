@@ -9,10 +9,12 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {artifact,patchArtifact,restore} from './artifacts.mjs';
 import * as agent from './agent/engine.mjs';
 import {createDeliveryJournal,jobRecord} from './delivery-jobs.mjs';
+import {backupStatus,startBackupScheduler} from './backup-scheduler.mjs';
 import {append as appendAgent,safeText} from './agent/storage.mjs';
 import {getSnapshot,backup} from '../src/v2/history.mjs';
 import {updateBoard} from '../src/v2/planning.mjs';
 import {collaborationOverview,readMentionsThrough} from '../src/v2/collaboration.mjs';
+import {searchKinds,searchWorkspace} from '../src/v2/search.mjs';
 import {setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
 import {checkBranch,runSnapshot} from '../src/v2/checks.mjs';
 import {assessMergeEvidence} from '../src/v2/merge-evidence.mjs';
@@ -144,7 +146,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '2.3.0';
+const VERSION = '2.4.0';
 const fsRoot = () => process.env.LOOM_FS_ROOT || homedir();
 
 function isInsideRoot(target, root) {
@@ -1417,6 +1419,7 @@ async function handleApi(req, res, url) {
     if (github.connected) github.webhookUrl = publicBaseUrl() + '/api/github/webhook';
     return sendJson(res, 200, { github });
   }
+  if(path==='/api/v2/settings/backup'&&method==='GET')return sendJson(res,200,backupStatus());
 
   if (path === '/api/v2/settings/github' && method === 'POST') {
     const body = await readBody(req);
@@ -1429,6 +1432,20 @@ async function handleApi(req, res, url) {
   }
 
   // ── v4 工作台：澄清 → 框架 → 架构 → 进度 ─────────────────────────
+  if(path==='/api/v2/workspace/search'&&method==='POST'){
+    const {q,kind='',project='',offset=0}=await readBody(req);
+    const query=typeof q==='string'?q.trim():'';
+    if(!query||query.length>120||query.split(/\s+/).length>8||typeof kind!=='string'||typeof project!=='string'||
+      (kind&&!searchKinds.includes(kind))||(project&&!/^p_[0-9a-f]{8}$/.test(project))||
+      !Number.isSafeInteger(offset)||offset<0||offset>10000)throw httpError(422,'请输入 1 至 120 字的搜索词，最多 8 个词');
+    const options={actor:req.actor,includeUnassigned:req.workspaceAdmin};
+    // Keep search terms in the request body so proxy access logs contain only the route.
+    const [docs,ideas]=await Promise.all([
+      kind==='idea'?[]:project?requireProject(req,project).then(({doc})=>doc.project.archived?[]:[doc]):listProjectDocuments(options),
+      (!project&&(!kind||kind==='idea')&&(!githubOAuthRequired()||req.workspaceAdmin))?listV2Ideas():[],
+    ]);
+    return sendJson(res,200,searchWorkspace(docs,ideas,{query,kind,project,offset}));
+  }
   if(path==='/api/v2/workspace/collaboration'&&method==='GET'){
     const docs=await listProjectDocuments({actor:req.actor,includeUnassigned:req.workspaceAdmin});
     const entries=await Promise.all(docs.map(async doc=>{
@@ -3005,6 +3022,7 @@ export function startServer() {
   const host = process.env.HOST || '127.0.0.1';
   const interval = Number(process.env.LOOM_GITHUB_SYNC_MS || 60 * 1000);
   startAutoSync(interval > 0 ? interval : 60 * 1000);
+  startBackupScheduler();
   server.listen(port, host, () => {
     if(process.env.NODE_ENV==='test')return;
     console.log('织序 Weft  http://' + host + ':' + port);

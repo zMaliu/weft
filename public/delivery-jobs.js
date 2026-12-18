@@ -35,7 +35,7 @@ export function bindDeliveryJobs(root,project,access,{task,refresh}={}){
     loading=true;
     result.textContent='正在读取交付记录…';
     try{
-      const data=await api(path+'?'+query);
+      const data=await api(path+'?'+query,{timeout:9000,retryRead:true});
       if(!details.isConnected)return;
       result.innerHTML=jobsHTML(data.jobs,access.role==='owner');
       result.querySelectorAll('[data-reconcile-job]').forEach(button=>button.onclick=async()=>{

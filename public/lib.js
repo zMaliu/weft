@@ -96,41 +96,35 @@ export function fmtWhen(iso) {
   return new Date(t).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
 }
 
-export async function api(url, { method = 'GET', body, timeout = 25000, signal } = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-  if (signal) {
-    if (signal.aborted) controller.abort();
-    else signal.addEventListener('abort', () => controller.abort(), { once: true });
+export async function api(url, { method = 'GET', body, timeout = 25000, signal, retryRead = false } = {}) {
+  const requestMethod = String(method || 'GET').toUpperCase();
+  const headers = body == null ? {} : { 'Content-Type': 'application/json' };
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(requestMethod)) headers['X-Weft-CSRF'] = '1';
+  const attempts=retryRead&&requestMethod==='GET'?2:1;
+  for(let attempt=1;attempt<=attempts;attempt++){
+    const deadline=AbortSignal.timeout(timeout);
+    const requestSignal=signal?AbortSignal.any([signal,deadline]):deadline;
+    let res,text;
+    try{
+      res=await fetch(url,{method:requestMethod,headers,body:body==null?undefined:JSON.stringify(body),signal:requestSignal});
+      text=await res.text();
+    }catch(error){
+      if(signal?.aborted)throw signal.reason||error;
+      if(attempt<attempts)continue;
+      throw new Error(deadline.aborted?'请求超时，请重试':'网络连接失败，请检查服务是否在运行');
+    }
+    if([502,503,504].includes(res.status)&&attempt<attempts)continue;
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (!res.ok) {
+      const detail = data && typeof data === 'object' ? (data.error || data.message) : '';
+      const err = new Error(detail || '请求失败（HTTP ' + res.status + '）');
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
   }
-  let res;
-  try {
-    const requestMethod = String(method || 'GET').toUpperCase();
-    const headers = body == null ? {} : { 'Content-Type': 'application/json' };
-    if (!['GET', 'HEAD', 'OPTIONS'].includes(requestMethod)) headers['X-Weft-CSRF'] = '1';
-    res = await fetch(url, {
-      method: requestMethod,
-      headers,
-      body: body == null ? undefined : JSON.stringify(body),
-      signal: controller.signal,
-    });
-  } catch (err) {
-    if (err && err.name === 'AbortError') throw new Error('请求超时，请重试');
-    throw new Error('网络连接失败，请检查服务是否在运行');
-  } finally {
-    clearTimeout(timer);
-  }
-  const text = await res.text();
-  let data = null;
-  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-  if (!res.ok) {
-    const detail = data && typeof data === 'object' ? (data.error || data.message) : '';
-    const err = new Error(detail || '请求失败（HTTP ' + res.status + '）');
-    err.status = res.status;
-    err.data = data;
-    throw err;
-  }
-  return data;
 }
 
 function sleep(ms) {

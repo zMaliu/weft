@@ -5,6 +5,7 @@ import { mountMain } from './main.js';
 import { mountSettings } from './settings.js';
 import { mountGithub } from './github.js';
 import {mountCollaboration} from './collaboration.js';
+import {mountSearch} from './search.js';
 import { mount as mountProject } from './project.js';
 import { api, esc, showToast, skeleton } from './lib.js';
 
@@ -23,6 +24,7 @@ function parseHash() {
   if (segs[0] === 'settings') return { name: 'settings', params };
   if (segs[0] === 'github') return { name: 'github', params };
   if (segs[0] === 'collaboration') return { name: 'collaboration', params };
+  if (segs[0] === 'search') return { name: 'search', params };
   return { name: 'home', params };
 }
 
@@ -51,6 +53,7 @@ function workspaceHeader() {
   return '<div class="header-inner header-inner--workspace">' +
     brandHTML() +
     '<span class="header-spacer"></span>' +
+    '<a class="header-link settings-link" href="#/search">搜索</a>' +
     (authState.user ? '<span class="header-user">@' + esc(authState.user.login) + '</span><button class="header-link" type="button" data-logout>退出</button>' : '') +
     (authState.workspaceAdmin ? '<a class="header-link settings-link" href="#/settings">设置</a>' : '') +
     '<button class="theme-toggle" data-theme-toggle aria-label="切换深色模式" title="切换深色模式"></button>' +
@@ -80,9 +83,7 @@ async function route() {
   main.className = 'main';
   main.replaceChildren(view);
   try {
-    const response = await fetch('/api/v2/auth/status', { signal });
-    if (!response.ok) throw new Error('无法检查登录状态');
-    authState = await response.json();
+    authState = await api('/api/v2/auth/status',{signal,timeout:12000,retryRead:true});
     if (signal.aborted) return;
     if (!authState.authenticated) {
       setHeader('<div class="header-inner">' + brandHTML() + '</div>');
@@ -133,6 +134,11 @@ async function route() {
       setHeader(simpleHeader('#/','协作总览'));
       setTitle('协作总览');
       await mountCollaboration(view,ctx);
+    } else if(parsed.name==='search'){
+      main.classList.add('main--workspace');
+      setHeader(simpleHeader('#/','搜索'));
+      setTitle('搜索');
+      await mountSearch(view,ctx);
     } else {
       main.classList.add('main--project');
       setHeader(simpleHeader('#/', ''));

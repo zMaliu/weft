@@ -129,7 +129,7 @@ export async function streamEvents(req,res,url,thread,authorize){
     if(url.searchParams.get('wait')==='1'){
       bus.on(thread.id,wake);
       res.once('close',wake);
-      timer=setTimeout(wake,25000);
+      timer=setTimeout(wake,18000);
     }
     try{
       const result=await read();

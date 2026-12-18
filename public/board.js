@@ -1,5 +1,6 @@
 import {api,esc,downloadText} from './lib.js';
 import {bindDeliveryJobs,deliveryJobsPanel} from './delivery-jobs.js';
+import {importWorkItemsCSV,exportWorkItemsCSV} from './work-items-csv.js';
 const states={todo:'待办',doing:'进行中',blocked:'阻塞',done:'完成'};
 const types=['Epic','Story','Task','Bug'];
 const kinds={sprint:'迭代',milestone:'里程碑',release:'发布'};
@@ -51,8 +52,12 @@ export function boardHTML(data,s){
     (canPlan?'<div class="board-rank">'+(selectedIndex>0?'<button class="btn" data-board-rank="'+esc(tasks[selectedIndex-1].id)+'">上移</button>':'')+
       (selectedIndex<tasks.length-1?'<button class="btn" data-board-rank="'+esc(tasks[selectedIndex+2]?.id||'')+'">下移</button>':'')+
       (selected.status==='todo'&&!selected.pull&&!selected.aiRun&&!selected.issue&&!selected.assignee?'<button class="btn btn--text" data-board-remove>移除未开始事项</button>':'')+'</div>':'')+deliveryJobsPanel+'</section>':'';
-  return '<section class="board"><header><div><span class="eyebrow">项目协作</span><h2>工作项与交付计划</h2></div><button class="btn" data-board-export>导出 JSON</button>'+
-    (canPlan?'<button class="btn" data-board-import>导入 JSON</button><input type="file" accept="application/json,.json" data-board-file hidden><button class="btn btn--primary" data-task="new">新建工作项</button>':'')+'</header>'+
+  return '<section class="board"><header><div><span class="eyebrow">项目协作</span><h2>工作项与交付计划</h2></div>'+
+    '<details class="row-menu board-files"><summary>导入与导出</summary><div class="row-menu-list">'+
+    '<button type="button" data-board-export>导出 JSON</button><button type="button" data-board-csv>导出 CSV</button>'+
+    (canPlan?'<button type="button" data-board-template>下载 CSV 模板</button><button type="button" data-board-import>导入 JSON 或 CSV</button>':'')+
+    '</div></details>'+
+    (canPlan?'<input type="file" accept="application/json,text/csv,.json,.csv" data-board-file hidden><button class="btn btn--primary" data-task="new">新建工作项</button>':'')+'</header>'+
     '<form data-board-filter><input name="search" value="'+esc(s.search||'')+'" placeholder="搜索标题、编号或负责人"><select name="sprint" aria-label="迭代"><option value="">所有迭代</option>'+options([...new Set(tasks.map(t=>t.sprint).filter(Boolean))],s.sprint)+'</select>'+
     '<select name="milestone" aria-label="里程碑"><option value="">所有里程碑</option>'+options([...new Set(tasks.map(t=>t.milestone).filter(Boolean))],s.milestone)+'</select>'+
     '<select name="release" aria-label="发布"><option value="">所有发布</option>'+options([...new Set(tasks.map(t=>t.release).filter(Boolean))],s.release)+'</select><button class="btn">筛选</button></form>'+
@@ -109,6 +114,10 @@ export function bindBoard(root,data,s,{paint,save,error}){
   root.querySelector('[data-board-read]')?.addEventListener('click',()=>void write({read:true}));
   root.querySelector('[data-board-backlog]').onclick=()=>{s.backlog=!s.backlog;if(s.backlog)s.sprint='';paint();};
   root.querySelector('[data-board-export]').onclick=()=>downloadText('weft-work-items.json',JSON.stringify({workItems:data.framework.tasks.map(({aiRun,issue,pull,createdAt,startedAt,completedAt,...t})=>t)},null,2),'application/json');
+  root.querySelector('[data-board-csv]').onclick=()=>downloadText('weft-work-items.csv',exportWorkItemsCSV(data.framework.tasks),'text/csv');
+  root.querySelector('[data-board-template]')?.addEventListener('click',()=>downloadText('weft-import-template.csv',
+    exportWorkItemsCSV([{title:'示例工作项',module:data.framework.modules[0]?.id,type:'Task',status:'todo',priority:'P1',estimate:3,
+      acceptance:['描述可以验证的结果']}]),'text/csv'));
   const file=root.querySelector('[data-board-file]');
   root.querySelector('[data-board-import]')?.addEventListener('click',()=>file.click());
   file?.addEventListener('change',async()=>{
@@ -116,7 +125,11 @@ export function bindBoard(root,data,s,{paint,save,error}){
       const selected=file.files[0];
       if(!selected)return;
       if(selected.size>512000)throw new Error('导入文件太大，请拆分后再导入');
-      await write({import:JSON.parse(await selected.text())});
+      const contents=await selected.text();
+      const parsed=/\.csv$/i.test(selected.name)?importWorkItemsCSV(contents,data.framework.modules):JSON.parse(contents);
+      if(!Array.isArray(parsed?.workItems))throw new Error('导入文件缺少工作项');
+      if(!window.confirm('将新增 '+parsed.workItems.length+' 个工作项。已有编号冲突时会取消整次导入。继续吗？'))return;
+      await write({import:parsed});
     }catch(e){error(e instanceof SyntaxError?'导入文件不是有效的 JSON':e.message);}
     finally{file.value='';}
   });
