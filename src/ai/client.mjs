@@ -76,7 +76,7 @@ export function parseJsonObject(text) {
  * 发一次 chat/completions 请求。
  * @returns {Promise<{content: string, usage: object, model: string}>}
  */
-export async function chat({ messages }) {
+export async function chat({ messages, signal }) {
   const cfg = deepseekConfig();
   if (!cfg.configured) {
     throw new AiError(503, 'AI 未配置：缺少 DEEPSEEK_API_KEY', {
@@ -105,7 +105,7 @@ export async function chat({ messages }) {
         Authorization: 'Bearer ' + cfg.key,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(AI_TIMEOUT_MS),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(AI_TIMEOUT_MS)]) : AbortSignal.timeout(AI_TIMEOUT_MS),
     });
   } catch (err) {
     if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {

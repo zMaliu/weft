@@ -1,4 +1,5 @@
 // GitHub 模块：用本地桩验证授权、建仓、同步，不访问真实 GitHub。
+import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -62,10 +63,12 @@ test('校验 token 并返回登录名', async () => {
 });
 
 test('保存 token 到本机文件（0600），状态不回传 token', async () => {
+  const secret = await mod.webhookSecret();
   const saved = await mod.saveGithubToken('test-token');
   assert.equal(saved.login, 'tester');
   const raw = await readFile(process.env.LOOM_V2_SETTINGS, 'utf8');
   assert.match(raw, /test-token/);
+  assert.match(raw, new RegExp(secret));
   const mode = (await stat(process.env.LOOM_V2_SETTINGS)).mode & 0o777;
   assert.equal(mode, 0o600);
   const status = await mod.githubStatus();

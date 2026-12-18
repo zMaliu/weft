@@ -1,9 +1,11 @@
 // 工作区：项目 = 四阶段 ×（基准版 + 修改版）。测试用独立目录，不污染真实 data/。
+import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { dirname } from 'node:path';
 
 const dir = await mkdtemp(join(tmpdir(), 'loom-ws-'));
 process.env.LOOM_PROJECTS_DIR = dir;
@@ -26,6 +28,24 @@ function node1Draft() {
 }
 
 test.after(async () => { await rm(dir, { recursive: true, force: true }); });
+
+test('v2 工作区列表、文件读取和预览不暴露密钥文件或符号链接', async () => {
+  const workspace = await import('../src/v2/workspace.mjs');
+  const checkout = workspace.workspaceDirectory('p_sensitive');
+  const root = dirname(checkout);
+  await mkdir(join(checkout, 'src'), { recursive: true });
+  await writeFile(join(checkout, '.env.production'), 'PRIVATE_VALUE=secret');
+  await writeFile(join(checkout, 'private-key.pem'), 'private');
+  await writeFile(join(checkout, 'src/app.mjs'), 'export const app = true;');
+  await symlink(join(root, 'outside-secret.txt'), join(checkout, 'linked.txt'));
+  await writeFile(join(root, 'outside-secret.txt'), 'outside');
+  const listed = await workspace.listWorkspaceFiles('p_sensitive');
+  assert.deepEqual(listed.files, ['src/app.mjs']);
+  await assert.rejects(() => workspace.readWorkspaceFile('p_sensitive', '.env.production'), /文件不存在/);
+  await assert.rejects(() => workspace.readWorkspaceFile('p_sensitive', 'linked.txt'), /文件不存在/);
+  await rm(checkout, { recursive: true, force: true });
+  await rm(join(root, 'outside-secret.txt'), { force: true });
+});
 
 test('创建项目：落在独立目录，四阶段默认未开始，阶段一可编辑', async () => {
   const doc = await ws.createDoc({ idea: IDEA, name: '书店借阅' });

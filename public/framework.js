@@ -84,8 +84,10 @@ function editForm(framework, group, item, index) {
   '</div>';
 }
 
-function rowHTML(framework, group, item, index, readonly) {
+function rowHTML(framework, group, item, index, readonly, access) {
   const editable = !readonly;
+  const scoped = readonly && (group === 'modules' && access.editModules.includes(item.id) ||
+    group === 'tasks' && (access.role === 'owner' || access.editTasks.includes(item.module)));
   return '<div class="frame-row" data-group="' + group + '" data-index="' + index + '">' +
     '<div class="frame-row-view">' +
       '<span class="frame-name">' + esc(rowTitle(framework, group, item)) + '</span>' +
@@ -93,6 +95,7 @@ function rowHTML(framework, group, item, index, readonly) {
       (group === 'modules' && item.aiRole ? '<span class="mini-tag mono module-meta">' + esc(item.aiRole) + '</span>' : '') +
       (group === 'modules' && (item.reviewChecklist || []).length ? '<span class="mini-tag mono module-meta">清单 ' + item.reviewChecklist.length + '</span>' : '') +
       (editable ? '<button type="button" class="btn btn--text" data-edit>编辑</button>' : '') +
+      (scoped ? '<button type="button" class="btn btn--text" data-edit-scoped>编辑</button>' : '') +
       (editable ? '<button type="button" class="btn btn--text btn--danger" data-delete-row>删除</button>' : '') +
     '</div>' +
     (editable ? editForm(framework, group, item, index) : '') +
@@ -159,7 +162,7 @@ function scenarioDraftHTML(data, busy) {
 
 function scenariosSectionHTML(data, readonly, open, busy) {
   const scenarios = Array.isArray(data.scenarios) ? data.scenarios : [];
-  return '<details class="frame-group" data-group="scenario-group"' + (open ? ' open' : '') + '>' +
+  return '<details class="frame-group" name="framework-section" data-group="scenario-group"' + (open ? ' open' : '') + '>' +
     '<summary><span class="frame-group-title">场景说明</span><span class="frame-group-count mono">' + scenarios.length + '</span></summary>' +
     '<div class="frame-list">' +
       (scenarios.length ? scenarios.map((item, i) => scenarioRowHTML(data, item, i, readonly)).join('') : '<p class="empty-line">还没有场景。</p>') +
@@ -173,28 +176,28 @@ function scenariosSectionHTML(data, readonly, open, busy) {
 
 const ADD_LABELS = { modules: '添加模块', tech: '添加技术', interfaces: '添加接口', tasks: '添加任务' };
 
-function groupHTML(framework, group, title, open, readonly, top) {
+function groupHTML(framework, group, title, open, readonly, access, top) {
   const items = sectionItems(framework, group);
-  return '<details class="frame-group"' + (open ? ' open' : '') + ' data-group="' + group + '">' +
+  return '<details class="frame-group" name="framework-section"' + (open ? ' open' : '') + ' data-group="' + group + '">' +
     '<summary><span class="frame-group-title">' + title + '</span><span class="frame-group-count mono">' + items.length + '</span></summary>' +
     '<div class="frame-list">' +
       (top || '') +
-      (items.length ? items.map((item, i) => rowHTML(framework, group, item, i, readonly)).join('') : '<p class="empty-line">暂无。</p>') +
+      (items.length ? items.map((item, i) => rowHTML(framework, group, item, i, readonly, access)).join('') : '<p class="empty-line">暂无。</p>') +
       (!readonly ? '<button type="button" class="btn btn--text add-row" data-add-row="' + group + '">＋ ' + ADD_LABELS[group] + '</button>' : '') +
     '</div>' +
   '</details>';
 }
 
-function repoAnalyzeHTML(data, busy) {
+function repoAnalyzeHTML(data, busy, primary) {
   const github = data.github;
   if (!github) return '';
   return '<div class="repo-analyze">' +
     '<span class="repo-source mono">代码来自 <a href="' + esc(github.url || '#') + '" target="_blank" rel="noopener">' +
-      esc(github.fullName || '') + ' <span aria-hidden="true">↗</span></a> · 重新分析</span>' +
-    '<button type="button" class="btn btn--text" data-action="analyze-repo"' + (busy ? ' disabled' : '') + '>' +
+      esc(github.fullName || '') + ' <span aria-hidden="true">↗</span></a></span>' +
+    '<button type="button" class="btn' + (primary ? ' btn--primary' : '') + '" data-action="analyze-repo"' + (busy ? ' disabled' : '') + '>' +
       (busy ? '正在分析代码结构…' : 'AI 分析代码结构') + '</button>' +
   '</div>' +
-  '<p class="repo-analyze-note mono">会覆盖当前模块与架构，任务保留。</p>';
+  '<p class="repo-analyze-note">读取仓库目录与 README，生成模块和架构草稿。</p>';
 }
 
 function techConstraintsHTML(data, readonly) {
@@ -210,52 +213,42 @@ function techConstraintsHTML(data, readonly) {
 
 function frameworkBody(data, busy, scenarioBusy, scenarioOpen) {
   const framework = data.framework || {};
-  const readonly = framework.status === 'confirmed';
+  const { access } = data;
+  const owner = access.role === 'owner';
+  const readonly = !owner || framework.status === 'confirmed';
   const scenarios = Array.isArray(data.scenarios) ? data.scenarios : [];
-  const emptyContent = !['modules', 'tech', 'interfaces', 'tasks'].some((key) => (framework[key] || []).length) && !scenarios.length && !data.scenarioDraft;
+  const emptyContent = !['modules', 'tech'].some((key) => (framework[key] || []).length) && !scenarios.length && !data.scenarioDraft;
+  const analyzeFirst = Boolean(data.github && !framework.modules?.length && !readonly);
+  const generateFirst = !data.github && emptyContent && !readonly;
   return '<section class="pane framework-pane">' +
-    repoAnalyzeHTML(data, busy) +
-    (emptyContent && !readonly
-      ? '<div class="frame-empty-hint"><span class="mono">还没有框架。</span>' +
-          '<button type="button" class="btn btn--text" data-action="generate">AI 生成框架</button></div>'
+    '<header class="stage-intro"><h2>确定首期要交付的功能</h2><p>围绕真实用户场景定义模块、范围和验收条件。</p></header>' +
+    (owner ? repoAnalyzeHTML(data, busy, analyzeFirst) : '') +
+    (generateFirst
+      ? '<div class="task-start"><p><strong>从模块开始搭框架</strong><br>可以手动添加模块，也可以用需求画像生成初稿。</p>' +
+          '<button type="button" class="btn btn--primary" data-action="generate">AI 生成框架</button></div>'
       : '') +
     '<div class="frame-sections">' +
-      groupHTML(framework, 'modules', '模块', true, readonly) +
-      groupHTML(framework, 'tech', '技术', false, readonly, techConstraintsHTML(data, readonly)) +
-      groupHTML(framework, 'interfaces', '接口', false, readonly) +
+      groupHTML(framework, 'modules', '功能模块', !scenarioOpen, readonly, access) +
+      groupHTML(framework, 'tech', '技术约束', false, readonly, access, techConstraintsHTML(data, readonly)) +
       scenariosSectionHTML(data, readonly, scenarioOpen, scenarioBusy) +
-      groupHTML(framework, 'tasks', '任务', false, readonly) +
     '</div>' +
     (readonly
-      ? '<p class="quiet">框架已确认。</p>'
+      ? (framework.status === 'confirmed' ? '<p class="quiet">功能设计已确认。</p>' : '')
       : '<div class="pane-actions">' +
-          '<button type="button" class="btn btn--primary" data-action="refine">AI 完善</button>' +
-          '<button type="button" class="btn" data-action="confirm">确认框架</button>' +
+          '<button type="button" class="btn btn--text" data-action="save">保存草稿</button>' +
+          '<button type="button" class="btn' + (analyzeFirst || generateFirst ? '' : ' btn--primary') + '" data-action="confirm">确认功能设计</button>' +
           '<button type="button" class="btn btn--text" data-action="more" aria-expanded="false">更多</button>' +
         '</div>' +
         '<div class="more-menu" hidden>' +
-          '<button type="button" class="btn btn--text" data-action="save">保存草稿</button>' +
+          '<button type="button" class="btn btn--text" data-action="refine">AI 完善</button>' +
           '<button type="button" class="btn btn--text" data-action="regenerate">重新生成</button>' +
         '</div>') +
-  '</section>';
-}
-
-function emptyBody(data, busy) {
-  const framework = data.framework || {};
-  const any = ['modules', 'tech', 'interfaces', 'tasks'].some((k) => (framework[k] || []).length);
-  const readonly = framework.status === 'confirmed';
-  return '<section class="pane empty-pane">' +
-    repoAnalyzeHTML(data, busy) +
-    '<div class="pane-actions">' +
-      (readonly ? '' : '<button type="button" class="btn btn--primary" data-action="generate">AI 生成框架</button>') +
-    '</div>' +
   '</section>';
 }
 
 export function createFrameworkStep(ctx) {
   const data = ctx.data();
   const framework = data.framework || {};
-  const readonly = framework.status === 'confirmed';
   let scenarioOpen = data._scenarioOpen !== undefined ? Boolean(data._scenarioOpen) : Boolean(data.scenarioDraft);
 
   function html() {
@@ -291,6 +284,63 @@ export function createFrameworkStep(ctx) {
       root.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = true; });
     }
     const liveFramework = ctx.data().framework;
+    root.querySelectorAll('[data-edit-scoped]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = button.closest('.frame-row');
+        const { group, index } = row.dataset;
+        const item = sectionItems(liveFramework, group)[Number(index)];
+        const module = group === 'modules';
+        const dialog = document.createElement('dialog');
+        dialog.className = 'work-dialog scoped-editor';
+        dialog.setAttribute('aria-label', module ? '编辑模块' : '编辑任务');
+        dialog.innerHTML = '<form class="work-compose"><h2>' + (module ? '编辑模块' : '编辑任务') + '</h2>' +
+          editForm(liveFramework, group, item, Number(index)) +
+          '<p class="inline-error" role="alert" hidden></p><div class="focus-panel-actions">' +
+          '<button type="button" class="btn" data-cancel-edit>取消</button><button type="submit" class="btn btn--primary">保存</button></div></form>';
+        const edit = dialog.querySelector('.frame-edit');
+        edit.hidden = false;
+        edit.querySelector('.edit-actions')?.remove();
+        const allowed = module
+          ? ['name', 'responsibility', 'outOfScope', ...(data.access.role === 'owner' ? ['aiRole', 'reviewChecklist'] : [])]
+          : ['title', 'status', 'branch', 'note', 'blocker', ...(data.access.role === 'owner' ? ['assignee'] : [])];
+        if (!module) {
+          edit.insertAdjacentHTML('beforeend', '<label class="edit-field"><span>任务说明</span><textarea rows="2" data-f="note">' +
+            esc(item.note || '') + '</textarea></label><label class="edit-field"><span>阻塞原因</span><input data-f="blocker" value="' +
+            esc(item.blocker || '') + '"></label>');
+        }
+        for (const input of edit.querySelectorAll('[data-f]')) {
+          if (!allowed.includes(input.dataset.f)) input.closest('label').remove();
+        }
+        root.append(dialog);
+        dialog.addEventListener('close', () => dialog.remove(), { once: true });
+        dialog.querySelector('[data-cancel-edit]').addEventListener('click', () => dialog.close());
+        dialog.querySelector('form').addEventListener('submit', async (event) => {
+          event.preventDefault();
+          const submit = event.submitter;
+          if (submit.disabled) return;
+          const fields = Object.fromEntries([...edit.querySelectorAll('[data-f]')].map((input) => [input.dataset.f, input.value.trim()]));
+          if (module) {
+            fields.outOfScope = splitList(fields.outOfScope);
+            if ('reviewChecklist' in fields) fields.reviewChecklist = fields.reviewChecklist.split('\n').map((line) => line.trim()).filter(Boolean);
+          }
+          submit.disabled = true;
+          try {
+            const body = module ? { project: ctx.id, id: item.id, fields } : { project: ctx.id, tasks: [{ id: item.id, ...fields }] };
+            const next = await api('/api/v2/project/' + (module ? 'module' : 'tasks'), { method: 'POST', body });
+            dialog.close();
+            ctx.replaceData(next);
+            ctx.repaint();
+            showToast(module ? '模块已更新' : '任务已更新');
+          } catch (err) {
+            const error = dialog.querySelector('.inline-error');
+            error.textContent = err.message;
+            error.hidden = false;
+            submit.disabled = false;
+          }
+        });
+        dialog.showModal();
+      });
+    });
 
     root.querySelectorAll('.frame-row').forEach((row) => {
       const group = row.getAttribute('data-group');
@@ -487,6 +537,10 @@ export function createFrameworkStep(ctx) {
         await ctx.refresh();
       },
       async 'analyze-repo'() {
+        const { framework, architecture } = ctx.data();
+        const hasExistingWork = framework.modules?.length || architecture.decisions?.length ||
+          framework.status === 'confirmed' || architecture.status === 'confirmed';
+        if (hasExistingWork && !window.confirm('重新分析会替换模块、技术选型和架构，并可能调整任务所属模块。继续分析吗？')) return;
         const result = await ctx.runJob({
           label: '正在分析代码结构',
           start: () => api('/api/v2/project/analyze-repo', { method: 'POST', body: { project: ctx.id } }),
@@ -524,6 +578,7 @@ export function createFrameworkStep(ctx) {
         try {
           await persistScenarios();
           await api('/api/v2/framework/save', { method: 'POST', body: { project: ctx.id, framework: ctx.data().framework } });
+          showToast('框架草稿已保存');
           await ctx.refresh();
         } catch (err) {
           if (button) button.disabled = false;
@@ -541,7 +596,7 @@ export function createFrameworkStep(ctx) {
           await ctx.refresh();
           ctx.goStep('architecture');
         } catch (err) {
-          if (button) { button.disabled = false; button.textContent = '确认框架'; }
+          if (button) { button.disabled = false; button.textContent = '确认功能设计'; }
           ctx.showError(err);
         }
       },

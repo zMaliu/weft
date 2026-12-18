@@ -1,15 +1,15 @@
-// v5 路由：想法验证 / 主工作区 / 想法详情 / 设置 / 项目四步。
-import { mountIdeas, mountIdea } from './ideas.js';
+// 路由：工作台（想法 + 项目）/ 想法详情 / 项目四步 / 设置 / GitHub 导入。
+import { mountIdea } from './ideas.js';
 import { mountMain } from './main.js';
 import { mountSettings } from './settings.js';
 import { mountGithub } from './github.js';
 import { mount as mountProject } from './project.js';
-import { skeleton } from './lib.js';
+import { esc, skeleton } from './lib.js';
 
 const main = document.getElementById('main');
 const header = document.getElementById('site-header');
 let controller = null;
-let routing = false;
+let authState = { configured: false, authenticated: true, user: null };
 
 function parseHash() {
   const raw = location.hash.replace(/^#/, '') || '/';
@@ -18,33 +18,36 @@ function parseHash() {
   const segs = pathPart.split('/').filter(Boolean);
   if (segs[0] === 'p' && segs[1]) return { name: 'project', id: decodeURIComponent(segs[1]), params };
   if (segs[0] === 'ideas' && segs[1]) return { name: 'idea', id: decodeURIComponent(segs[1]), params };
-  if (segs[0] === 'ideas') return { name: 'ideas', params };
-  if (segs[0] === 'main') return { name: 'main', params };
   if (segs[0] === 'settings') return { name: 'settings', params };
   if (segs[0] === 'github') return { name: 'github', params };
-  return { name: 'ideas', params };
+  return { name: 'home', params };
 }
 
-function setHeader(html) { header.innerHTML = html; }
+function setHeader(html) {
+  header.innerHTML = html;
+  header.querySelector('[data-logout]')?.addEventListener('click', async () => {
+    await fetch('/api/v2/auth/logout', { method: 'POST' });
+    location.assign('/');
+  });
+}
 function navigate(hash) { if (location.hash !== hash) location.hash = hash; }
 function setTitle(text) { document.title = text ? text + ' · 织序 Weft' : '织序 Weft'; }
 
-function workspaceHeader(active, withSettings) {
+function brandHTML() {
+  return '<a class="brand" href="#/" aria-label="织序 Weft 工作台">' +
+    '<span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>' +
+    '<span class="brand-word">织序 <em>Weft</em></span>' +
+  '</a>';
+}
+
+function workspaceHeader() {
   return '<div class="header-inner header-inner--workspace">' +
-    '<a class="brand" href="#/ideas" aria-label="织序 Weft 首页">' +
-      '<span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>' +
-      '<span class="brand-word">织序 <em>Weft</em></span>' +
-    '</a>' +
-    '<nav class="workspace-tabs" aria-label="工作区">' +
-      '<a class="workspace-tab' + (active === 'ideas' ? ' is-active' : '') + '" href="#/ideas"' +
-        (active === 'ideas' ? ' aria-current="page"' : '') + '>想法验证</a>' +
-      '<a class="workspace-tab' + (active === 'main' ? ' is-active' : '') + '" href="#/main"' +
-        (active === 'main' ? ' aria-current="page"' : '') + '>主工作区</a>' +
-    '</nav>' +
+    brandHTML() +
     '<span class="header-spacer"></span>' +
-    (withSettings ? '<a class="header-link settings-link" href="#/settings">设置</a>' : '') +
+    (authState.user ? '<span class="header-user">@' + esc(authState.user.login) + '</span><button class="header-link" type="button" data-logout>退出</button>' : '') +
+    (authState.workspaceAdmin ? '<a class="header-link settings-link" href="#/settings">设置</a>' : '') +
     '<button class="theme-toggle" data-theme-toggle aria-label="切换深色模式" title="切换深色模式"></button>' +
-    '<a class="header-link home-link" href="/">Home</a>' +
+    '<a class="header-link mlserver-home" href="https://mlserver.us.ci/">MLserver ↗</a>' +
   '</div>';
 }
 
@@ -53,73 +56,89 @@ function simpleHeader(backHref, title) {
     '<a class="back-link" href="' + backHref + '">← 返回</a>' +
     '<span class="header-project">' + title + '</span>' +
     '<span class="header-spacer"></span>' +
+    (authState.user ? '<span class="header-user">@' + esc(authState.user.login) + '</span><button class="header-link" type="button" data-logout>退出</button>' : '') +
     '<button class="theme-toggle" data-theme-toggle aria-label="切换深色模式" title="切换深色模式"></button>' +
-    '<a class="header-link home-link" href="/">Home</a>' +
+    '<a class="header-link mlserver-home" href="https://mlserver.us.ci/">MLserver ↗</a>' +
   '</div>';
 }
 
-const viewCtx = (extra) => Object.assign({
-  signal: null,
-  navigate,
-  reload: route,
-  setHeader,
-  setTitle,
-}, extra);
-
 async function route() {
-  if (routing) return;
-  routing = true;
-  if (controller) controller.abort();
+  controller?.abort();
   controller = new AbortController();
-  const parsed = parseHash();
-  if (parsed.name === 'ideas' && (!location.hash || location.hash === '#' || location.hash === '#/')) {
-    try { history.replaceState(null, '', '#/ideas'); } catch { /* ignore */ }
-  }
+  const { signal } = controller;
+  const current = (fn) => (...args) => { if (!signal.aborted) return fn(...args); };
+  const view = document.createElement('div');
+  view.innerHTML = '<div class="view-loading">' + skeleton(2) + '</div>';
   window.scrollTo(0, 0);
   main.className = 'main';
-  main.innerHTML = '<div class="view-loading">' + skeleton(2) + '</div>';
+  main.replaceChildren(view);
   try {
-    if (parsed.name === 'ideas' || parsed.name === 'idea' || parsed.name === 'main') {
+    const response = await fetch('/api/v2/auth/status', { signal });
+    if (!response.ok) throw new Error('无法检查登录状态');
+    authState = await response.json();
+    if (signal.aborted) return;
+    if (!authState.authenticated) {
+      setHeader('<div class="header-inner">' + brandHTML() + '</div>');
+      setTitle('登录');
+      const loginError = new URLSearchParams(location.search).has('login_error');
+      const next = encodeURIComponent(location.hash);
+      view.innerHTML = '<section class="auth-panel"><h1>' + (authState.configured ? '使用 GitHub 登录' : 'GitHub 登录尚未配置') + '</h1>' +
+        (loginError ? '<p class="inline-error" role="alert">登录未完成，请重试。</p>' : '') +
+        (authState.configured ? '<a class="btn btn--primary" href="/api/v2/auth/github/start?next=' + next + '">继续前往 GitHub</a>' : '') + '</section>';
+      main.focus({ preventScroll: true });
+      return;
+    }
+    const parsed = parseHash();
+    if (parsed.name === 'home' && /^#?\/?(ideas|main)?$/.test(location.hash)) {
+      history.replaceState(null, '', '#/');
+    }
+    const ctx = {
+      ...parsed, signal, auth: authState,
+      navigate: current(navigate), reload: current(route),
+      setHeader: current(setHeader), setTitle: current(setTitle),
+    };
+    if (parsed.name === 'home') {
       main.classList.add('main--workspace');
-      setHeader(workspaceHeader(parsed.name === 'main' ? 'main' : 'ideas', parsed.name === 'main'));
-      setTitle(parsed.name === 'main' ? '主工作区' : '想法验证');
-      if (parsed.name === 'ideas') {
-        await mountIdeas(main, viewCtx({ signal: controller.signal }));
-      } else if (parsed.name === 'idea') {
-        await mountIdea(main, viewCtx({ id: parsed.id, signal: controller.signal }));
-      } else {
-        await mountMain(main, viewCtx({ signal: controller.signal }));
-      }
+      setHeader(workspaceHeader());
+      setTitle('');
+      await mountMain(view, ctx);
+    } else if (parsed.name === 'idea') {
+      main.classList.add('main--idea');
+      setHeader(simpleHeader('#/', '想法'));
+      setTitle('想法');
+      await mountIdea(view, ctx);
     } else if (parsed.name === 'settings') {
       main.classList.add('main--settings');
-      setHeader(simpleHeader('#/main', '设置'));
+      setHeader(simpleHeader('#/', '设置'));
       setTitle('设置');
-      await mountSettings(main, viewCtx({ signal: controller.signal }));
+      await mountSettings(view, ctx);
     } else if (parsed.name === 'github') {
       main.classList.add('main--workspace');
-      setHeader(workspaceHeader('github', true));
+      setHeader(workspaceHeader());
       setTitle('从 GitHub 导入');
-      await mountGithub(main, viewCtx({ signal: controller.signal }));
+      await mountGithub(view, ctx);
     } else {
       main.classList.add('main--project');
-      setHeader(simpleHeader('#/main', ''));
+      setHeader(simpleHeader('#/', ''));
       setTitle('');
-      await mountProject(main, viewCtx({
-        id: parsed.id,
-        params: parsed.params,
-        signal: controller.signal,
-      }));
+      await mountProject(view, ctx);
     }
   } catch (err) {
-    if (!controller.signal.aborted) {
-      setHeader(parsed.name === 'project' ? simpleHeader('#/main', '') : workspaceHeader('ideas', false));
-      main.innerHTML = '<div class="pane"><p class="empty-line">页面加载失败。</p><p class="inline-error">' +
-        (err && err.message ? err.message : '未知错误') + '</p></div>';
+    if (!signal.aborted) {
+      setHeader(workspaceHeader());
+      view.innerHTML = '<div class="pane"><p class="empty-line">页面加载失败。</p><p class="inline-error" role="alert">' +
+        esc(err?.message || '未知错误') + '</p><button class="btn" type="button">重新加载</button></div>';
+      view.querySelector('button').addEventListener('click', route);
     }
   }
-  main.focus({ preventScroll: true });
-  routing = false;
+  if (!signal.aborted && !view.contains(document.activeElement) && !header.contains(document.activeElement)) {
+    main.focus({ preventScroll: true });
+  }
 }
 
+document.querySelector('.skip-link').addEventListener('click', (event) => {
+  event.preventDefault();
+  main.focus();
+});
 window.addEventListener('hashchange', route);
 route();

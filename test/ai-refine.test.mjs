@@ -2,6 +2,7 @@
 // 覆盖：精修通过校验、保留有效 ID、失败后带错误重试一次、node4 只精修 tasks 且事实数组原样保留、
 //       node4 非法任务被拒、上游基准版预检、输入参数校验。
 
+import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -204,7 +205,7 @@ test('refineStage node1：精修通过校验，保留原有 ID，prompt 带上�
   const { f } = seedFixture();
   const stub = stubDeepSeek([JSON.stringify(f.node1)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-refine-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-refine-key' }, async () => {
       const result = await refineStage({
         node: 'node1',
         idea: f.node1.idea,
@@ -226,7 +227,7 @@ test('refineStage node1：精修通过校验，保留原有 ID，prompt 带上�
       assert.match(user, /食品合规/);
       assert.match(user, /当前阶段的修改版/);
       assert.match(user, /MOD-11/);
-      assert.ok(!JSON.stringify(result).includes('sk-test-refine-key'), '结果不得泄露 key');
+      assert.ok(!JSON.stringify(result).includes('deepseek-fixture-refine-key'), '结果不得泄露 key');
     });
   } finally {
     stub.restore();
@@ -239,7 +240,7 @@ test('refineStage node1：首次输出不合法时带错误重试一次，usage 
   broken.modules.find((m) => m.id === 'MOD-11').estimate = 4;
   const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(f.node1)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-refine-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-refine-key' }, async () => {
       const result = await refineStage({ node: 'node1', idea: f.node1.idea, seed: f, draft: f.node1 });
       assert.equal(stub.calls.length, 2, '应重试一次');
       assert.deepEqual(result.usage, { promptTokens: 20, completionTokens: 40, totalTokens: 60 });
@@ -258,7 +259,7 @@ test('refineStage node2：产出全是 pending 提案（origin/rationale/questio
   const { f, v1, v3 } = seedFixture();
   const stub = stubDeepSeek([JSON.stringify(f.node2)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-refine-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-refine-key' }, async () => {
       const result = await refineStage({ node: 'node2', idea: f.node1.idea, seed: f, draft: f.node2 });
 
       // 1) 提案字段齐全，且全部 pending（含原本 accepted 的草稿场景也会被重置）
@@ -376,7 +377,7 @@ test('node2 AI 补充场景不足：校验直接报错，refine 带错误重试�
   // 2) 精修路径：第一次输出不合法 → 带错误重试一次 → 仍不合法则 422
   const stub = stubDeepSeek([JSON.stringify(allDerived), JSON.stringify(allDerived)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-refine-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-refine-key' }, async () => {
       await assert.rejects(
         () => refineStage({ node: 'node2', idea: f.node1.idea, seed: f, draft: f.node2 }),
         (err) => {
@@ -403,7 +404,7 @@ test('refineStage node2：两次都缺 questions 时 422（AI 提案必须带待
   delete noQuestions.questions;
   const stub = stubDeepSeek([JSON.stringify(noQuestions), JSON.stringify(noQuestions)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-refine-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-refine-key' }, async () => {
       await assert.rejects(
         () => refineStage({ node: 'node2', idea: f.node1.idea, seed: f, draft: f.node2 }),
         (err) => {
@@ -425,7 +426,7 @@ test('refineStage node3：精修后的契约保留原 ID 并过判据', async ()
   const { f } = seedFixture();
   const stub = stubDeepSeek([JSON.stringify(f.node3)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-refine-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-refine-key' }, async () => {
       const result = await refineStage({ node: 'node3', idea: f.node1.idea, seed: f, draft: f.node3 });
       assert.deepEqual(validateNode3(result.draft, f.node1, f.node2).errors, []);
       assert.deepEqual(result.draft.contracts.map((c) => c.id).sort(), ['API-01', 'API-02']);
@@ -470,7 +471,7 @@ test('refineStage node4：只精修 tasks，commits/evidence/blockedDecisions/ma
   refinedTasks[0].state = 'merged';
   const stub = stubDeepSeek([JSON.stringify({ tasks: refinedTasks })]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-refine-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-refine-key' }, async () => {
       const result = await refineStage({ node: 'node4', idea: f.node1.idea, seed: f, draft: f.node4 });
 
       assert.deepEqual(result.draft.commits, f.node4.commits, 'commits 必须原样保留');
@@ -498,7 +499,7 @@ test('refineStage node4：AI 返回的非法任务会被拒（est 不在档位�
   badTasks[0].est = 4;
   const stub = stubDeepSeek([JSON.stringify({ tasks: badTasks }), JSON.stringify({ tasks: badTasks })]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-refine-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-refine-key' }, async () => {
       await assert.rejects(
         () => refineStage({ node: 'node4', idea: f.node1.idea, seed: f, draft: f.node4 }),
         (err) => {

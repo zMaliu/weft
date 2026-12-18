@@ -1,40 +1,62 @@
-// v5 项目壳：顶部返回 + 项目名 + 四步指示；一屏只渲染当前步骤。
-import { api, esc, normalizeStep, stepMeta, unlockedSteps, pollJob, STEPS, showToast } from './lib.js';
+import { api, esc, normalizeStep, unlockedSteps, pollJob, STEPS, showToast, downloadText, fileName } from './lib.js';
+import { projectMarkdown } from './export.js';
 import { createClarifyStep } from './clarify.js';
 import { createFrameworkStep } from './framework.js';
 import { createArchitectureStep } from './architecture.js';
 import { createProgressStep } from './progress.js';
+import { createTeamPanel } from './team.js';
+import { runtimeHTML } from './runtime.js';
+import { bindOverview, overviewHTML } from './overview.js';
 
-function projectHeader(project, step, unlocked, busy, hasGithub) {
-  const steps = STEPS.map((meta) => {
-    const key = meta.key;
-    const open = unlocked.includes(key);
-    const current = step === key;
-    return '<button type="button" class="step' + (current ? ' is-current' : '') + '"' +
-      ' data-step="' + key + '"' + (open ? '' : ' disabled') + (busy ? ' disabled' : '') +
-      ' aria-current="' + (current ? 'step' : 'false') + '">' +
-      '<span class="step-glyph" aria-hidden="true">' + meta.glyph + '</span>' + esc(meta.label) +
-    '</button>';
-  }).join('');
-  return '<div class="header-inner header-inner--project">' +
-    '<a class="back-link" href="#/main">← 返回</a>' +
-    '<span class="header-project-wrap">' +
-      '<span class="header-project" title="' + esc(project.name || '') + '">' + esc(project.name || '未命名项目') + '</span>' +
-      (hasGithub ? '<span class="gh-mark mono" title="已关联 GitHub 仓库">GH</span>' : '') +
-    '</span>' +
-    '<nav class="step-nav" aria-label="步骤">' + steps + '</nav>' +
-  '</div>';
+function stepStatus(data, key) {
+  if (!data) return '';
+  if (key === 'clarify') {
+    const c = data.clarify || {};
+    if (c.status === 'confirmed') return '需求已确认';
+    if (c.summary) return '待确认';
+    return c.questions?.length ? '待回答' : '待澄清';
+  }
+  if (key === 'framework') {
+    const f = data.framework || {};
+    if (f.status === 'confirmed') return '功能已确认';
+    return f.status === 'draft' ? '草稿' : '待建立';
+  }
+  if (key === 'architecture') {
+    const a = data.architecture || {};
+    if (a.status === 'confirmed') return '接口已确认';
+    return a.status === 'draft' ? '草稿' : '待定义接口';
+  }
+  return '';
+}
+
+function stepNav(data, step, unlocked, busy, visible = true) {
+  return '<div class="project-steps" role="group" aria-label="项目阶段">' + STEPS.map((meta) => {
+    const current = visible && step === meta.key;
+    const available = unlocked.includes(meta.key);
+    const status = available ? stepStatus(data, meta.key) : '待解锁';
+      return '<button type="button" data-step="' + meta.key + '"' +
+      (current ? ' aria-current="step"' : '') + (available && !busy ? '' : ' disabled') + '>' +
+      '<span>' + meta.label + '</span>' + (status ? '<small>' + esc(status) + '</small>' : '') + '</button>';
+  }).join('') + '</div>';
 }
 
 export async function mount(root, ctx) {
   const id = ctx.id;
-  let S = {
+  const S = {
     id,
     data: null,
+    runtime: ctx.params?.get('view') === 'runtime',
+    runtimeState: {},
+    overview: !ctx.params?.has('step') || ctx.params?.get('view') === 'overview',
+    agent: { reply: '', suggestions: [], proposal: null, busy: false },
     settings: null,
     step: null,
     job: null,
     error: null,
+    panel: '',
+    progressView: ['workspace', 'code'].includes(ctx.params?.get('view')) ? ctx.params.get('view') : 'tasks',
+    taskEdits: new Map(),
+    taskFilter: ctx.params?.get('tasks') === 'blocked' ? 'blocked' : 'all',
   };
   let destroyed = false;
   let stepCleanup = null;
@@ -49,52 +71,118 @@ export async function mount(root, ctx) {
     runStepCleanup();
   });
 
-  const headerEl = document.getElementById('site-header');
-
   function allowedKeys() {
     return unlockedSteps(S.data && S.data.project ? S.data.project.step : 'clarify').map((s) => s.key);
   }
 
   function syncUrl() {
     if (!S.step) return;
-    const next = '#/p/' + encodeURIComponent(id) + '?step=' + S.step;
+    if (S.runtime && !S.panel) {
+      try { history.replaceState(null, '', '#/p/' + encodeURIComponent(id) + '?view=runtime'); } catch { /* ignore */ }
+      return;
+    }
+    if (S.overview && !S.panel) {
+      try { history.replaceState(null, '', '#/p/' + encodeURIComponent(id) + '?view=overview'); } catch { /* ignore */ }
+      return;
+    }
+    const next = '#/p/' + encodeURIComponent(id) + '?step=' + S.step +
+      (S.step === 'progress' && S.taskFilter === 'blocked' ? '&tasks=blocked' : '') +
+      (S.step === 'progress' && S.progressView !== 'tasks' ? '&view=' + encodeURIComponent(S.progressView) : '');
     try { history.replaceState(null, '', next); } catch { /* ignore */ }
   }
 
-  function paintHeader() {
-    if (!S.data || !S.data.project) return;
-    const unlocked = allowedKeys();
-    headerEl.innerHTML = projectHeader(S.data.project, S.step, unlocked, Boolean(S.job), Boolean(S.data.github));
-    headerEl.querySelectorAll('.step-nav .step').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const key = btn.getAttribute('data-step');
-        if (!unlocked.includes(key) || S.job) return;
-        S.step = key;
-        syncUrl();
-        paint();
-      });
-    });
+  function goStep(key) {
+    if (destroyed || S.job || (S.step === key && !S.panel && !S.overview && !S.runtime) || !allowedKeys().includes(key)) return;
+    S.step = key;
+    S.agent.focus = key;
+    S.runtime = false;
+    S.overview = false;
+    S.panel = '';
+    S.error = null;
+    syncUrl();
+    paint();
+    window.scrollTo(0, 0);
+    root.querySelector('[aria-current="step"]')?.focus({ preventScroll: true });
+  }
+
+  function goOverview() {
+    if (destroyed || S.job || (S.overview && !S.panel && !S.runtime)) return;
+    S.runtime = false;
+    S.overview = true;
+    S.panel = '';
+    S.error = null;
+    syncUrl();
+    paint();
+    window.scrollTo(0, 0);
+    root.querySelector('[data-overview]')?.focus({ preventScroll: true });
+  }
+
+  function goRuntime() {
+    if (destroyed || S.job || S.runtimeState.busy) return;
+    S.runtime = true;
+    S.panel = '';
+    S.error = null;
+    syncUrl();
+    paint();
+    window.scrollTo(0, 0);
+    if (S.data.workspace?.enabled) void runtimeAction('refresh');
+    root.querySelector('[data-web-runtime]')?.focus({ preventScroll: true });
+  }
+
+  async function runtimeAction(action) {
+    const state = S.runtimeState;
+    if (state.busy) return;
+    state.busy = true;
+    state.error = '';
+    paint();
+    const path = '/api/v2/project/workspace/preview';
+    const query = '?id=' + encodeURIComponent(id);
+    try {
+      if (action === 'enable') {
+        const result = await api('/api/v2/project/workspace', { method: 'POST', body: { project: id }, timeout: 120000 });
+        S.data.workspace = result.workspace;
+      } else {
+        const result = action === 'start' ? await api(path, { method: 'POST', body: { project: id, branch: state.branch || S.data.scaffold?.branch || S.data.workspace?.branch || S.data.github?.defaultBranch || '' }, timeout: 240000 })
+          : await api(path + query, { method: action === 'stop' ? 'DELETE' : 'GET' });
+        state.preview = result.preview;
+      }
+    } catch (error) {
+      state.error = error.message;
+    } finally {
+      state.busy = false;
+      paint();
+    }
   }
 
   function stepCtx() {
     return {
       id: S.id,
       data: () => S.data,
+      replaceData: (data) => { S.data = data; },
       settings: () => S.settings,
+      workspaceAdmin: () => ctx.auth.workspaceAdmin,
       job: () => S.job,
+      progressView: () => S.progressView,
+      taskEdits: () => S.taskEdits,
+      setProgressView: (value) => { S.progressView = value; syncUrl(); paint(); root.querySelector('[data-progress-view]')?.focus(); },
+      closeTeam: () => {
+        try { localStorage.setItem(teamVisitKey(), '1'); } catch { /* storage unavailable */ }
+        if (S.panel === 'onboarding' && ctx.auth.user) {
+          api('/api/v2/project/team/acknowledge', { method: 'POST', body: { project: id } }).catch(() => {});
+        }
+        S.panel = '';
+        paint();
+        root.querySelector('[aria-current="step"]')?.focus();
+      },
+      taskFilter: () => S.taskFilter,
+      setTaskFilter: (value) => { S.taskFilter = value; syncUrl(); },
       repaint: () => paint(),
       refresh: async () => {
         await loadData();
         paint();
       },
-      goStep: (key) => {
-        const unlocked = allowedKeys();
-        if (!unlocked.includes(key)) return;
-        S.step = key;
-        syncUrl();
-        paint();
-      },
-      runJob: async ({ label, start }) => {
+      goStep,
+      runJob: async ({ label, start, timeout = 360000 }) => {
         if (S.job) return null;
         S.job = { label, elapsed: 0 };
         S.error = null;
@@ -104,9 +192,10 @@ export async function mount(root, ctx) {
           const jobId = res && res.job && res.job.id;
           if (!jobId) throw new Error('没有拿到 AI 任务');
           const job = await pollJob(jobId, {
+            timeout,
             signal: ctx.signal,
             onTick: (elapsed) => {
-              const el = document.getElementById('job-elapsed');
+              const el = root.querySelector('#job-elapsed');
               if (el) el.textContent = Math.round(elapsed / 1000) + 's';
             },
           });
@@ -130,6 +219,16 @@ export async function mount(root, ctx) {
 
   function createStep() {
     const c = stepCtx();
+    if (S.panel) return createTeamPanel(c, { firstVisit: S.panel === 'onboarding' });
+    if (S.data.access.role !== 'owner' && (S.step === 'clarify' || S.step === 'architecture')) {
+      const stage = S.data[S.step];
+      return {
+        html: () => '<section class="focus-readonly"><p>' + (S.step === 'clarify' ? '需求讨论由项目负责人维护' : '接口与技术决策由项目负责人维护') + '</p><pre>' +
+          esc(S.step === 'clarify' ? (stage.summary?.goal || S.data.project.idea) :
+            [...(S.data.framework.interfaces || []).map((item) => (item.method || 'GET') + ' ' + item.path + ' · ' + item.name), ...stage.layers.map((layer) => layer.name + ' · ' + layer.responsibility), ...stage.decisions.map((decision) => decision.question + ' · ' + decision.choice)].join('\n') || '暂无设计内容') + '</pre></section>',
+        bind: () => {},
+      };
+    }
     if (S.step === 'framework') return createFrameworkStep(c);
     if (S.step === 'architecture') return createArchitectureStep(c);
     if (S.step === 'progress') return createProgressStep(c);
@@ -139,7 +238,6 @@ export async function mount(root, ctx) {
   function paint() {
     if (destroyed) return;
     runStepCleanup();
-    paintHeader();
     const jobHTML = S.job
       ? '<div class="job-line" id="job-line"><span class="job-dot" aria-hidden="true"></span>' +
         '<span id="job-label">' + esc(S.job.label) + '</span>' +
@@ -148,13 +246,68 @@ export async function mount(root, ctx) {
     const errorHTML = S.error
       ? '<p class="inline-error page-error" role="alert">' + esc(S.error) + '</p>'
       : '';
-    const localPath = S.data && S.data.project ? S.data.project.localPath : '';
-    const localPathHTML = localPath
-      ? '<div class="project-local-path mono"><span>本地目录：</span><code>' + esc(localPath) + '</code>' +
-          '<button type="button" class="btn btn--text" data-copy-local-path>复制</button></div>'
+    const { project, github } = S.data;
+    const { localPath } = project;
+    const fullName = github?.fullName;
+    const repoLink = fullName
+      ? '<a class="project-repo" href="https://github.com/' + fullName.split('/').map(encodeURIComponent).join('/') +
+        '" target="_blank" rel="noopener">' + esc(fullName) + ' <span aria-hidden="true">↗</span></a>'
       : '';
-    root.innerHTML = '<div class="view project-view">' + jobHTML + errorHTML + localPathHTML +
-      '<section class="step-root" id="step-root"></section></div>';
+    const localPathHTML = localPath && S.data.access.role === 'owner' && !S.panel
+      ? '<span class="project-bar-path mono">本地目录 <code>' + esc(localPath) + '</code>' +
+          '<button type="button" class="btn btn--link" data-copy-local-path>复制</button></span>'
+      : '';
+    root.innerHTML = '<div class="view project-view">' +
+      '<header class="project-heading"><div class="project-heading-info">' +
+        '<h1>' + esc(project.name || '未命名项目') + '</h1>' +
+        '<div class="project-meta">' + (project.archived ? '<span>已归档</span>' : '') + repoLink + localPathHTML + '</div>' +
+      '</div>' + (S.panel ? '' : '<details class="row-menu project-menu"><summary aria-label="项目操作">⋯</summary><div class="row-menu-list">' +
+        '<button type="button" data-team-open>团队与权限</button>' +
+        '<button type="button" data-export-project>导出 Markdown</button>' +
+        (S.data.access.role === 'owner' ? '<button type="button" data-delete-local>删除 Weft 项目</button>' : '') +
+        (S.data.access.role === 'owner' && github?.fullName ? '<button type="button" class="is-danger" data-delete-repository>删除 GitHub 仓库</button>' : '') +
+        (S.data.access.role === 'owner' ? '<button type="button" data-archive-project>' + (project.archived ? '恢复项目' : '归档项目') + '</button>' : '') +
+      '</div></details>') + '</header>' + (S.panel ? '' : '<div class="project-navigation" role="group" aria-label="项目导航">' +
+        '<div class="project-primary-nav"><button type="button" data-overview' + (S.overview && !S.runtime ? ' aria-current="page"' : '') + '>智能体</button>' +
+        '<button type="button" data-web-runtime' + (S.runtime ? ' aria-current="page"' : '') + '>Web 运行</button></div>' +
+        stepNav(S.data, S.step, allowedKeys(), Boolean(S.job), !S.overview && !S.runtime) + '</div>') +
+      jobHTML + errorHTML +
+      (S.runtime && !S.panel ? '<div id="runtime-root">' + runtimeHTML(S.data, S.runtimeState) + '</div>' : S.overview && !S.panel ? '<section id="overview-root">' + overviewHTML(S.data, { ...S.agent, busy: S.agent.busy || Boolean(S.job) }) + '</section>' : '<section class="step-root" id="step-root"></section>') + '</div>';
+    root.querySelector('[data-overview]')?.addEventListener('click', goOverview);
+    root.querySelector('[data-web-runtime]')?.addEventListener('click', goRuntime);
+    root.querySelectorAll('[data-step]').forEach((button) => {
+      button.addEventListener('click', () => goStep(button.dataset.step));
+    });
+    root.querySelector('[data-team-open]')?.addEventListener('click', () => {
+      S.panel = 'team';
+      S.error = null;
+      paint();
+      root.querySelector('[data-team-close]')?.focus();
+    });
+    root.querySelector('[data-delete-local]')?.addEventListener('click', async (event) => {
+      if (!window.confirm('永久删除此 Weft 项目、项目工作区、任务与审核记录？GitHub 仓库会保留。此操作无法撤销。')) return;
+      const confirmation = window.prompt('输入项目名称以确认删除：' + project.name);
+      if (confirmation !== project.name) { showToast('项目名称不匹配，未删除', 'bad'); return; }
+      event.currentTarget.disabled = true;
+      try {
+        await api('/api/v2/project/delete', { method: 'DELETE', body: { id: S.id } });
+        ctx.navigate('#/');
+        showToast('Weft 项目和工作区已删除');
+      } catch (err) { S.error = err.message; paint(); }
+    });
+    root.querySelector('[data-delete-repository]')?.addEventListener('click', async (event) => {
+      const fullName = github.fullName;
+      if (!window.confirm('将从 GitHub 永久删除仓库 ' + fullName + '。这会影响所有协作者，GitHub 仓库无法从 Weft 恢复。')) return;
+      const confirmation = window.prompt('输入仓库全名以确认删除：' + fullName);
+      if (confirmation !== fullName) { showToast('仓库名称不匹配，未删除', 'bad'); return; }
+      event.currentTarget.disabled = true;
+      try {
+        await api('/api/v2/project/github/repository', { method: 'DELETE', body: { project: S.id } });
+        await loadData();
+        paint();
+        showToast('GitHub 仓库已删除，Weft 项目仍保留');
+      } catch (err) { S.error = err.message; paint(); }
+    });
     const copyPathBtn = root.querySelector('[data-copy-local-path]');
     if (copyPathBtn) {
       copyPathBtn.addEventListener('click', async () => {
@@ -166,6 +319,100 @@ export async function mount(root, ctx) {
         }
       });
     }
+    const exportBtn = root.querySelector('[data-export-project]');
+    if (exportBtn) {
+      exportBtn.addEventListener('click', () => {
+        const md = projectMarkdown(S.data);
+        if (!md) return;
+        downloadText(fileName(S.data.project.name || '项目') + '.md', md);
+        showToast('已导出 Markdown');
+      });
+    }
+    const archiveBtn = root.querySelector('[data-archive-project]');
+    if (archiveBtn) {
+      archiveBtn.addEventListener('click', async () => {
+        const archived = !project.archived;
+        if (archived && !window.confirm('归档后可在工作台的「归档」里恢复，归档期间暂停 GitHub 同步。')) return;
+        archiveBtn.disabled = true;
+        try {
+          await api('/api/v2/project/archive', { method: 'POST', body: { id: S.id, archived } });
+          if (destroyed) return;
+          showToast(archived ? '项目已归档' : '项目已恢复');
+          if (archived) ctx.navigate('#/');
+          else { await loadData(); paint(); }
+        } catch (err) {
+          archiveBtn.disabled = false;
+          S.error = err.message;
+          paint();
+        }
+      });
+    }
+    if (S.runtime && !S.panel) {
+      root.querySelector('[data-runtime-branch]')?.addEventListener('change', event => { S.runtimeState.branch = event.target.value; });
+      root.querySelectorAll('[data-runtime-action]').forEach(button => {
+        button.onclick = () => void runtimeAction(button.dataset.runtimeAction);
+      });
+      return;
+    }
+    if (S.overview && !S.panel) {
+      const overviewRoot = root.querySelector('#overview-root');
+      bindOverview(overviewRoot, {
+        onStage: goStep,
+        onTeamReview: () => {
+          S.panel = 'team';
+          paint();
+        },
+        agent: S.agent,
+        onAction: async (mode,entry) => {
+          try {
+            await api('/api/v2/project/agent',{method:'POST',body:{project:id,mode,entry}});
+            if(mode!=='cancel') await loadData();
+          } catch(err) { S.error=err.message; }
+          paint();
+        },
+        onAgentMessage: async (message,mode) => {
+          S.agent.busy=true;
+          S.agent.reply='';
+          paint();
+          try {
+            const result=await stepCtx().runJob({
+              label:'智能体正在分析项目',
+              start:()=>api('/api/v2/project/agent',{method:'POST',body:{project:id,mode,message,focus:S.agent.focus || S.data.project.step}}),
+              timeout:600000,
+            });
+            if(result) {
+              S.agent.draft='';
+              await loadData();
+            }
+          } catch(err) { S.error=err.message; }
+          finally { S.agent.busy=false; paint(); }
+        },
+      });
+      overviewRoot.querySelectorAll('[data-delivery-view]').forEach(button => {
+        button.onclick = () => {
+          if (S.job) return;
+          const view = button.dataset.deliveryView;
+          if (view === 'runtime') return goRuntime();
+          S.progressView = view;
+          goStep('progress');
+        };
+      });
+      overviewRoot.querySelector('[data-generate-scaffold]')?.addEventListener('click', async (event) => {
+        if (event.currentTarget.disabled) return;
+        const proceed = window.confirm('Weft 将依据已确认的功能和接口生成初版 Web 框架，并在 GitHub 创建分支和 PR。继续吗？');
+        if (!proceed) return;
+        const c = stepCtx();
+        const result = await c.runJob({ label: 'AI 正在生成初步框架并创建 PR', start: () =>
+          api('/api/v2/project/scaffold', { method: 'POST', body: { project: id }, timeout: 240000 }) });
+        if (result?.scaffold) {
+          await loadData();
+          S.agent.reply = '初步框架已生成并创建 PR。负责人可先查看文件和检查结果，再决定是否合并。';
+          S.agent.suggestions = ['PR #' + result.scaffold.pr + ' 已创建', result.scaffold.testCommand ? '建议运行 ' + result.scaffold.testCommand : '查看生成文件'];
+          paint();
+        }
+      });
+      return;
+    }
     const stepRoot = root.querySelector('#step-root');
     let step;
     try {
@@ -174,8 +421,24 @@ export async function mount(root, ctx) {
       stepRoot.innerHTML = '<div class="pane"><p class="empty-line">页面渲染失败。</p><p class="inline-error">' + esc(err.message) + '</p></div>';
       return;
     }
-    stepRoot.innerHTML = step.html();
+    const reopen = !S.panel && S.data.access.role === 'owner' && !S.data.project.archived &&
+      ['clarify', 'framework', 'architecture'].includes(S.step) && S.data[S.step]?.status === 'confirmed';
+    stepRoot.innerHTML = (!S.panel ? '<div class="stage-actions"><button type="button" class="btn btn--text" data-stage-agent' +
+      (S.job ? ' disabled' : '') + '>与智能体讨论此阶段</button>' +
+      (reopen ? '<button type="button" class="btn" data-reopen-stage' + (S.job ? ' disabled' : '') + '>重新编辑</button>' : '') + '</div>' : '') + step.html();
+    stepRoot.querySelector('[data-stage-agent]')?.addEventListener('click', goOverview);
+    stepRoot.querySelector('[data-reopen-stage]')?.addEventListener('click', async event => {
+      if (!window.confirm('重新开启后，本阶段及已确认的下游设计将待重新确认，已有任务和 PR 会保留。继续吗？')) return;
+      event.currentTarget.disabled = true;
+      try {
+        S.data = await api('/api/v2/project/reopen-stage', { method: 'POST', body: { project: id, stage: S.step } });
+        S.error = null;
+      } catch (error) { S.error = error.message; }
+      paint();
+    });
     step.bind(stepRoot);
+    const bars = stepRoot.querySelectorAll('.pane-actions, .pane-footer');
+    if (bars.length) bars[bars.length - 1].classList.add('is-sticky');
   }
 
   async function loadData() {
@@ -186,21 +449,32 @@ export async function mount(root, ctx) {
     if (!data || !data.project) throw new Error('项目不存在');
     S.data = data;
     S.settings = settingsRes || null;
-    const requested = ctx.params && ctx.params.get('step');
+    const requested = S.step || ctx.params?.get('step');
+    if (!S.dataLoaded) S.overview = !ctx.params?.has('step') || ctx.params?.get('view') === 'overview';
     const wanted = requested ? normalizeStep(requested) : normalizeStep(data.project.step);
     const unlocked = allowedKeys();
     S.step = unlocked.includes(wanted) ? wanted : normalizeStep(data.project.step);
     if (!unlocked.includes(S.step)) S.step = 'clarify';
+    S.dataLoaded = true;
   }
 
-  ctx.setTitle('');
   await loadData();
   if (destroyed) return;
   ctx.setTitle(S.data.project.name || '项目');
+  ctx.setHeader('<div class="header-inner header-inner--project">' +
+    '<a class="back-link" href="#/">← 工作台</a><span class="header-spacer"></span>' +
+    (ctx.auth.user ? '<span class="header-user">@' + esc(ctx.auth.user.login) + '</span><button class="header-link" type="button" data-logout>退出</button>' : '') +
+    '<button class="theme-toggle" data-theme-toggle aria-label="切换深色模式" title="切换深色模式"></button></div>');
+  if (!S.data.project.archived) {
+    try {
+      localStorage.setItem('weft:last-project', id);
+    } catch { /* storage unavailable */ }
+  }
   syncUrl();
   try {
     const notice = sessionStorage.getItem('loom:notice');
     if (notice) { sessionStorage.removeItem('loom:notice'); showToast(notice, 'bad'); }
   } catch { /* ignore */ }
   paint();
+  if (S.runtime && S.data.workspace?.enabled) void runtimeAction('refresh');
 }

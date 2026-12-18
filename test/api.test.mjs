@@ -1,5 +1,6 @@
 // HTTP 层契约测试：报告、图谱、追溯、门禁与错误约定。
 // 测试用随机端口 + 真实快照，不依赖外部网络。
+import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

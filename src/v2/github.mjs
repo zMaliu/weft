@@ -1,7 +1,7 @@
 // GitHub 授权与仓库活动：token 只存在本机 data/v2/settings.json（0600）或环境变量。
 // 用 GITHUB_API_BASE 可把请求指向测试桩。
 
-import { readFile, writeFile, mkdir, chmod } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, chmod, rename, unlink } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,7 @@ export const GITHUB_API_BASE = (process.env.GITHUB_API_BASE || 'https://api.gith
 
 const nowIso = () => new Date().toISOString();
 const str = (x) => (typeof x === 'string' ? x.trim() : '');
+let settingsWriteQueue = Promise.resolve();
 
 export function githubError(status, message, detail) {
   const err = new Error(message);
@@ -30,24 +31,44 @@ async function readSettingsRaw() {
   }
 }
 
-async function writeSettingsRaw(settings) {
+async function writeSettingsDirect(settings) {
   await mkdir(dirname(SETTINGS_PATH), { recursive: true });
-  await writeFile(SETTINGS_PATH, JSON.stringify(settings, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  await chmod(SETTINGS_PATH, 0o600).catch(() => {});
+  const temp = SETTINGS_PATH + '.tmp-' + process.pid + '-' + randomBytes(6).toString('hex');
+  try {
+    await writeFile(temp, JSON.stringify(settings, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    await chmod(temp, 0o600).catch(() => {});
+    await rename(temp, SETTINGS_PATH);
+    await chmod(SETTINGS_PATH, 0o600).catch(() => {});
+  } catch (error) {
+    await unlink(temp).catch(() => {});
+    throw error;
+  }
+}
+
+async function updateSettingsRaw(update) {
+  const previous = settingsWriteQueue;
+  const pending = previous.catch(() => {}).then(async () => {
+    const settings = await readSettingsRaw();
+    const result = await update(settings);
+    await writeSettingsDirect(settings);
+    return result;
+  });
+  settingsWriteQueue = pending;
+  return pending;
 }
 
 export function publicBaseUrl() {
-  return (process.env.LOOM_PUBLIC_URL || 'http://127.0.0.1:3410').replace(/\/+$/, '');
+  return (process.env.LOOM_PUBLIC_URL || 'https://loom.mlserver.us.ci').replace(/\/+$/, '');
 }
 
 export async function webhookSecret() {
-  const settings = await readSettingsRaw();
-  if (settings.github && settings.github.webhookSecret) return settings.github.webhookSecret;
-  const secret = randomBytes(24).toString('hex');
-  settings.github = settings.github || {};
-  settings.github.webhookSecret = secret;
-  await writeSettingsRaw(settings);
-  return secret;
+  return updateSettingsRaw((settings) => {
+    if (settings.github?.webhookSecret) return settings.github.webhookSecret;
+    const secret = randomBytes(24).toString('hex');
+    settings.github = settings.github || {};
+    settings.github.webhookSecret = secret;
+    return secret;
+  });
 }
 
 export async function githubToken() {
@@ -71,17 +92,30 @@ export async function saveGithubToken(token) {
   const value = str(token);
   if (!value) throw githubError(400, '请填写 GitHub token');
   const viewer = await verifyToken(value);
-  const settings = await readSettingsRaw();
-  settings.github = { token: value, login: viewer.login, defaultOwner: viewer.login, updatedAt: nowIso() };
-  await writeSettingsRaw(settings);
+  await updateSettingsRaw((settings) => {
+    settings.github = { ...(settings.github || {}), token: value, login: viewer.login, defaultOwner: viewer.login, updatedAt: nowIso() };
+  });
   return { connected: true, login: viewer.login, defaultOwner: viewer.login };
 }
 
 export async function clearGithubToken() {
-  const settings = await readSettingsRaw();
-  if (settings.github) delete settings.github;
-  await writeSettingsRaw(settings);
+  await updateSettingsRaw((settings) => {
+    if (settings.github) {
+      delete settings.github.token;
+      delete settings.github.login;
+      delete settings.github.defaultOwner;
+      delete settings.github.updatedAt;
+      if (!settings.github.webhookSecret) delete settings.github;
+    }
+  });
   return { connected: false };
+}
+
+export async function deleteRepo(fullName) {
+  const token = await githubToken();
+  if (!token) throw githubError(400, '还没有连接 GitHub');
+  await ghFetch('/repos/' + fullName, { token, method: 'DELETE' });
+  return { deleted: true, fullName };
 }
 
 async function ghFetch(path, { token, method = 'GET', body } = {}) {
@@ -217,9 +251,24 @@ export async function getPullRequest(fullName, number) {
     user: String((pr.user && pr.user.login) || ''),
     base: String((pr.base && pr.base.ref) || ''),
     head: String((pr.head && pr.head.ref) || ''),
+    headSha: String(pr.head?.sha || ''),
+    baseSha: String(pr.base?.sha || ''),
+    changedFiles: Number(pr.changed_files) || 0,
     mergeable: pr.mergeable,
     merged: Boolean(pr.merged),
+    mergeCommit: String(pr.merge_commit_sha || ''),
   };
+}
+
+export async function getPullRequestFiles(fullName, number, { page = 1, perPage = 30 } = {}) {
+  const files = await ghFetch('/repos/' + fullName + '/pulls/' + number + '/files?per_page=' + perPage + '&page=' + page);
+  if (!Array.isArray(files)) throw githubError(502, 'GitHub 未返回 PR 文件');
+  return files.map((file) => ({
+    filename: str(file.filename), status: str(file.status),
+    additions: Number(file.additions) || 0, deletions: Number(file.deletions) || 0,
+    patch: String(file.patch || '').slice(0, 50000),
+    truncated: String(file.patch || '').length > 50000,
+  }));
 }
 
 export async function createPullRequest(fullName, { title, body = '', head, base }) {
@@ -233,13 +282,13 @@ export async function createPullRequest(fullName, { title, body = '', head, base
   return { number: pr.number, url: pr.html_url || '', state: pr.state || 'open' };
 }
 
-export async function mergePullRequest(fullName, number, method = 'squash') {
+export async function mergePullRequest(fullName, number, method = 'squash', headSha) {
   const token = await githubToken();
   if (!token) throw githubError(400, '还没有连接 GitHub');
   const result = await ghFetch('/repos/' + fullName + '/pulls/' + number + '/merge', {
     token,
     method: 'PUT',
-    body: { merge_method: ['merge', 'squash', 'rebase'].includes(method) ? method : 'squash' },
+    body: { merge_method: ['merge', 'squash', 'rebase'].includes(method) ? method : 'squash', sha: headSha },
   });
   return { merged: Boolean(result.merged), sha: result.sha || '', message: result.message || '' };
 }
@@ -270,6 +319,7 @@ export async function compareBranches(fullName, base, head) {
     status: data.status || '',
     aheadBy: Number(data.ahead_by) || 0,
     behindBy: Number(data.behind_by) || 0,
+    totalFiles: Array.isArray(data.files) ? data.files.length : 0,
     commits: (Array.isArray(data.commits) ? data.commits : []).slice(-20).map((c) => ({
       sha: String(c.sha || '').slice(0, 7),
       message: String((c.commit && c.commit.message) || '').split('\n')[0],
@@ -385,12 +435,34 @@ export async function listUserRepos() {
 export async function getRepoExtras(fullName) {
   const token = await githubToken();
   if (!token) throw githubError(400, '还没有连接 GitHub');
-  const [languages, contents] = await Promise.all([
+  const [languages, contents, collaborators] = await Promise.all([
     ghFetch('/repos/' + fullName + '/languages', { token }).catch(() => ({})),
     ghFetch('/repos/' + fullName + '/contents/', { token }).catch(() => []),
+    listRepoCollaborators(fullName, token).catch(() => null),
   ]);
   const dirs = Array.isArray(contents) ? contents.filter((x) => x.type === 'dir').map((x) => x.path) : [];
-  return { languages: languages && typeof languages === 'object' ? languages : {}, folders: dirs.slice(0, 12) };
+  return {
+    languages: languages && typeof languages === 'object' ? languages : {},
+    folders: dirs.slice(0, 12),
+    collaborators,
+  };
+}
+
+export async function listRepoCollaborators(fullName, tokenOverride) {
+  const token = tokenOverride || await githubToken();
+  if (!token) throw githubError(400, '还没有连接 GitHub');
+  const collaborators = [];
+  for (let page = 1; ; page += 1) {
+    const rows = await ghFetch('/repos/' + fullName + '/collaborators?per_page=100&affiliation=all&page=' + page, { token });
+    if (!Array.isArray(rows)) throw githubError(502, 'GitHub 未返回协作者名单');
+    collaborators.push(...rows);
+    if (rows.length < 100) break;
+  }
+  return collaborators.map((member) => ({
+    githubId: Number(member.id) || 0,
+    login: str(member.login),
+    name: str(member.name) || str(member.login),
+  })).filter((member) => member.login);
 }
 
 export function repoNameFrom(name, fallback = 'weft-project') {
@@ -465,6 +537,7 @@ async function fetchPulls(fullName) {
     url: p.html_url || '',
     user: String((p.user && p.user.login) || ''),
     head: String((p.head && p.head.ref) || ''),
+    headSha: String(p.head?.sha || ''),
     base: String((p.base && p.base.ref) || ''),
   }));
 }

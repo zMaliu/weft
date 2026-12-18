@@ -1,0 +1,260 @@
+// Run project previews from a disposable copy inside a resource-limited Docker container.
+import { execFile as execFileCallback } from 'node:child_process';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
+import { cp, lstat, mkdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createWorkspaceBranchSnapshot, workspaceDirectory } from './workspace.mjs';
+import { githubError } from './github.mjs';
+
+const execFile = promisify(execFileCallback);
+const previews = new Map();
+const SAFE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const IMAGE = process.env.LOOM_PREVIEW_IMAGE || 'node:22-alpine';
+const IGNORED = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.nuxt', 'vendor', '.weft-preview']);
+const TOKEN_TTL_MS = Math.min(12 * 60 * 60 * 1000, Math.max(60_000, Number(process.env.LOOM_PREVIEW_TOKEN_TTL_MS) || 12 * 60 * 60 * 1000));
+export const PREVIEW_TIMEOUT_MS = Math.max(120_000, Number(process.env.LOOM_PREVIEW_TIMEOUT_MS) || 120_000);
+const FRAME_ORIGIN = (() => { try { return new URL(process.env.LOOM_PUBLIC_URL || 'http://127.0.0.1:3410').origin; } catch { return "'self'"; } })();
+
+function containerName(id) {
+  if (!SAFE_ID.test(String(id || ''))) throw githubError(400, '项目 ID 无效');
+  return 'weft-preview-' + id.toLowerCase();
+}
+
+function networkName(id) {
+  containerName(id);
+  return 'weft-preview-net-' + id.toLowerCase();
+}
+
+async function docker(args, options = {}) {
+  try {
+    const executable = String(process.env.LOOM_DOCKER_BIN || 'docker').trim() || 'docker';
+    const result = await execFile(executable, args, {
+      timeout: options.timeout || 30000,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+    });
+    return String(result.stdout || '').trim();
+  } catch (error) {
+    const detail = String(error.stderr || error.message || 'Docker 预览操作失败').trim();
+    throw githubError(503, '隔离预览失败：' + detail.slice(0, 600));
+  }
+}
+
+async function snapshotWorkspace(id, sourcePath = workspaceDirectory(id)) {
+  const source = await realpath(sourcePath).catch(() => '');
+  if (!source) throw githubError(404, '请先启用项目工作区');
+  const destination = join(tmpdir(), 'weft-preview-' + id.toLowerCase());
+  await rm(destination, { recursive: true, force: true });
+  await mkdir(destination, { recursive: true, mode: 0o777 });
+  let bytes = 0;
+  let files = 0;
+  await cp(source, destination, {
+    recursive: true,
+    dereference: false,
+    filter: async (path) => {
+      if (path === source) return true;
+      const relative = path.slice(source.length + 1);
+      if (relative.split(/[\\/]/).some((part) => IGNORED.has(part) || part.startsWith('.weft-')) || isSensitivePath(relative)) return false;
+      const info = await lstat(path).catch(() => null);
+      if (!info || info.isSymbolicLink()) return false;
+      if (info.isDirectory()) return true;
+      if (!info.isFile()) return false;
+      files += 1;
+      bytes += info.size;
+      if (files > 12000 || bytes > 200 * 1024 * 1024) throw githubError(413, '项目文件过多，无法创建预览副本');
+      return true;
+    },
+  }).catch(async (error) => {
+    await rm(destination, { recursive: true, force: true });
+    throw error;
+  });
+  await execFile('chmod', ['-R', 'a+rwX', destination], { timeout: 15000 }).catch(async () => {
+    await rm(destination, { recursive: true, force: true });
+    throw githubError(503, '无法准备隔离预览目录');
+  });
+  const packageJson = await readFile(join(destination, 'package.json'), 'utf8').catch(() => '');
+  if (!packageJson) {
+    await rm(destination, { recursive: true, force: true });
+    throw githubError(422, '当前预览支持包含 package.json 的 Node.js 项目');
+  }
+  let pkg;
+  try { pkg = JSON.parse(packageJson); } catch {
+    await rm(destination, { recursive: true, force: true });
+    throw githubError(422, 'package.json 格式无效');
+  }
+  const scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
+  const script = typeof scripts.dev === 'string' ? 'dev' : typeof scripts.start === 'string' ? 'start' : '';
+  if (!script) {
+    await rm(destination, { recursive: true, force: true });
+    throw githubError(422, 'package.json 需要配置 dev 或 start 脚本');
+  }
+  const dependencies = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+  const framework = dependencies.vite || /\bvite\b/.test(String(scripts[script])) ? 'vite'
+    : dependencies.next || /\bnext\b/.test(String(scripts[script])) ? 'next' : 'generic';
+  return { destination, script, framework };
+}
+
+export async function startWorkspacePreview(id, branch = '') {
+  const name = containerName(id);
+  const network = networkName(id);
+  if (previews.has(name)) return getWorkspacePreview(id);
+  let branchSnapshot = null;
+  if (branch) branchSnapshot = await createWorkspaceBranchSnapshot(id, branch);
+  let snapshot;
+  try {
+    snapshot = await snapshotWorkspace(id, branchSnapshot?.path || workspaceDirectory(id));
+  } finally {
+    await branchSnapshot?.cleanup();
+  }
+  const { destination, script, framework } = snapshot;
+  const token = randomBytes(32).toString('base64url');
+  const previewBase = '/p/' + encodeURIComponent(id.toLowerCase()) + '/' + token + '/';
+  try {
+    await docker(['rm', '--force', name]).catch(() => {});
+    await docker(['network', 'rm', network]).catch(() => {});
+    await docker(['run', '--rm', '--memory', '512m', '--cpus', '1', '--pids-limit', '128',
+      '--security-opt', 'no-new-privileges', '--cap-drop', 'ALL', '--user', 'node',
+      '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
+      '--mount', 'type=bind,src=' + destination + ',dst=/workspace', '--workdir', '/workspace',
+      '--add-host', 'host.docker.internal:127.0.0.1', IMAGE, 'npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund'], { timeout: 180000 });
+    await docker(['network', 'rm', network]).catch(() => {});
+    await docker(['network', 'create', '--internal', network]);
+    const previewArgs = framework === 'vite' ? ' --host 0.0.0.0 --port 3000 --base ' + previewBase
+      : framework === 'next' ? ' --hostname 0.0.0.0 --port 3000' : ' --host 0.0.0.0 --port 3000';
+    await docker(['run', '--detach', '--rm', '--name', name,
+      '--network', network,
+      '--publish', '127.0.0.1::3000',
+      '--memory', '512m', '--cpus', '1', '--pids-limit', '128',
+      '--security-opt', 'no-new-privileges', '--cap-drop', 'ALL', '--user', 'node',
+      '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
+      '--workdir', '/workspace', '--env', 'PORT=3000', '--env', 'HOST=0.0.0.0', '--env', 'HOSTNAME=0.0.0.0',
+      '--mount', 'type=bind,src=' + destination + ',dst=/workspace',
+      IMAGE, 'sh', '-lc', 'exec npm run ' + script + ' --' + previewArgs], { timeout: 120000 });
+    const published = await docker(['port', name, '3000/tcp']);
+    const port = Number((published.match(/:(\d+)\s*$/m) || [])[1]);
+    if (!Number.isInteger(port)) throw githubError(503, 'Docker 未分配预览端口');
+    const preview = { id, name, port, destination, script, previewBase, token, branch: branch || '', startedAt: new Date().toISOString(), expiresAt: Date.now() + TOKEN_TTL_MS };
+    previews.set(name, preview);
+    const deadline = Date.now() + 60000;
+    let lastError;
+    while (Date.now() < deadline) {
+      const running = await docker(['inspect', '--format', '{{.State.Running}}', name]).catch(() => 'false');
+      if (running !== 'true') break;
+      try {
+        const response = await fetch('http://127.0.0.1:' + port + previewBase, { signal: AbortSignal.timeout(1500) });
+        if (response.status < 400) return getWorkspacePreview(id);
+      } catch (error) { lastError = error; }
+      await new Promise((resolveWait) => setTimeout(resolveWait, 800));
+    }
+    const logs = await docker(['logs', '--tail', '40', name]).catch(() => '');
+    await stopWorkspacePreview(id);
+    throw githubError(503, '预览服务未能启动' + (logs ? '：' + logs.slice(-1800) : lastError ? '：' + lastError.message : ''));
+  } catch (error) {
+    previews.delete(name);
+    await docker(['rm', '--force', name]).catch(() => {});
+    await docker(['network', 'rm', network]).catch(() => {});
+    await rm(destination, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+export async function getWorkspacePreview(id) {
+  const name = containerName(id);
+  const preview = previews.get(name);
+  if (!preview) return { running: false, url: '' };
+  if (preview.expiresAt <= Date.now()) {
+    await stopWorkspacePreview(id);
+    return { running: false, url: '' };
+  }
+  const running = await docker(['inspect', '--format', '{{.State.Running}}', name]).then((value) => value === 'true').catch(() => false);
+  if (!running) {
+    previews.delete(name);
+    await docker(['network', 'rm', networkName(id)]).catch(() => {});
+    await rm(preview.destination, { recursive: true, force: true }).catch(() => {});
+    return { running: false, url: '' };
+  }
+  return { running: true, url: preview.previewBase, script: preview.script, branch: preview.branch, startedAt: preview.startedAt };
+}
+
+export async function stopWorkspacePreview(id) {
+  const name = containerName(id);
+  const network = networkName(id);
+  const preview = previews.get(name);
+  previews.delete(name);
+  await docker(['rm', '--force', name]).catch(() => {});
+  await docker(['network', 'rm', network]).catch(() => {});
+  if (preview) await rm(preview.destination, { recursive: true, force: true }).catch(() => {});
+  await rm(join(tmpdir(), 'weft-preview-' + String(id).toLowerCase()), { recursive: true, force: true }).catch(() => {});
+  return { running: false, url: '' };
+}
+
+export async function proxyWorkspacePreview(id, token, request, response, pathAndQuery = '/') {
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method)) throw githubError(405, '预览只允许读取请求');
+  const name = containerName(id);
+  const preview = previews.get(name);
+  if (!preview) throw githubError(404, '预览当前未运行');
+  if (preview.expiresAt <= Date.now()) {
+    await stopWorkspacePreview(id);
+    throw githubError(404, '预览链接已过期');
+  }
+  const received = Buffer.from(String(token || ''));
+  const expected = Buffer.from(preview.token);
+  if (received.length !== expected.length || !timingSafeEqual(received, expected)) throw githubError(403, '预览链接已失效');
+  const running = await docker(['inspect', '--format', '{{.State.Running}}', name]).then((value) => value === 'true').catch(() => false);
+  if (!running) throw githubError(503, '预览容器已停止，请重新启动预览');
+  if (request.method === 'OPTIONS') {
+    response.writeHead(204, { 'Allow': 'GET, HEAD, OPTIONS', 'Cache-Control': 'no-store', 'Content-Security-Policy': 'frame-ancestors ' + FRAME_ORIGIN });
+    return response.end();
+  }
+  const headers = previewRequestHeaders(request.headers);
+  const upstream = await fetch('http://127.0.0.1:' + preview.port + pathAndQuery, {
+    method: request.method,
+    headers,
+    redirect: 'manual',
+    signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
+  });
+  const outputHeaders = previewResponseHeaders(upstream.headers);
+  if (outputHeaders['content-security-policy']) {
+    outputHeaders['content-security-policy'] = outputHeaders['content-security-policy'].replace(/frame-ancestors\s+[^;]+;?/ig, '');
+  }
+  outputHeaders['Content-Security-Policy'] = [outputHeaders['content-security-policy'], 'frame-ancestors ' + FRAME_ORIGIN].filter(Boolean).join('; ');
+  outputHeaders['Allow'] = 'GET, HEAD, OPTIONS';
+  outputHeaders['Referrer-Policy'] = 'no-referrer';
+  outputHeaders['Cache-Control'] = 'no-store';
+  response.writeHead(upstream.status, outputHeaders);
+  if (!upstream.body || request.method === 'HEAD') return response.end();
+  for await (const chunk of upstream.body) {
+    if (!response.write(chunk)) await new Promise((resolveDrain) => response.once('drain', resolveDrain));
+  }
+  response.end();
+}
+
+function isSensitivePath(relative) {
+  return String(relative || '').split(/[\\/]/).some((name) =>
+    name.toLowerCase().startsWith('.env') || /^secrets?\./i.test(name) || /(?:credential|secret|private.?key)/i.test(name) ||
+    /\.(?:pem|key|p12|pfx)$/i.test(name));
+}
+
+export function previewRequestHeaders(source) {
+  const allowed = new Set(['accept', 'accept-language', 'if-none-match', 'if-modified-since', 'range', 'user-agent']);
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(source || {})) {
+    const lower = key.toLowerCase();
+    if (!allowed.has(lower) || value === undefined) continue;
+    headers.set(lower, Array.isArray(value) ? value.join(', ') : String(value));
+  }
+  return headers;
+}
+
+export function previewResponseHeaders(source) {
+  const removed = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length', 'set-cookie', 'set-cookie2', 'strict-transport-security', 'x-frame-options', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'upgrade']);
+  const output = {};
+  source.forEach((value, key) => { if (!removed.has(key.toLowerCase())) output[key] = value; });
+  return output;
+}
+
+export function isSensitivePreviewPath(relative) {
+  return isSensitivePath(relative);
+}

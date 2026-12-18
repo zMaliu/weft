@@ -2,7 +2,7 @@
 // 只保留一份当前数据 + 一份草稿状态；AI 只写草稿，人确认后才进入下一步。
 // 存储：data/v2/projects/<id>.json。
 
-import { readFile, writeFile, readdir, mkdir, unlink } from 'node:fs/promises';
+import { readFile, writeFile, readdir, mkdir, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
@@ -63,6 +63,7 @@ export function emptyProjectDoc({ idea, name }) {
       status: 'empty',
     },
     github: null,
+    workspace: { enabled: false, status: 'not_initialized', branch: '', dirty: false, ahead: 0, behind: 0, syncedAt: null, message: '' },
     progress: {
       decisions: [],
       advice: null,
@@ -74,8 +75,14 @@ function normalizeDoc(raw) {
   if (!raw || typeof raw !== 'object' || !raw.project || !raw.project.id) {
     throw v2Error(422, '项目数据不完整');
   }
+  const known = new Set([
+    'schemaVersion', 'project', 'clarify', 'framework', 'architecture', 'github', 'workspace',
+    'techConstraints', 'team', 'scenarios', 'scenarioDraft', 'taskPlanDraft', 'scaffold', 'reviews', 'progress',
+  ]);
+  const extensions = Object.fromEntries(Object.entries(raw).filter(([key]) => !known.has(key)));
   const doc = {
-    schemaVersion: 1,
+    ...extensions,
+    schemaVersion: raw.schemaVersion === 2 ? 2 : 1,
     project: {
       id: raw.project.id,
       name: str(raw.project.name) || '未命名项目',
@@ -84,6 +91,8 @@ function normalizeDoc(raw) {
       updatedAt: raw.project.updatedAt || nowIso(),
       step: STEPS.includes(raw.project.step) ? raw.project.step : 'clarify',
       localPath: str(raw.project.localPath),
+      archived: Boolean(raw.project.archived),
+      archivedAt: str(raw.project.archivedAt) || null,
       origin: raw.project.origin && typeof raw.project.origin === 'object'
         ? {
             kind: ['idea', 'github'].includes(raw.project.origin.kind) ? raw.project.origin.kind : 'direct',
@@ -108,17 +117,25 @@ function normalizeDoc(raw) {
     framework: normalizeFramework(raw.framework || {}),
     architecture: normalizeArchitecture(raw.architecture || {}),
     github: normalizeGithub(raw.github),
+    workspace: normalizeWorkspace(raw.workspace),
     techConstraints: str(raw.techConstraints),
     team: {
       members: arr(raw.team && raw.team.members).map((m) => ({
+        githubId: Number(m.githubId) || 0,
+        login: str(m.login || m.githubLogin),
         name: str(m.name),
         role: str(m.role),
         modules: arr(m.modules).map(str).filter(Boolean),
+        editModules: arr(m.editModules).map(str).filter(Boolean),
+        editTasks: arr(m.editTasks).map(str).filter(Boolean),
+        teamReviewedAt: m.teamReviewedAt || null,
       })).filter((m) => m.name),
       description: str(raw.team && raw.team.description),
       reviewer: str(raw.team && raw.team.reviewer),
       owner: str(raw.team && raw.team.owner),
+      ownerLogin: str(raw.team && raw.team.ownerLogin),
       updatedAt: (raw.team && raw.team.updatedAt) || null,
+      githubSyncedAt: (raw.team && raw.team.githubSyncedAt) || null,
     },
     scenarios: arr(raw.scenarios).map((s, i) => ({
       id: str(s.id) || 'SC' + (i + 1),
@@ -168,6 +185,7 @@ function normalizeDoc(raw) {
       findings: arr(r.findings),
       stats: r.stats || null,
       commit: str(r.commit) || null,
+      baseCommit: str(r.baseCommit) || null,
       pr: Number(r.pr) || 0,
       prUrl: str(r.prUrl),
       status: ['ai_review', 'human_review', 'approved', 'merged'].includes(r.status) ? r.status : 'ai_review',
@@ -213,6 +231,10 @@ function normalizeFramework(raw) {
     path: str(it.path).startsWith('/') ? str(it.path) : '/' + str(it.path),
     request: str(it.request),
     response: str(it.response),
+    version: str(it.version) || '1.0.0',
+    auth: str(it.auth),
+    errors: arr(it.errors).map(str).filter(Boolean),
+    idempotent: Boolean(it.idempotent),
   }));
   const taskStates = ['todo', 'doing', 'blocked', 'done'];
   const tasks = arr(raw.tasks).map((t, i) => ({
@@ -226,6 +248,18 @@ function normalizeFramework(raw) {
     issue: Number(t.issue) || 0,
     assignee: str(t.assignee),
     branch: str(t.branch),
+    aiRun: t.aiRun && typeof t.aiRun === 'object' ? {
+      at: t.aiRun.at || null,
+      status: ['pr_open', 'approved', 'merged', 'closed'].includes(str(t.aiRun.status)) ? str(t.aiRun.status) : 'pr_open',
+      branch: str(t.aiRun.branch),
+      base: str(t.aiRun.base),
+      pr: Number(t.aiRun.pr) || 0,
+      prUrl: str(t.aiRun.prUrl),
+      commit: str(t.aiRun.commit).slice(0, 12),
+      summary: str(t.aiRun.summary).slice(0, 1000),
+      notes: str(t.aiRun.notes).slice(0, 1800),
+      testCommand: str(t.aiRun.testCommand).slice(0, 300),
+    } : null,
   }));
   return {
     modules,
@@ -303,19 +337,49 @@ function normalizeGithub(raw) {
       url: str(p.url),
       user: str(p.user),
       head: str(p.head),
+      headSha: str(p.headSha),
       base: str(p.base),
     })),
   };
 }
 
-export function projectPayload(doc) {
+function normalizeWorkspace(raw) {
+  const workspace = raw && typeof raw === 'object' ? raw : {};
+  const statuses = ['not_initialized', 'synced', 'local_changes', 'diverged', 'ahead', 'behind', 'error'];
+  return {
+    enabled: Boolean(workspace.enabled),
+    status: statuses.includes(workspace.status) ? workspace.status : 'not_initialized',
+    branch: str(workspace.branch),
+    dirty: Boolean(workspace.dirty),
+    ahead: Math.max(0, Number(workspace.ahead) || 0),
+    behind: Math.max(0, Number(workspace.behind) || 0),
+    localSha: str(workspace.localSha).slice(0, 40),
+    remoteSha: str(workspace.remoteSha).slice(0, 40),
+    syncedAt: workspace.syncedAt || null,
+    message: str(workspace.message).slice(0, 500),
+  };
+}
+
+function projectStats(doc) {
   const tasks = doc.framework.tasks || [];
   return {
+    modules: doc.framework.modules.length,
+    tasks: tasks.length,
+    doing: tasks.filter((task) => task.status === 'doing').length,
+    blocked: tasks.filter((task) => task.status === 'blocked').length,
+    done: tasks.filter((task) => task.status === 'done').length,
+  };
+}
+
+export function projectPayload(doc) {
+  return {
+    dialogue: clone(doc.dialogue || []),
     project: clone(doc.project),
     clarify: clone(doc.clarify),
     framework: clone(doc.framework),
     architecture: clone(doc.architecture),
     github: clone(doc.github),
+    workspace: clone(doc.workspace),
     techConstraints: doc.techConstraints,
     team: clone(doc.team),
     scenarios: clone(doc.scenarios),
@@ -328,13 +392,7 @@ export function projectPayload(doc) {
     })(),
     reviews: clone(doc.reviews),
     progress: clone(doc.progress),
-    stats: {
-      modules: doc.framework.modules.length,
-      tasks: tasks.length,
-      doing: tasks.filter((t) => t.status === 'doing').length,
-      blocked: tasks.filter((t) => t.status === 'blocked').length,
-      done: tasks.filter((t) => t.status === 'done').length,
-    },
+    stats: projectStats(doc),
   };
 }
 
@@ -352,16 +410,60 @@ export async function readProject(id) {
   }
 }
 
-export async function saveProject(doc) {
+const projectWrites = new Map();
+
+async function withProjectWrite(id, write) {
+  const previous = projectWrites.get(id);
+  const pending = previous ? previous.catch(() => {}).then(write) : Promise.resolve().then(write);
+  projectWrites.set(id, pending);
+  try {
+    return await pending;
+  } finally {
+    if (projectWrites.get(id) === pending) projectWrites.delete(id);
+  }
+}
+
+async function writeProject(doc) {
   await mkdir(V2_DIR, { recursive: true });
   const next = normalizeDoc(doc);
   next.project.updatedAt = nowIso();
   const path = pathFor(next.project.id);
-  const tmp = path + '.tmp-' + process.pid;
-  await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
-  const { rename } = await import('node:fs/promises');
-  await rename(tmp, path);
+  const tmp = path + '.tmp-' + process.pid + '-' + randomBytes(6).toString('hex');
+  try {
+    await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
+    await rename(tmp, path);
+  } catch (error) {
+    await unlink(tmp).catch(() => {});
+    throw error;
+  }
   return next;
+}
+
+export function saveProject(doc) {
+  return withProjectWrite(doc?.project?.id, async () => {
+    if (!doc?.project?.id) return writeProject(doc);
+    const latest = await readProject(doc.project.id);
+    if (latest) {
+      const baseUpdatedAt = doc.baseUpdatedAt;
+      if (baseUpdatedAt && latest.project.updatedAt && baseUpdatedAt !== latest.project.updatedAt) {
+        throw v2Error(409, '项目内容已被其他操作更新，请刷新后重试', { code: 'PROJECT_WRITE_CONFLICT', expected: baseUpdatedAt, actual: latest.project.updatedAt });
+      }
+      // 团队身份和授权只走 updateProject，旧快照保存不能覆盖它们。
+      doc.team = latest.team;
+      if (latest.dialogue) doc.dialogue = latest.dialogue;
+      retainModuleGrants({ framework: latest.framework, team: doc.team }, doc.framework.modules);
+    }
+    return writeProject(doc);
+  });
+}
+
+export function updateProject(id, update) {
+  return withProjectWrite(id, async () => {
+    const doc = await readProject(id);
+    if (!doc) throw v2Error(404, '项目不存在：' + id);
+    if (update(doc) === false) return doc;
+    return writeProject(doc);
+  });
 }
 
 export async function deleteProject(id) {
@@ -372,6 +474,23 @@ export async function deleteProject(id) {
     if (err.code === 'ENOENT') return false;
     throw err;
   }
+}
+
+export async function archiveProject(id, archived = true) {
+  return updateProject(id, (doc) => {
+    if (doc.project.archived === Boolean(archived)) return false;
+    doc.project.archived = Boolean(archived);
+    doc.project.archivedAt = archived ? nowIso() : null;
+  });
+}
+
+export async function archiveIdea(id, archived = true) {
+  const doc = await readIdea(id);
+  if (!doc) throw v2Error(404, '想法不存在：' + id);
+  doc.archived = Boolean(archived);
+  doc.archivedAt = archived ? nowIso() : null;
+  doc.updatedAt = nowIso();
+  return saveIdea(doc);
 }
 
 export async function listGithubProjectDocs() {
@@ -425,6 +544,23 @@ export async function createProjectFromGithub(meta) {
     origin: { kind: 'github', repo: fullName },
     step: 'progress',
   });
+  const collaborators = arr(meta.collaborators).map((member) => ({
+    githubId: Number(member.githubId) || 0,
+    login: str(member.login),
+    name: str(member.name) || str(member.login),
+    role: '',
+    modules: [],
+    editModules: [],
+    editTasks: [],
+  })).filter((member) => member.login);
+  const teamOwner = owner;
+  if (!collaborators.some((member) => member.login.toLowerCase() === teamOwner.toLowerCase())) {
+    collaborators.unshift({ githubId: 0, login: teamOwner, name: teamOwner, role: '', modules: [], editModules: [], editTasks: [] });
+  }
+  doc.team = {
+    members: collaborators, description: '', reviewer: '', owner: teamOwner, ownerLogin: teamOwner,
+    updatedAt: nowIso(), githubSyncedAt: Array.isArray(meta.collaborators) ? nowIso() : null,
+  };
   doc.clarify.summary = { users: '', goal: description, inScope: [], outOfScope: [], constraints: [], success: [] };
   doc.clarify.status = 'confirmed';
   const languages = meta.languages && typeof meta.languages === 'object' ? meta.languages : {};
@@ -447,13 +583,17 @@ export async function createProjectFromGithub(meta) {
     pulls: meta.pulls || [],
     syncedAt: meta.syncedAt || nowIso(),
   });
-  return saveProject(doc);
+  return updateProject(doc.project.id, (current) => Object.assign(current, doc));
 }
 
-export async function createProject({ idea, name, origin, summary, step, localPath }) {
+export async function createProject({ idea, name, origin, summary, step, localPath, actor }) {
   const text = str(idea);
   if (text.length < 6) throw v2Error(400, '请用一句话说清想法（至少 6 个字）');
   const doc = emptyProjectDoc({ idea: text, name });
+  if (actor) {
+    doc.team = { owner: actor.name || actor.login, ownerLogin: actor.login,
+      members: [{ githubId: actor.id, login: actor.login, name: actor.name || actor.login }] };
+  }
   doc.project.localPath = str(localPath);
   if (origin && ['idea', 'github'].includes(origin.kind)) {
     doc.project.origin = {
@@ -470,7 +610,7 @@ export async function createProject({ idea, name, origin, summary, step, localPa
   return saveProject(doc);
 }
 
-export async function createProjectFromIdea(ideaDoc, localPath = '') {
+export async function createProjectFromIdea(ideaDoc, localPath = '', actor) {
   const analysis = ideaDoc.analysis || {};
   const summary = {
     users: str(analysis.targetUsers),
@@ -487,6 +627,7 @@ export async function createProjectFromIdea(ideaDoc, localPath = '') {
     summary,
     step: 'framework',
     localPath,
+    actor,
   });
   return doc;
 }
@@ -501,7 +642,7 @@ export async function saveGithub(doc, github) {
   return saveProject(doc);
 }
 
-export async function listProjects() {
+export async function listProjects({ includeArchived = false, actor = null, includeUnassigned = false } = {}) {
   let names = [];
   try {
     names = (await readdir(V2_DIR)).filter((n) => n.endsWith('.json'));
@@ -512,12 +653,20 @@ export async function listProjects() {
   for (const name of names) {
     try {
       const doc = normalizeDoc(JSON.parse(await readFile(join(V2_DIR, name), 'utf8')));
+      if (doc.project.archived && !includeArchived) continue;
+      if (actor) {
+        const owner = projectOwnerLogin(doc);
+        if (!isProjectOwner(doc, actor) && !projectMember(doc, actor) && !(includeUnassigned && !owner)) continue;
+      }
       out.push({
         id: doc.project.id,
         name: doc.project.name,
         idea: doc.project.idea,
         step: doc.project.step,
+        archived: doc.project.archived,
+        canArchive: !actor || isProjectOwner(doc, actor),
         updatedAt: doc.project.updatedAt,
+        stats: projectStats(doc),
         github: doc.github ? {
           fullName: doc.github.fullName,
           syncedAt: doc.github.syncedAt,
@@ -534,6 +683,32 @@ export async function listProjects() {
   }
   out.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   return out;
+}
+
+export function projectOwnerLogin(doc) {
+  return (doc.team.ownerLogin || doc.github?.owner || '').toLowerCase();
+}
+
+export function isProjectOwner(doc, actor) {
+  const owner = projectOwnerLogin(doc);
+  const member = doc.team.members.find((item) => item.login.toLowerCase() === owner);
+  return member?.githubId ? member.githubId === actor.id : owner === actor.login.toLowerCase();
+}
+
+export function retainModuleGrants(doc, nextModules) {
+  const unchanged = new Set(doc.framework.modules.filter((previous) =>
+    nextModules.some((module) => module.id === previous.id && module.name === previous.name)).map((module) => module.id));
+  for (const member of doc.team.members) {
+    member.modules = member.modules.filter((id) => unchanged.has(id));
+    member.editModules = member.editModules.filter((id) => unchanged.has(id));
+    member.editTasks = member.editTasks.filter((id) => unchanged.has(id));
+  }
+}
+
+export function projectMember(doc, actor) {
+  return doc.team.members.find((member) => member.githubId
+    ? member.githubId === actor.id
+    : member.login && member.login.toLowerCase() === actor.login.toLowerCase());
 }
 
 export async function saveClarify(doc, patch) {
@@ -568,13 +743,66 @@ export async function saveAnswers(doc, answers) {
 }
 
 export async function saveFramework(doc, framework) {
-  doc.framework = normalizeFramework(framework);
-  return saveProject(doc);
+  const next = await updateProject(doc.project.id, (current) => {
+    const normalized = normalizeFramework(framework);
+    retainModuleGrants(current, normalized.modules);
+    current.framework = normalized;
+  });
+  doc.framework = next.framework;
+  return next;
 }
 
 export async function saveTasks(doc, tasks) {
-  doc.framework = normalizeFramework({ ...doc.framework, tasks });
-  return saveProject(doc);
+  const next = await updateProject(doc.project.id, (current) => {
+    current.framework = normalizeFramework({ ...current.framework, tasks });
+  });
+  doc.framework = next.framework;
+  return next;
+}
+
+export async function applyProjectChange(doc, change) {
+  if (!change || typeof change !== 'object') throw v2Error(400, '项目变更草案格式错误');
+  const impacted = new Set(arr(change.impactedStages));
+  const next = await updateProject(doc.project.id, (current) => {
+    if (impacted.has('clarify')) {
+      current.clarify.summary = normalizeSummary(change.summary);
+      current.clarify.status = 'ready';
+    }
+    if (impacted.has('framework')) {
+      const proposed = normalizeFramework(change.framework);
+      const previousModules = new Map(current.framework.modules.map((module) => [module.id, module]));
+      const previousTasks = new Map(current.framework.tasks.map((task) => [task.id, task]));
+      proposed.modules = proposed.modules.map((module) => {
+        const previous = previousModules.get(module.id);
+        return previous && previous.name === module.name
+          ? { ...module, aiRole: previous.aiRole, reviewChecklist: previous.reviewChecklist }
+          : module;
+      });
+      proposed.tasks = proposed.tasks.map((task) => {
+        const previous = previousTasks.get(task.id);
+        return previous ? { ...task, status: previous.status, blocker: previous.blocker, note: previous.note,
+          issue: previous.issue, assignee: previous.assignee, branch: previous.branch, aiRun: previous.aiRun } : task;
+      });
+      retainModuleGrants(current, proposed.modules);
+      current.framework = proposed;
+      current.framework.status = 'draft';
+    }
+    if (impacted.has('architecture')) {
+      current.architecture = normalizeArchitecture(change.architecture);
+      current.architecture.status = 'draft';
+    }
+    if (impacted.has('progress')) {
+      current.progress.decisions.unshift({ at: nowIso(), text: '智能体变更已应用，需重新检查受影响任务与进度' });
+    }
+    const order = ['clarify', 'framework', 'architecture', 'progress'];
+    current.project.step = order.find((step) => impacted.has(step)) || current.project.step;
+  });
+  doc.project = next.project;
+  doc.clarify = next.clarify;
+  doc.framework = next.framework;
+  doc.architecture = next.architecture;
+  doc.progress = next.progress;
+  return next;
 }
 
 export async function setStep(doc, step) {
@@ -609,6 +837,8 @@ function normalizeIdea(raw) {
       })).filter((a) => a.question),
     })),
     projectId: str(raw.projectId) || null,
+    archived: Boolean(raw.archived),
+    archivedAt: str(raw.archivedAt) || null,
     createdAt: raw.createdAt || nowIso(),
     updatedAt: raw.updatedAt || nowIso(),
   };
@@ -651,19 +881,47 @@ export async function readIdea(id) {
   }
 }
 
-export async function saveIdea(doc) {
+const ideaWrites = new Map();
+
+async function withIdeaWrite(id, write) {
+  const previous = ideaWrites.get(id);
+  const pending = previous ? previous.catch(() => {}).then(write) : Promise.resolve().then(write);
+  ideaWrites.set(id, pending);
+  try { return await pending; }
+  finally { if (ideaWrites.get(id) === pending) ideaWrites.delete(id); }
+}
+
+async function writeIdea(doc) {
   await mkdir(IDEA_DIR, { recursive: true });
   const next = normalizeIdea(doc);
   next.updatedAt = nowIso();
   const path = ideaPathFor(next.id);
-  const tmp = path + '.tmp-' + process.pid;
-  await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
-  const { rename } = await import('node:fs/promises');
-  await rename(tmp, path);
+  const tmp = path + '.tmp-' + process.pid + '-' + randomBytes(6).toString('hex');
+  try {
+    await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
+    await rename(tmp, path);
+  } catch (error) {
+    await unlink(tmp).catch(() => {});
+    throw error;
+  }
   return next;
 }
 
-export async function listIdeas() {
+export async function saveIdea(doc) {
+  return withIdeaWrite(doc?.id, () => writeIdea(doc));
+}
+
+async function mutateIdea(id, update) {
+  return withIdeaWrite(id, async () => {
+    const doc = await readIdea(id);
+    if (!doc) throw v2Error(404, '想法不存在：' + id);
+    const result = await update(doc);
+    if (result === false) return doc;
+    return writeIdea(doc);
+  });
+}
+
+export async function listIdeas({ includeArchived = false } = {}) {
   let names = [];
   try {
     names = (await readdir(IDEA_DIR)).filter((n) => n.endsWith('.json'));
@@ -674,12 +932,15 @@ export async function listIdeas() {
   for (const name of names) {
     try {
       const doc = normalizeIdea(JSON.parse(await readFile(join(IDEA_DIR, name), 'utf8')));
+      if (doc.archived && !includeArchived) continue;
       out.push({
         id: doc.id,
         idea: doc.idea,
         name: doc.name,
         status: doc.status,
+        archived: doc.archived,
         verdict: doc.analysis && doc.analysis.verdict ? doc.analysis.verdict : null,
+        analysisStale: doc.analysisStale,
         projectId: doc.projectId,
         updatedAt: doc.updatedAt,
       });
@@ -692,58 +953,62 @@ export async function listIdeas() {
 }
 
 export async function updateIdea(id, { idea, name }) {
-  const doc = await readIdea(id);
-  if (!doc) throw v2Error(404, '想法不存在：' + id);
-  if (idea != null) {
-    const text = str(idea);
-    if (text.length < 6) throw v2Error(400, '想法至少 6 个字');
-    doc.idea = text;
-  }
-  if (name != null) doc.name = str(name) || doc.idea.slice(0, 14);
-  if (doc.analysis) doc.analysisStale = true;
-  return saveIdea(doc);
+  return mutateIdea(id, (doc) => {
+    if (idea != null) {
+      const text = str(idea);
+      if (text.length < 6) throw v2Error(400, '想法至少 6 个字');
+      doc.idea = text;
+    }
+    if (name != null) doc.name = str(name) || doc.idea.slice(0, 14);
+    if (doc.analysis) doc.analysisStale = true;
+  });
 }
 
 export async function saveIdeaQuestions(id, round, questions) {
-  const doc = await readIdea(id);
-  if (!doc) throw v2Error(404, '想法不存在：' + id);
-  const n = Number(round) || (doc.qa.length + 1);
-  const list = arr(questions).map((q, i) => ({ id: str(q && q.id) || 'q' + (i + 1), question: str(q && q.question), why: str(q && q.why) })).filter((q) => q.question);
-  const idx = doc.qa.findIndex((r) => r.round === n);
-  if (idx >= 0) doc.qa[idx].questions = list;
-  else doc.qa.push({ round: n, questions: list, answers: [] });
-  doc.qa.sort((a, b) => a.round - b.round);
-  doc.qa = doc.qa.slice(0, 5);
-  doc.analysisStale = Boolean(doc.analysis);
-  return saveIdea(doc);
+  return mutateIdea(id, (doc) => {
+    const n = Number(round) || (doc.qa.length + 1);
+    const list = arr(questions).map((q, i) => ({ id: str(q && q.id) || 'q' + (i + 1), question: str(q && q.question), why: str(q && q.why) })).filter((q) => q.question);
+    const idx = doc.qa.findIndex((r) => r.round === n);
+    if (idx >= 0) doc.qa[idx].questions = list;
+    else doc.qa.push({ round: n, questions: list, answers: [] });
+    doc.qa.sort((a, b) => a.round - b.round);
+    doc.qa = doc.qa.slice(0, 5);
+    doc.analysisStale = Boolean(doc.analysis);
+  });
 }
 
 export async function saveIdeaAnswers(id, round, answers) {
-  const doc = await readIdea(id);
-  if (!doc) throw v2Error(404, '想法不存在：' + id);
-  const n = Number(round) || (doc.qa.length || 1);
-  const list = arr(answers).map((a) => ({ question: str(a && a.question), answer: str(a && a.answer) })).filter((a) => a.question);
-  const idx = doc.qa.findIndex((r) => r.round === n);
-  if (idx >= 0) doc.qa[idx].answers = list;
-  else doc.qa.push({ round: n, questions: [], answers: list });
-  doc.qa.sort((a, b) => a.round - b.round);
-  doc.analysisStale = Boolean(doc.analysis);
-  return saveIdea(doc);
+  return mutateIdea(id, (doc) => {
+    const n = Number(round) || (doc.qa.length || 1);
+    const list = arr(answers).map((a) => ({ question: str(a && a.question), answer: str(a && a.answer) })).filter((a) => a.question);
+    const idx = doc.qa.findIndex((r) => r.round === n);
+    if (idx >= 0) doc.qa[idx].answers = list;
+    else doc.qa.push({ round: n, questions: [], answers: list });
+    doc.qa.sort((a, b) => a.round - b.round);
+    doc.analysisStale = Boolean(doc.analysis);
+  });
 }
 
 export async function saveIdeaAnalysis(id, analysis) {
-  const doc = await readIdea(id);
-  if (!doc) throw v2Error(404, '想法不存在：' + id);
-  doc.analysis = analysis;
-  doc.analysisStale = false;
-  doc.status = 'analyzed';
-  return saveIdea(doc);
+  return mutateIdea(id, (doc) => {
+    doc.analysis = analysis;
+    doc.analysisStale = false;
+    doc.status = 'analyzed';
+  });
 }
 
 export async function markIdeaTransferred(id, projectId) {
-  const doc = await readIdea(id);
-  if (!doc) throw v2Error(404, '想法不存在：' + id);
-  doc.status = 'transferred';
-  doc.projectId = projectId;
-  return saveIdea(doc);
+  return mutateIdea(id, (doc) => {
+    doc.status = 'transferred';
+    doc.projectId = projectId;
+  });
+}
+
+export async function unlinkDeletedIdeaProject(id, projectId) {
+  if (!id) return false;
+  return mutateIdea(id, (doc) => {
+    if (doc.projectId !== projectId) return false;
+    doc.status = doc.analysis ? 'analyzed' : 'draft';
+    doc.projectId = null;
+  }).then((result) => result.projectId == null);
 }

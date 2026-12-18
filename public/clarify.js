@@ -42,16 +42,18 @@ function questionsView(c, idea) {
   const questions = Array.isArray(c.questions) ? c.questions : [];
   if (!questions.length) {
     return '<section class="pane">' + ideaFold(idea) +
-      '<p class="empty-line">先让 AI 问你几个问题。</p>' +
-      '<div class="pane-actions"><button type="button" class="btn btn--primary" data-action="ask">开始澄清</button></div>' +
+      '<header class="stage-intro"><h2>把一个想法聊成可执行的需求</h2><p>AI 会先追问关键背景，再整理成你可以修改和确认的需求说明。</p></header>' +
+      '<div class="pane-actions"><button type="button" class="btn btn--primary" data-action="ask">开始讨论</button><button type="button" class="btn" data-manual-summary>手动填写需求</button></div>' +
     '</section>';
   }
   const answered = questions.filter((q) => String(q.answer || '').trim()).length;
   return '<section class="pane">' + ideaFold(idea) +
+    (c.note ? '<div class="clarify-ai-note"><span class="field-label mono">AI 的理解</span><p>' + esc(c.note) + '</p></div>' : '') +
     '<div class="questions">' + questions.map((q, i) => questionHTML(q, i, String(q.answer || ''))).join('') + '</div>' +
+    '<label class="clarify-extra"><span class="field-label mono">补充说明</span><textarea class="line-input" rows="2" data-clarify-message placeholder="也可以补充新想法、纠正理解或提出新问题"></textarea></label>' +
     '<div class="pane-actions">' +
       '<span class="answer-count mono" id="answer-count">' + answered + '/' + questions.length + '</span>' +
-      '<button type="button" class="btn btn--primary" data-action="submit">提交回答，继续</button>' +
+      '<button type="button" class="btn btn--primary" data-action="submit">回答并继续讨论</button>' +
     '</div>' +
   '</section>';
 }
@@ -75,9 +77,11 @@ function summaryForm(summary, idea) {
         '</label>';
       }).join('') + '</div>' +
       '<div class="pane-actions">' +
-        '<button type="submit" class="btn btn--primary" data-action="confirm">确认，进入框架</button>' +
+        '<button type="submit" class="btn btn--primary" data-action="confirm">确认需求，设计功能</button>' +
+        '<button type="submit" class="btn" data-action="save-draft">保存需求草稿</button>' +
       '</div>' +
-      '<div id="summary-error"></div>' +
+      '<details class="clarify-followup"><summary>想继续讨论？</summary><label class="clarify-extra"><span class="field-label mono">补充内容</span><textarea class="line-input" rows="2" data-clarify-message placeholder="告诉 AI 还需要修改或讨论什么"></textarea></label><button type="button" class="btn btn--text" data-action="continue-discussion">继续与 AI 讨论</button></details>' +
+      '<div id="summary-error" role="status"></div>' +
     '</form>' +
   '</section>';
 }
@@ -111,11 +115,13 @@ export function createClarifyStep(ctx) {
   const data = ctx.data();
   const clarify = (data && data.clarify) || {};
   const idea = (data && data.project && data.project.idea) || '';
+  let manual = false;
   const questions = Array.isArray(clarify.questions) ? clarify.questions : [];
   const answers = new Map();
   for (const q of questions) answers.set(q.id, String(q.answer || ''));
 
   function html() {
+    if (manual) return summaryForm(clarify.summary || { goal: idea }, idea);
     if (clarify.status === 'confirmed') return summaryRead(clarify.summary, idea, true);
     if (clarify.summary && clarify.status !== 'asking') return summaryForm(clarify.summary, idea);
     if (clarify.status === 'ready' && !clarify.summary) {
@@ -135,6 +141,7 @@ export function createClarifyStep(ctx) {
     const askBtn = root.querySelector('[data-action="ask"]');
     const summaryBtn = root.querySelector('[data-action="summary"]');
     const form = root.querySelector('#summary-form');
+    const continueBtn = root.querySelector('[data-action="continue-discussion"]');
 
     function refreshSubmitState() {
       if (!submitBtn) return;
@@ -175,12 +182,12 @@ export function createClarifyStep(ctx) {
       refreshSubmitState();
     }
 
-    async function ask(answersPayload) {
+    async function ask(answersPayload, message = '') {
       const result = await ctx.runJob({
         label: 'AI 正在想问题',
         start: () => api('/api/v2/clarify/ask', {
           method: 'POST',
-          body: answersPayload ? { project: ctx.id, answers: answersPayload } : { project: ctx.id },
+          body: { project: ctx.id, ...(answersPayload ? { answers: answersPayload } : {}), ...(message ? { message } : {}) },
         }),
       });
       if (!result) return;
@@ -207,14 +214,24 @@ export function createClarifyStep(ctx) {
     if (submitBtn) {
       submitBtn.addEventListener('click', () => {
         const payload = questions.map((q) => ({ id: q.id, answer: String(answers.get(q.id) || '').trim() }));
-        ask(payload);
+        const message = root.querySelector('[data-clarify-message]')?.value.trim() || '';
+        ask(payload, message);
+      });
+    }
+    if (continueBtn) {
+      continueBtn.addEventListener('click', () => {
+        const message = root.querySelector('[data-clarify-message]')?.value.trim() || '';
+        if (!message) { root.querySelector('[data-clarify-message]')?.focus(); return; }
+        ask(null, message);
       });
     }
     if (askBtn) askBtn.addEventListener('click', () => ask(null));
-    if (!questions.length && clarify.status === 'asking' && !ctx.job() && !clarify._autoAsked) {
-      clarify._autoAsked = true;
-      ask(null);
-    }
+    root.querySelector('[data-manual-summary]')?.addEventListener('click', event => {
+      manual = true;
+      event.currentTarget.closest('.pane').outerHTML = summaryForm(clarify.summary || { goal: idea }, idea);
+      bind(root);
+      root.querySelector('#summary-form input')?.focus();
+    });
     if (summaryBtn) {
       summaryBtn.addEventListener('click', async () => {
         const result = await ctx.runJob({
@@ -231,23 +248,32 @@ export function createClarifyStep(ctx) {
     if (form) {
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
-        const button = form.querySelector('[data-action="confirm"]');
+        const button = event.submitter || form.querySelector('[data-action="confirm"]');
         if (!button || button.disabled) return;
-        button.disabled = true;
-        button.textContent = '确认中…';
+        const draft = button.dataset.action === 'save-draft';
+        const label = button.textContent;
+        const buttons = [...form.querySelectorAll('button[type="submit"]')];
+        buttons.forEach(control => { control.disabled = true; });
+        button.textContent = draft ? '保存中…' : '确认中…';
         const values = {};
         form.querySelectorAll('[data-field]').forEach((input) => { values[input.getAttribute('data-field')] = input.value; });
         const summary = summaryObject(clarify.summary, values);
         const errBox = form.querySelector('#summary-error');
         try {
-          await api('/api/v2/clarify/save-summary', { method: 'POST', body: { project: ctx.id, summary } });
+          const saved = await api('/api/v2/clarify/save-summary', { method: 'POST', body: { project: ctx.id, summary } });
+          if (draft) {
+            Object.assign(clarify, saved.clarify);
+            if (errBox) errBox.textContent = '需求草稿已保存';
+            return;
+          }
           await api('/api/v2/clarify/confirm', { method: 'POST', body: { project: ctx.id } });
           await ctx.refresh();
           ctx.goStep('framework');
         } catch (err) {
           if (errBox) errBox.innerHTML = errorLine(err.message);
-          button.disabled = false;
-          button.textContent = '确认，进入框架';
+        } finally {
+          buttons.forEach(control => { control.disabled = false; });
+          button.textContent = label;
         }
       });
     }

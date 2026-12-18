@@ -5,6 +5,7 @@
 //   3) generate 的重试路径（用 stub fetch，不上网）与 usage 累计；
 //   4) assembleProject 的判据自检（节点一~三 ok、节点四因 N4-1 缺证据而 not ok）。
 
+import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -135,13 +136,13 @@ function validatedFixture() {
 }
 
 test('aiStatus：只返回配置状态，不含 key；未配置时为 false', async () => {
-  await withEnv({ DEEPSEEK_API_KEY: 'sk-test-not-a-real-key', DEEPSEEK_BASE: undefined, DEEPSEEK_MODEL: undefined }, () => {
+  await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-not-a-real-key', DEEPSEEK_BASE: undefined, DEEPSEEK_MODEL: undefined }, () => {
     const status = aiStatus();
     assert.deepEqual(Object.keys(status).sort(), ['base', 'configured', 'model']);
     assert.equal(status.configured, true);
     assert.equal(status.base, 'https://api.deepseek.com');
     assert.equal(status.model, 'deepseek-chat');
-    assert.ok(!JSON.stringify(status).includes('sk-test-not-a-real-key'), 'aiStatus 不得泄露 key');
+    assert.ok(!JSON.stringify(status).includes('deepseek-fixture-not-a-real-key'), 'aiStatus 不得泄露 key');
   });
 
   await withEnv({ DEEPSEEK_API_KEY: undefined }, () => {
@@ -401,13 +402,13 @@ test('generateNode1：第一次输出不合法时带着错误重试一次，usag
   const f = fixture();
   const stub = stubDeepSeek(['{"modules":[]}', JSON.stringify(f.node1)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-retry-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-retry-key' }, async () => {
       const result = await generateNode1({ idea: f.node1.idea });
       assert.equal(stub.calls, 2, '应恰好请求两次（原始 + 一次修复）');
       assert.equal(result.node1.modules.length, 5);
       assert.deepEqual(result.usage, { promptTokens: 20, completionTokens: 40, totalTokens: 60 });
       assert.equal(result.model, 'deepseek-chat');
-      assert.ok(!JSON.stringify(result).includes('sk-test-retry-key'), '结果不得泄露 key');
+      assert.ok(!JSON.stringify(result).includes('deepseek-fixture-retry-key'), '结果不得泄露 key');
     });
   } finally {
     stub.restore();
@@ -417,7 +418,7 @@ test('generateNode1：第一次输出不合法时带着错误重试一次，usag
 test('generateNode1：两次输出都不合法时抛 AiError(422)，detail 带具体错误', async () => {
   const stub = stubDeepSeek(['{"modules":[]}', '{"modules":[]}']);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-retry-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-retry-key' }, async () => {
       await assert.rejects(
         () => generateNode1({ idea: '做一个邻里团购小程序' }),
         (err) => {

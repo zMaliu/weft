@@ -1,90 +1,5 @@
 // v5 想法验证区：列表 / 创建 / 单条分析。
-import { api, esc, fmtWhen, verdictLabel, verdictTone, skeleton, emptyLine, errorLine, pollJob, showToast } from './lib.js';
-
-function ideaRow(idea) {
-  const label = verdictLabel(idea.verdict);
-  return '<a class="idea-row" href="#/ideas/' + encodeURIComponent(idea.id) + '">' +
-    '<span class="idea-name">' + esc(idea.name || idea.idea || '未命名想法') + '</span>' +
-    '<span class="idea-verdict is-' + verdictTone(idea.verdict) + '">' + esc(label) + '</span>' +
-    '<span class="idea-time mono">' + esc(fmtWhen(idea.updatedAt)) + '</span>' +
-  '</a>';
-}
-
-export async function mountIdeas(root, ctx) {
-  root.innerHTML = '<div class="view workspace">' +
-    '<section class="capture">' +
-      '<form class="start-form" id="idea-form" novalidate>' +
-        '<label class="idea-field"><span class="sr-only">一句想法</span>' +
-          '<textarea id="idea" class="idea-input" rows="2" maxlength="600" placeholder="一句想法" required></textarea>' +
-        '</label>' +
-        '<div class="start-row">' +
-          '<label class="name-field"><span class="sr-only">想法名（可选）</span>' +
-            '<input id="name" class="name-input" maxlength="40" placeholder="名字（可选）">' +
-          '</label>' +
-          '<button class="btn btn--primary" type="submit" id="idea-submit">验证想法</button>' +
-        '</div>' +
-        '<div id="idea-error"></div>' +
-      '</form>' +
-    '</section>' +
-    '<section class="list-section">' +
-      '<div class="list-head mono"><span>想法</span></div>' +
-      '<div id="idea-list">' + skeleton(3) + '</div>' +
-    '</section>' +
-  '</div>';
-
-  const form = root.querySelector('#idea-form');
-  const idea = root.querySelector('#idea');
-  const name = root.querySelector('#name');
-  const submit = root.querySelector('#idea-submit');
-  const errorBox = root.querySelector('#idea-error');
-  const list = root.querySelector('#idea-list');
-
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    if (submit.disabled) return;
-    const text = idea.value.trim();
-    if (text.length < 6) {
-      errorBox.innerHTML = errorLine('再多写几个字，把想法说清楚。');
-      idea.focus();
-      return;
-    }
-    errorBox.innerHTML = '';
-    submit.disabled = true;
-    submit.textContent = '创建中…';
-    try {
-      const res = await api('/api/v2/ideas', { method: 'POST', body: { idea: text, name: name.value.trim() || undefined } });
-      const created = res && res.idea;
-      if (!created || !created.id) throw new Error('没有拿到想法 ID');
-      ctx.navigate('#/ideas/' + encodeURIComponent(created.id));
-    } catch (err) {
-      errorBox.innerHTML = errorLine(err.message);
-      submit.disabled = false;
-      submit.textContent = '验证想法';
-    }
-  });
-
-  idea.addEventListener('keydown', (event) => {
-    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-      event.preventDefault();
-      form.requestSubmit();
-    }
-  });
-
-  async function load() {
-    try {
-      const res = await api('/api/v2/ideas', { signal: ctx.signal });
-      if (ctx.signal && ctx.signal.aborted) return;
-      const ideas = Array.isArray(res && res.ideas) ? res.ideas : [];
-      list.innerHTML = ideas.length ? '<div class="idea-list">' + ideas.map(ideaRow).join('') + '</div>' : emptyLine('还没有想法。写一句开始验证。');
-    } catch (err) {
-      if (ctx.signal && ctx.signal.aborted) return;
-      list.innerHTML = errorLine(err.message) + '<button class="btn btn--text" type="button" id="retry-ideas">重新加载</button>';
-      const retry = list.querySelector('#retry-ideas');
-      if (retry) retry.addEventListener('click', load);
-    }
-  }
-  await load();
-}
+import { api, esc, verdictLabel, verdictTone, skeleton, emptyLine, errorLine, pollJob, showToast, downloadText, fileName } from './lib.js';
 
 function fieldValue(analysis, keys) {
   for (const key of keys) {
@@ -105,32 +20,74 @@ function renderValue(value, className = 'analysis-text') {
   return '<p class="' + className + '">' + esc(value) + '</p>';
 }
 
+const ANALYSIS_SECTIONS = [
+  { label: '目标用户', keys: ['targetUsers', 'targetUser', 'users'] },
+  { label: '建议范围', keys: ['suggestedScope', 'scope', 'inScope'] },
+  { label: '先不做', keys: ['notNow', 'notDoing', 'outOfScope', 'notDo'] },
+  { label: '风险', keys: ['risks', 'risk'] },
+  { label: '理由', keys: ['rationale', 'reason', 'reasons', 'why'] },
+  { label: '下一步', keys: ['nextSteps', 'next', 'nextActions'] },
+  { label: '成功信号', keys: ['successSignals', 'signals', 'success'] },
+];
+
+function analysisSections(analysis) {
+  return ANALYSIS_SECTIONS
+    .map((section) => ({ label: section.label, value: fieldValue(analysis, section.keys) }))
+    .filter((section) => section.value);
+}
+
+function plainValue(value) {
+  if (value == null || value === '') return '';
+  if (Array.isArray(value)) {
+    return value.map((v) => String(v == null ? '' : v).trim()).filter(Boolean).map((v) => '- ' + v).join('\n');
+  }
+  if (typeof value === 'object') return '';
+  return String(value).trim();
+}
+
+function ideaMarkdown(idea, analysis) {
+  const out = ['# ' + (idea.name || '想法')];
+  if (idea.idea) out.push('', '> ' + String(idea.idea).replace(/\n+/g, '\n> '));
+  if (analysis) {
+    out.push('', '## 结论：' + verdictLabel(analysis.verdict));
+    const summary = fieldValue(analysis, ['summary', 'oneLine', 'conclusion']);
+    if (summary) out.push('', String(summary));
+    for (const section of analysisSections(analysis)) {
+      out.push('', '## ' + section.label, '', plainValue(section.value));
+    }
+  }
+  const rounds = qaRounds(idea);
+  if (rounds.length) {
+    out.push('', '## 追问记录');
+    for (const round of rounds) {
+      out.push('', '### 第 ' + Number(round.round) + ' 轮');
+      for (const q of round.questions) {
+        out.push('', '**Q：' + (q.question || '') + '**');
+        const answer = answerFor(round, q);
+        out.push('', answer ? 'A：' + answer : 'A：（未回答）');
+      }
+      for (const a of round.answers || []) {
+        if (!round.questions.some((q) => q.question === a.question)) {
+          out.push('', '**Q：' + a.question + '**', '', 'A：' + (a.answer || '（未回答）'));
+        }
+      }
+    }
+  }
+  out.push('', '---', '', '由 织序 Weft 导出 · ' + new Date().toLocaleString('zh-CN'));
+  return out.join('\n') + '\n';
+}
+
 function analysisHTML(analysis, evidenceRounds) {
   if (!analysis || typeof analysis !== 'object') return '';
   const verdict = verdictLabel(analysis.verdict);
   const tone = verdictTone(analysis.verdict);
   const summary = fieldValue(analysis, ['summary', 'oneLine', 'conclusion']);
-  const targetUsers = fieldValue(analysis, ['targetUsers', 'targetUser', 'users']);
-  const scope = fieldValue(analysis, ['suggestedScope', 'scope', 'inScope']);
-  const notNow = fieldValue(analysis, ['notNow', 'notDoing', 'outOfScope', 'notDo']);
-  const risks = fieldValue(analysis, ['risks', 'risk']);
-  const reasons = fieldValue(analysis, ['rationale', 'reason', 'reasons', 'why']);
-  const nextSteps = fieldValue(analysis, ['nextSteps', 'next', 'nextActions']);
-  const signals = fieldValue(analysis, ['successSignals', 'signals', 'success']);
 
-  const sections = [
-    { label: '目标用户', value: targetUsers },
-    { label: '建议范围', value: scope },
-    { label: '先不做', value: notNow },
-    { label: '风险', value: risks },
-    { label: '理由', value: reasons },
-    { label: '下一步', value: nextSteps },
-    { label: '成功信号', value: signals },
-  ].filter((section) => section.value);
+  const sections = analysisSections(analysis);
 
   return '<section class="analysis">' +
     '<p class="field-label mono">结论</p>' +
-    '<h1 class="verdict is-' + tone + '">' + esc(verdict) + '</h1>' +
+    '<h2 class="verdict is-' + tone + '">' + esc(verdict) + '</h2>' +
     (summary ? '<p class="analysis-summary">' + esc(summary) + '</p>' : '') +
     '<p class="analysis-evidence mono">证据来自 ' + (Number(evidenceRounds) || 0) + ' 轮回答</p>' +
     '<div class="analysis-sections">' + sections.map((section) =>
@@ -203,23 +160,25 @@ export async function mountIdea(root, ctx) {
     const atLimit = rounds.length >= 5;
     const evidence = evidenceRounds();
 
-    let askAction = '';
-    if (atLimit) {
-      askAction = '<span class="qa-limit">已追问 5 轮，可以开始分析或修改。</span>';
-    } else {
-      askAction = '<button type="button" class="btn btn--text" data-action="ask"' + (busy ? ' disabled' : '') + '>' +
+    const askAction = atLimit
+      ? '<span class="qa-limit">已追问 5 轮</span>'
+      : '<button type="button" class="btn btn--text" data-action="ask"' + (busy ? ' disabled' : '') + '>' +
         (busy ? '追问中…' : (rounds.length ? '继续追问' : 'AI 追问')) + '</button>';
-    }
 
     let action = '';
-    if (analysis) {
-      action = projectId
-        ? '<p class="quiet">已在主工作区</p><a class="btn btn--text" href="#/p/' + encodeURIComponent(projectId) + '?step=framework">打开项目</a>'
-        : '<button type="button" class="btn" data-action="analyze"' + (busy ? ' disabled' : '') + '>' + (busy ? '分析中…' : '重新分析') + '</button>' +
-          '<button type="button" class="btn btn--primary" data-action="transfer"' + (busy ? ' disabled' : '') + '>转入主工作区</button>';
+    if (projectId) {
+      action = '<span class="idea-linked mono">已转入项目</span>' +
+        '<a class="btn btn--primary" href="#/p/' + encodeURIComponent(projectId) + '?step=framework">打开项目</a>';
+    } else if (analysis) {
+      action = '<button type="button" class="btn btn--text" data-action="analyze"' + (busy ? ' disabled' : '') + '>' +
+          (busy ? '分析中…' : '重新分析') + '</button>' +
+        '<button type="button" class="btn btn--primary" data-action="transfer"' + (busy ? ' disabled' : '') + '>转入项目</button>';
     } else {
       action = '<button type="button" class="btn btn--primary" data-action="analyze"' + (busy ? ' disabled' : '') + '>' +
         (busy ? '分析中…' : '分析可行性') + '</button>';
+    }
+    if (analysis) {
+      action = '<button type="button" class="btn btn--text" data-action="export">导出 Markdown</button>' + action;
     }
 
     const jobHTML = state.job
@@ -228,26 +187,38 @@ export async function mountIdea(root, ctx) {
     const stale = state.idea.analysisStale && analysis
       ? '<p class="analysis-stale mono">想法或回答已修改，可重新分析。</p>'
       : '';
+    const name = state.idea.name || '未命名想法';
 
     container.innerHTML =
-      '<section class="idea-editor">' +
-        '<label class="edit-field"><span class="field-label mono">想法</span>' +
-          '<textarea id="idea-text" class="line-input idea-edit-text" rows="4" maxlength="600">' + esc(state.idea.idea || '') + '</textarea>' +
-        '</label>' +
-        '<label class="edit-field"><span class="field-label mono">名字</span>' +
-          '<input id="idea-name" class="line-input idea-edit-name" maxlength="40" value="' + esc(state.idea.name || '') + '">' +
-        '</label>' +
-        '<div class="idea-edit-actions"><button type="button" class="btn btn--text" data-action="save-idea"' + (busy ? ' disabled' : '') + '>保存修改</button></div>' +
-      '</section>' +
+      '<header class="idea-head">' +
+        '<p class="micro">想法</p>' +
+        '<h1 class="idea-head-title">' + esc(name) + '</h1>' +
+        '<p class="idea-head-text">' + esc(state.idea.idea || '') + '</p>' +
+      '</header>' +
       jobHTML +
       (state.error ? '<p class="inline-error" role="alert">' + esc(state.error) + '</p>' : '') +
+      (analysis
+        ? analysisHTML(analysis, evidence)
+        : '<section class="idea-empty"><p class="empty-line">还没有结论。先让 AI 判断这个想法值不值得做。</p></section>') +
+      stale +
+      '<div class="pane-actions idea-actions">' + action + '</div>' +
       '<section class="qa-section">' +
-        '<div class="qa-head"><span class="field-label mono">追问记录</span>' + askAction + '</div>' +
+        '<div class="qa-head"><h2 class="section-title">追问记录</h2>' +
+          '<span class="qa-count mono">' + rounds.length + ' 轮</span>' + askAction + '</div>' +
         qaRoundsHTML(state.idea) +
       '</section>' +
-      (analysis ? analysisHTML(analysis, evidence) : '') +
-      stale +
-      '<div class="pane-actions">' + action + '</div>';
+      '<details class="fold idea-editor-fold">' +
+        '<summary><span class="fold-title">编辑想法</span><span class="fold-meta mono">原文 / 名字</span></summary>' +
+        '<div class="idea-editor">' +
+          '<label class="edit-field"><span class="field-label mono">想法</span>' +
+            '<textarea id="idea-text" class="line-input idea-edit-text" rows="4" maxlength="600">' + esc(state.idea.idea || '') + '</textarea>' +
+          '</label>' +
+          '<label class="edit-field"><span class="field-label mono">名字</span>' +
+            '<input id="idea-name" class="line-input idea-edit-name" maxlength="40" value="' + esc(state.idea.name || '') + '">' +
+          '</label>' +
+          '<div class="idea-edit-actions"><button type="button" class="btn btn--text" data-action="save-idea"' + (busy ? ' disabled' : '') + '>保存修改</button></div>' +
+        '</div>' +
+      '</details>';
     bind();
   }
 
@@ -263,6 +234,12 @@ export async function mountIdea(root, ctx) {
     if (analyzeBtn) analyzeBtn.addEventListener('click', analyze);
     const transferBtn = container.querySelector('[data-action="transfer"]');
     if (transferBtn) transferBtn.addEventListener('click', transfer);
+    const exportBtn = container.querySelector('[data-action="export"]');
+    if (exportBtn) exportBtn.addEventListener('click', () => {
+      const name = fileName(state.idea.name || state.idea.idea || '想法');
+      downloadText(name + '.md', ideaMarkdown(state.idea, state.analysis));
+      showToast('已导出 Markdown');
+    });
   }
 
   async function runJob(label, start) {
@@ -276,7 +253,7 @@ export async function mountIdea(root, ctx) {
       const job = await pollJob(jobId, {
         signal: ctx.signal,
         onTick: (elapsed) => {
-          const el = document.getElementById('job-elapsed');
+              const el = container.querySelector('#job-elapsed');
           if (el) el.textContent = Math.round(elapsed / 1000) + 's';
         },
       });
@@ -450,8 +427,8 @@ export async function mountIdea(root, ctx) {
       '<div class="modal transfer-modal" role="dialog" aria-modal="true" aria-labelledby="transfer-title">' +
         '<div class="modal-head"><h2 id="transfer-title">转入主工作区</h2><button type="button" class="btn btn--text" data-close>关闭</button></div>' +
         '<div class="modal-body">' +
-          '<p class="modal-hint">选择项目在本地使用的文件夹；目录下的文件会作为初版代码位置。</p>' +
-          '<label class="edit-field"><span class="field-label mono">本地目录</span>' +
+          '<p class="modal-hint">转入后，从项目框架继续。已连接 GitHub 时，也会尝试创建私有仓库。</p>' +
+          '<label class="edit-field"><span class="field-label mono">本地目录（选填）</span>' +
             '<input id="transfer-path" class="line-input" placeholder="/Users/you/Projects/my-app">' +
           '</label>' +
           '<div class="transfer-browse-row"><button type="button" class="btn btn--text" data-browse>浏览…</button></div>' +
@@ -512,7 +489,7 @@ export async function mountIdea(root, ctx) {
     const confirmBtn = modalEl.querySelector('[data-confirm]');
     confirmBtn.addEventListener('click', async () => {
       const localPath = pathInput.value.trim();
-      if (!localPath || localPath[0] !== '/') {
+      if (localPath && localPath[0] !== '/') {
         errorBox.textContent = '请选择或输入一个绝对路径。';
         return;
       }
@@ -549,6 +526,10 @@ export async function mountIdea(root, ctx) {
       return;
     }
     paint();
+    if (ctx.params?.get('analyze') === '1') {
+      history.replaceState(null, '', '#/ideas/' + encodeURIComponent(ctx.id));
+      if (!state.analysis) void analyze();
+    }
   } catch (err) {
     if (ctx.signal && ctx.signal.aborted) return;
     container.innerHTML = emptyLine('想法加载失败。') + errorLine(err.message);

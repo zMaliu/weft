@@ -1,4 +1,5 @@
 // v5 GitHub 端到端：设置 token → 项目架构确认自动建仓 → 同步提交（本地 GitHub 桩）
+import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -10,10 +11,23 @@ const repos = new Map();
 let demoIssueState = 'open';
 let demo2Missing = false;
 let webhookRegistered = false;
+let includeCollaborator = true;
+let reviewHead = 'a'.repeat(40);
+let mergedHead;
 const gh = createServer((req, res) => {
   const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
   if (!(req.headers.authorization || '').startsWith('Bearer test-token')) return send(401, { message: 'Bad credentials' });
   if (req.url === '/user') return send(200, { login: 'tester', id: 7 });
+  if (/^\/repos\/tester\/[^/]+\/collaborators\?/.test(req.url)) {
+    return send(200, [{ login: 'tester', id: 7 }, ...(includeCollaborator ? [{ login: 'colleague', id: 8 }] : [])]);
+  }
+  if (req.url === '/repos/tester/review-demo/pulls/7') {
+    return send(200, { number: 7, state: 'open', title: '更新测试', changed_files: 1,
+      head: { ref: 'feature', sha: reviewHead }, base: { ref: 'main', sha: 'b'.repeat(40) } });
+  }
+  if (req.url.startsWith('/repos/tester/review-demo/pulls/7/files?')) {
+    return send(200, [{ filename: 'src/example.js', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' }]);
+  }
   if (req.url.startsWith('/user/repos') && req.method === 'GET') {
     return send(200, [
       { full_name: 'tester/demo', name: 'demo', owner: { login: 'tester' }, description: '演示仓库', private: false, fork: false, archived: false, language: 'JavaScript', default_branch: 'main', updated_at: '2026-01-02T00:00:00Z', html_url: 'https://github.com/tester/demo' },
@@ -48,15 +62,19 @@ const gh = createServer((req, res) => {
     req.on('data', (d) => { raw += d; });
     req.on('end', () => {
       const body = raw ? JSON.parse(raw) : {};
+      if (req.url === '/repos/tester/review-demo/pulls/7/merge') {
+        mergedHead = body.sha;
+        if (body.sha !== reviewHead) return send(409, { message: 'head changed' });
+      }
       send(200, { merged: true, sha: 'merge123', message: 'merged ' + (body.merge_method || '') });
     });
     return;
   }
   const hooks = String(req.url).match(/^\/repos\/tester\/([^/?]+)\/hooks/);
   if (hooks) {
-    if (req.method === 'GET') return send(200, webhookRegistered ? [{ id: 99, config: { url: 'https://example.test/api/github/webhook' } }] : []);
+    if (req.method === 'GET') return send(200, webhookRegistered ? [{ id: 99, config: { url: 'https://loom.mlserver.us.ci/api/github/webhook' } }] : []);
     webhookRegistered = true;
-    return send(201, { id: 99, config: { url: 'https://example.test/api/github/webhook' } });
+    return send(201, { id: 99, config: { url: 'https://loom.mlserver.us.ci/api/github/webhook' } });
   }
   const issues = String(req.url).match(/^\/repos\/tester\/([^/?]+)\/issues/);
   const issuesRepo = issues ? issues[1] : '';
@@ -179,6 +197,11 @@ test('GitHub 导入：单个仓库 → 项目在进度步骤；重复导入跳�
   assert.equal(project.body.framework.tech[0].name, 'JavaScript');
   assert.equal(project.body.architecture.folders[0].path, 'src');
 
+  const confirmed = await post('/api/v2/framework/confirm', { project: id });
+  assert.equal(confirmed.status, 200);
+  assert.equal(confirmed.body.framework.status, 'confirmed');
+  assert.equal(confirmed.body.project.step, 'progress');
+
   const again = await post('/api/v2/github/import', { repo: 'tester/demo' });
   assert.equal(again.status, 200);
   assert.equal(again.body.skipped, true);
@@ -210,6 +233,10 @@ test('GitHub 导入：单个仓库 → 项目在进度步骤；重复导入跳�
   assert.equal(syncResult.status, 'done');
   assert.ok(syncResult.result.total >= 2);
   assert.ok(syncResult.result.updated >= 2);
+
+  const afterSync = await get('/api/v2/project?id=' + id);
+  assert.equal(afterSync.body.framework.status, 'confirmed');
+  assert.equal(afterSync.body.github.webhookId, 99);
 
   const githubState = await get('/api/v2/project/github?id=' + id);
   assert.equal(githubState.status, 200);
@@ -246,7 +273,7 @@ test('任务自动更新：同步创建 issue 任务，issue 关闭后任务完�
   assert.equal(after.body.github.webhookId, 99);
 });
 
-test('Webhook：HMAC 校验通过才触发同步', async () => {
+test('Webhook：ping 事件通过 HMAC 校验后正常忽略', async () => {
   const gh = await import('../src/v2/github.mjs');
   const secret = await gh.webhookSecret();
   const { createHmac } = await import('node:crypto');
@@ -255,10 +282,10 @@ test('Webhook：HMAC 校验通过才触发同步', async () => {
   assert.equal(bad.status, 401);
   const sig = 'sha256=' + createHmac('sha256', secret).update(body).digest('hex');
   const good = await fetch(base + '/api/github/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'ping', 'X-Hub-Signature-256': sig }, body });
-  assert.equal(good.status, 202);
+  assert.equal(good.status, 200);
 });
 
-test('仓库在 GitHub 删除后：纯导入项目自动从主工作区移除', async () => {
+test('仓库在 GitHub 删除后：含本地产物的导入项目保留并标记缺失', async () => {
   const homeBefore = await get('/api/v2/home');
   const target = homeBefore.body.projects.find((p) => p.name === 'tester/demo2');
   assert.ok(target, 'demo2 应已导入');
@@ -271,9 +298,10 @@ test('仓库在 GitHub 删除后：纯导入项目自动从主工作区移除', 
     if (job.body.job.status !== 'running') break;
   }
   const homeAfter = await get('/api/v2/home');
-  assert.equal(homeAfter.body.projects.some((p) => p.id === target.id), false);
-  const gone = await get('/api/v2/project?id=' + target.id);
-  assert.equal(gone.status, 404);
+  assert.equal(homeAfter.body.projects.some((p) => p.id === target.id), true);
+  const retained = await get('/api/v2/project?id=' + target.id);
+  assert.equal(retained.status, 200);
+  assert.equal(retained.body.github.repoMissing, true);
 });
 
 test('新建项目：自动在 GitHub 建仓并推送 README', async () => {
@@ -299,4 +327,132 @@ test('提交文件与分支对比（Git Data / compare）', async () => {
   const merged = await gh.mergePullRequest('tester/demo', 12, 'merge');
   assert.equal(merged.merged, true);
   assert.match(merged.message, /merge/);
+});
+
+test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定合并', async () => {
+  const savedFetch = globalThis.fetch;
+  const env = { LOOM_GITHUB_OAUTH_CLIENT_ID: 'test-client', LOOM_GITHUB_OAUTH_CLIENT_SECRET: 'test-secret', DEEPSEEK_API_KEY: 'test-ai-key' };
+  const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  globalThis.fetch = async (url, options) => {
+    if (String(url) === 'https://github.com/login/oauth/access_token') {
+      return Response.json({ access_token: JSON.parse(options.body).code });
+    }
+    if (String(url) === 'https://api.github.com/user') {
+      const login = options.headers.Authorization.split(' ').at(-1);
+      return Response.json({ login, id: { tester: 7, colleague: 8, stranger: 9 }[login] });
+    }
+    if (String(url).endsWith('/chat/completions')) {
+      const reply = { review: { verdict: 'needs_work', summary: '还需确认边界条件。', findings: [
+        { severity: 'major', module: '接口', file: 'src/example.js', line: 1, problem: '缺少错误处理', why: '调用方无法区分异常', suggestion: '返回明确的错误结果' },
+      ] } };
+      return Response.json({ choices: [{ message: { content: JSON.stringify(reply) } }] });
+    }
+    return savedFetch(url, options);
+  };
+
+  async function login(user) {
+    const started = await fetch(base + '/api/v2/auth/github/start?next=%23%2Fp%2Fp_example', { redirect: 'manual' });
+    assert.equal(started.status, 302);
+    const state = new URL(started.headers.get('location')).searchParams.get('state');
+    const cookie = started.headers.getSetCookie()[0].split(';')[0];
+    assert.match(started.headers.getSetCookie()[0], /HttpOnly/);
+    const callback = '/api/v2/auth/github/callback?code=' + user;
+    const invalid = await fetch(base + callback + '&state=wrong', { headers: { cookie }, redirect: 'manual' });
+    assert.equal(invalid.headers.get('location'), '/?login_error=state');
+    const signed = await fetch(base + callback + '&state=' + state, { headers: { cookie }, redirect: 'manual' });
+    assert.equal(signed.headers.get('location'), '/#/p/p_example');
+    return signed.headers.getSetCookie().find((value) => value.startsWith('weft_github_session=')).split(';')[0];
+  }
+
+  async function act(cookie, path, body) {
+    const response = await fetch(base + path, { method: body ? 'POST' : 'GET', headers: { cookie, 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined });
+    return { status: response.status, body: await response.json() };
+  }
+
+  try {
+    assert.equal((await get('/api/v2/home')).status, 401);
+    const [owner, member, stranger] = await Promise.all(['tester', 'colleague', 'stranger'].map(login));
+    assert.equal((await act(owner + 'x', '/api/v2/home')).status, 401);
+    const imported = await act(owner, '/api/v2/github/import', { repo: 'tester/review-demo' });
+    assert.equal(imported.status, 201);
+    const id = imported.body.projectId;
+    const read = '/api/v2/project?id=' + id;
+    const project = await act(owner, read);
+    assert.equal(project.body.team.ownerLogin, 'tester');
+    assert.deepEqual(project.body.team.members.map((item) => item.login).sort(), ['colleague', 'tester']);
+    assert.equal((await act(member, read)).body.access.role, 'member');
+    assert.equal((await act(member, read)).body.access.teamReviewed, false);
+    await act(member, '/api/v2/project/team/acknowledge', { project: id });
+    assert.equal((await act(member, read)).body.access.teamReviewed, true);
+    assert.equal((await act(owner, read)).body.access.teamReviewed, false);
+    assert.equal((await act(stranger, read)).status, 403);
+    assert.ok(!(await act(stranger, '/api/v2/home')).body.projects.some((item) => item.id === id));
+    assert.equal((await act(member, '/api/v2/project/archive', { id })).status, 403);
+    assert.equal((await act(member, '/api/v2/settings/github', { token: 'test' })).status, 403);
+
+    const framework = { modules: [{ id: 'M1', name: '接口' }, { id: 'M2', name: '报表' }],
+      tasks: [{ id: 'T1', title: '验证查询', module: 'M1' }, { id: 'T2', title: '生成报表', module: 'M2' }] };
+    assert.equal((await act(owner, '/api/v2/framework/save', { project: id, framework })).status, 200);
+    const moduleWrite = (module, name) => ({ project: id, id: module, fields: { name } });
+    assert.equal((await act(member, '/api/v2/project/module', moduleWrite('M1', '新接口'))).status, 403);
+    assert.equal((await act(member, '/api/v2/project/team', { project: id })).status, 403);
+    const assigned = await act(owner, '/api/v2/project/team', { project: id,
+      members: [{ login: 'colleague', modules: ['M1'], editModules: ['M1'], editTasks: ['M1'] }] });
+    assert.equal(assigned.status, 200);
+    assert.deepEqual((await act(member, read)).body.access.editModules, ['M1']);
+    assert.equal((await act(member, '/api/v2/project/module', moduleWrite('M1', '查询接口'))).status, 200);
+    assert.equal((await act(member, '/api/v2/project/module', moduleWrite('M2', '新报表'))).status, 403);
+    const updates = '/api/v2/project/tasks';
+    assert.equal((await act(member, updates, { project: id, tasks: [{ id: 'T1', status: 'done' }, { id: 'T2', status: 'done' }] })).status, 403);
+    assert.equal((await act(member, read)).body.framework.tasks.find((item) => item.id === 'T1').status, 'todo');
+    assert.equal((await act(member, updates, { project: id, tasks: [{ id: 'T1', status: 'done' }] })).status, 200);
+    assert.equal((await act(member, updates, { project: id, tasks: [{ id: 'T1', assignee: 'colleague' }] })).status, 403);
+    assert.equal((await act(member, '/api/v2/framework/save', { project: id, framework })).status, 403);
+    assert.equal((await act(member, '/api/v2/project/reopen-stage', { project: id, stage: 'clarify' })).status, 403);
+
+    const diffPath = '/api/v2/project/review/diff?id=' + id + '&pr=7';
+    assert.equal((await act(member, diffPath)).status, 403);
+    const diff = await act(owner, diffPath);
+    assert.equal(diff.status, 200);
+    assert.match(diff.body.files[0].patch, /\+new/);
+    const started = await act(owner, '/api/v2/project/review', { project: id, pr: 7 });
+    assert.equal(started.status, 202);
+    const jobPath = '/api/ai/jobs/' + started.body.job.id;
+    assert.equal((await act(member, jobPath)).status, 404);
+    let job;
+    for (let i = 0; i < 50; i += 1) {
+      job = (await act(owner, jobPath)).body.job;
+      if (job.status !== 'running') break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(job.status, 'done', JSON.stringify(job.error));
+    const review = job.result.review.id;
+    const approval = '/api/v2/project/review/human';
+    assert.equal((await act(member, approval, { project: id, review, approved: true, by: 'tester' })).status, 403);
+    assert.equal((await act(owner, approval, { project: id, review, approved: true })).status, 400);
+    const approved = await act(owner, approval, { project: id, review, approved: true, by: 'colleague', note: '由负责人验证边界行为。' });
+    assert.equal(approved.body.review.human.by, 'tester');
+    const merge = '/api/v2/project/review/merge';
+    reviewHead = 'c'.repeat(40);
+    assert.equal((await act(owner, merge, { project: id, review })).status, 409);
+    assert.equal(mergedHead, undefined);
+    reviewHead = 'a'.repeat(40);
+    assert.equal((await act(owner, merge, { project: id, review })).status, 200);
+    assert.equal(mergedHead, reviewHead);
+
+    includeCollaborator = false;
+    assert.equal((await act(owner, '/api/v2/project/team/sync', { project: id })).status, 200);
+    assert.equal((await act(member, read)).status, 403);
+    const logout = await fetch(base + '/api/v2/auth/logout', { method: 'POST', headers: { cookie: owner } });
+    assert.ok(logout.headers.getSetCookie().some((value) => /weft_github_session=.*Max-Age=0/.test(value)));
+  } finally {
+    includeCollaborator = true;
+    globalThis.fetch = savedFetch;
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });

@@ -1,6 +1,8 @@
 // v4 API：创建 → 澄清保存 → 框架保存/确认 → 进度保存（AI 动作单独由 v2-ai 测试覆盖）
 import test from 'node:test';
+import './helpers/env.mjs';
 import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -106,7 +108,9 @@ test('v4 流程：澄清摘要 → 确认 → 框架保存/确认 → 进度保�
   assert.equal(progress.body.stats.blocked, 1);
 
   const home = await get('/api/v2/home');
-  assert.ok(home.body.projects.some((p) => p.id === id));
+  const listed = home.body.projects.find((p) => p.id === id);
+  assert.deepEqual(listed.stats, progress.body.stats);
+  assert.deepEqual(listed.stats, { modules: 1, tasks: 1, doing: 0, blocked: 1, done: 0 });
 });
 
 test('v4 未知项目：404', async () => {
@@ -270,4 +274,83 @@ test('本地目录选择：mkdir + list', async () => {
   const listed = await get('/api/v2/fs/list?path=' + encodeURIComponent(dir));
   assert.equal(listed.status, 200);
   assert.ok(listed.body.dirs.some((d) => d.name === 'workspace-demo'));
+});
+
+test('CSRF：无来源且无标记拒绝，带标记允许', async () => {
+  const rawFetch = globalThis.__weftTestRawFetch;
+  const without = await rawFetch(base + '/api/v2/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ idea: '无 csrf 的项目创建请求' }) });
+  assert.equal(without.status, 403);
+  const withHeader = await rawFetch(base + '/api/v2/projects', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Weft-CSRF': '1' }, body: JSON.stringify({ idea: '带 csrf 的项目创建请求' }) });
+  assert.equal(withHeader.status, 201);
+});
+
+test('请求体过大返回 413', async () => {
+  const rawFetch = globalThis.__weftTestRawFetch;
+  const body = JSON.stringify({ project: 'p_invalid', payload: 'x'.repeat(8 * 1024 * 1024 + 10) });
+  const response = await rawFetch(base + '/api/v2/project/agent', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Weft-CSRF': '1' }, body,
+  });
+  assert.equal(response.status, 413);
+});
+
+test('分块写请求被拒绝，必须提供 Content-Length', async () => {
+  const responseStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest(new URL('/api/v2/projects', base), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked', 'X-Weft-CSRF': '1' },
+    }, (response) => {
+      response.resume();
+      response.on('end', () => resolve(response.statusCode));
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify({ idea: '拒绝没有长度声明的请求体' }));
+  });
+  assert.equal(responseStatus, 411);
+});
+
+test('OAuth 开启时 /p/ 可达，且新旧预览路由都拒绝写请求', async () => {
+  const previous = Object.fromEntries(['LOOM_REQUIRE_GITHUB_OAUTH', 'LOOM_GITHUB_OAUTH_CLIENT_ID', 'LOOM_GITHUB_OAUTH_CLIENT_SECRET'].map((key) => [key, process.env[key]]));
+  process.env.LOOM_REQUIRE_GITHUB_OAUTH = '1';
+  process.env.LOOM_GITHUB_OAUTH_CLIENT_ID = 'test-client';
+  process.env.LOOM_GITHUB_OAUTH_CLIENT_SECRET = 'test-secret';
+  try {
+    const token = 'a'.repeat(43);
+    const path = '/p/p_preview/' + token + '/';
+    const rawFetch = globalThis.__weftTestRawFetch;
+    const preview = await rawFetch(base + path);
+    assert.equal(preview.status, 404, '没有运行中的预览，应进入预览路由而不是 OAuth 登录拦截');
+    const write = await rawFetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(write.status, 405);
+    const oldWrite = await rawFetch(base + '/api/v2/project/workspace/preview/p_preview/' + token + '/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(oldWrite.status, 405);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('重新编辑已确认需求：下游重新待确认，保留任务与设计内容', async () => {
+  const created = await post('/api/v2/projects', { idea: '开发一个项目验证与协作记录工具' });
+  assert.equal(created.status, 201);
+  const project = created.body.project.id;
+  const write = (path, payload = {}) => post('/api/v2/' + path, { project, ...payload });
+  await write('clarify/save-summary', { summary: { goal: '协作记录' } });
+  await write('clarify/confirm');
+  await write('framework/save', { framework: { modules: [{ id: 'M1', name: '记录' }], tasks: [{ id: 'T1', module: 'M1', title: '任务', status: 'done' }] } });
+  await write('framework/confirm');
+  await write('architecture/save', { architecture: { layers: [{ name: '服务', responsibility: '保存记录' }] } });
+  await write('architecture/confirm');
+  const reopened = await write('project/reopen-stage', { stage: 'clarify' });
+  assert.equal(reopened.status, 200);
+  assert.equal(reopened.body.project.step, 'clarify');
+  assert.equal(reopened.body.clarify.status, 'ready');
+  assert.equal(reopened.body.framework.status, 'draft');
+  assert.equal(reopened.body.architecture.status, 'draft');
+  assert.equal(reopened.body.framework.tasks[0].status, 'done');
+  assert.equal(reopened.body.architecture.layers[0].name, '服务');
+  assert.equal((await write('project/reopen-stage', { stage: 'clarify' })).status, 409);
+  assert.equal((await write('project/reopen-stage', { stage: 'progress' })).status, 400);
+  assert.equal((await get('/api/v2/project/workspace/preview?id=' + project)).status, 409);
 });

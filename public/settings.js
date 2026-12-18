@@ -29,7 +29,7 @@ export async function mountSettings(root, ctx) {
       if (Number(result.imported) > 0) parts.push('自动导入 ' + Number(result.imported) + ' 个新仓库');
       if (Number(result.removedOther) > 0) parts.push('移除 ' + Number(result.removedOther) + ' 个非本人仓库');
     }
-    if (!parts.length) parts.push('尚未同步');
+    if (!parts.length) parts.push(result ? '无变化' : '还没有同步记录');
     return '<p class="settings-sync-line">' +
       '<span>自动同步：每 1 分钟</span>' +
       '<span>上次：' + esc(fmtWhen(sync && (sync.lastRun || sync.startedAt)) || '尚未同步') + '</span>' +

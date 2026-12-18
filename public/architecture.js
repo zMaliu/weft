@@ -11,6 +11,52 @@ function decisionRows(arch) {
   return Array.isArray(arch.decisions) ? arch.decisions : [];
 }
 
+function interfaceRows(data) {
+  return Array.isArray(data.framework?.interfaces) ? data.framework.interfaces : [];
+}
+
+function contractModuleOptions(data, selected) {
+  const modules = Array.isArray(data.framework?.modules) ? data.framework.modules : [];
+  return '<option value=""' + (!selected ? ' selected' : '') + '>未关联模块</option>' + modules.map((item) =>
+    '<option value="' + esc(item.id) + '"' + (item.id === selected ? ' selected' : '') + '>' + esc(item.id + ' · ' + item.name) + '</option>').join('');
+}
+
+function interfacesHTML(data, readonly) {
+  const rows = interfaceRows(data);
+  return '<details class="frame-group" name="architecture-section" open data-group="interfaces">' +
+    '<summary><span class="frame-group-title">接口契约</span><span class="frame-group-count mono">' + rows.length + '</span></summary>' +
+    '<div class="frame-list">' +
+      (rows.length ? rows.map((item, index) => '<article class="frame-row api-contract-row" data-api-index="' + index + '">' +
+        '<div class="frame-row-view"><span class="frame-name">' + esc(item.name || '未命名接口') + '</span>' +
+          '<span class="frame-desc mono">' + esc((item.method || 'GET') + ' ' + (item.path || '/')) + '</span>' +
+          (!readonly ? '<button type="button" class="btn btn--text" data-api-edit>编辑</button><button type="button" class="btn btn--text btn--danger" data-api-delete>删除</button>' : '') +
+        '</div>' +
+        '<div class="api-contract-details"><p><span class="field-label mono">请求</span><span>' + esc(item.request || '待补充') + '</span></p>' +
+          '<p><span class="field-label mono">返回</span><span>' + esc(item.response || '待补充') + '</span></p>' +
+          '<p><span class="field-label mono">模块</span><span>' + esc((data.framework.modules || []).find((module) => module.id === item.module)?.name || '未关联模块') + '</span></p>' +
+          '<p><span class="field-label mono">版本</span><span>' + esc(item.version || '1.0.0') + '</span></p>' +
+          '<p><span class="field-label mono">权限</span><span>' + esc(item.auth || '待定义') + '</span></p>' +
+          '<p><span class="field-label mono">错误</span><span>' + esc((item.errors || []).join('；') || '待定义') + '</span></p>' +
+          '<p><span class="field-label mono">幂等</span><span>' + (item.idempotent ? '可安全重试' : '不可安全重试') + '</span></p></div>' +
+        (!readonly ? '<div class="frame-edit" data-api-form hidden>' +
+          '<label class="edit-field"><span class="field-label mono">接口名称</span><input class="line-input" data-api-field="name" value="' + esc(item.name || '') + '"></label>' +
+          '<label class="edit-field"><span class="field-label mono">关联模块</span><select class="line-select" data-api-field="module">' + contractModuleOptions(data, item.module) + '</select></label>' +
+          '<div class="edit-inline"><label class="edit-field"><span class="field-label mono">方法</span><select class="line-select" data-api-field="method">' + ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((method) => '<option' + (method === item.method ? ' selected' : '') + '>' + method + '</option>').join('') + '</select></label>' +
+          '<label class="edit-field"><span class="field-label mono">路径</span><input class="line-input" data-api-field="path" value="' + esc(item.path || '/') + '"></label>' +
+          '<label class="edit-field"><span class="field-label mono">契约版本</span><input class="line-input" data-api-field="version" value="' + esc(item.version || '1.0.0') + '"></label></div>' +
+          '<label class="edit-field"><span class="field-label mono">请求约定</span><textarea class="line-input" data-api-field="request" rows="3">' + esc(item.request || '') + '</textarea></label>' +
+          '<label class="edit-field"><span class="field-label mono">返回约定</span><textarea class="line-input" data-api-field="response" rows="3">' + esc(item.response || '') + '</textarea></label>' +
+          '<label class="edit-field"><span class="field-label mono">权限要求</span><input class="line-input" data-api-field="auth" value="' + esc(item.auth || '') + '" placeholder="如：登录用户，需有模块编辑权限"></label>' +
+          '<label class="edit-field"><span class="field-label mono">错误码</span><textarea class="line-input" data-api-field="errors" rows="2" placeholder="每行一个错误码及触发条件">' + esc((item.errors || []).join('\n')) + '</textarea></label>' +
+          '<label class="edit-field"><span class="field-label mono"><input type="checkbox" data-api-field="idempotent"' + (item.idempotent ? ' checked' : '') + '> 可安全重试（幂等）</span></label>' +
+          '<div class="edit-actions"><button type="button" class="btn btn--text" data-api-save>完成</button></div>' +
+        '</div>' : '') +
+      '</article>').join('') : '<p class="empty-line">功能设计确认后，在这里补齐接口与数据约定。</p>') +
+      (!readonly ? '<button type="button" class="btn btn--text add-row" data-api-add>＋ 添加接口</button>' : '') +
+    '</div>' +
+  '</details>';
+}
+
 function layerIntro(item) {
   return item.responsibility || '';
 }
@@ -179,30 +225,36 @@ export function createArchitectureStep(ctx) {
   const data = ctx.data();
   const arch = data.architecture || {};
   const readonly = arch.status === 'confirmed';
-  const hasContent = ['layers', 'folders', 'decisions'].some((key) => (arch[key] || []).length);
+  const hasContent = ['layers', 'folders', 'decisions'].some((key) => (arch[key] || []).length) || interfaceRows(data).length > 0;
 
   function html() {
     const busy = Boolean(ctx.job() && String(ctx.job().label || '').indexOf('代码框架') >= 0);
     if (!hasContent) {
       return '<section class="pane empty-pane">' +
+        '<header class="stage-intro"><h2>先把模块间的接口约定清楚</h2><p>负责人确认接口、数据和权限后，开发任务再进入执行。</p></header>' +
+        '<div class="frame-sections">' + interfacesHTML(data, readonly) + '</div>' +
         scaffoldHTML(data, busy) +
         '<div class="pane-actions">' +
           (readonly ? '' : '<button type="button" class="btn btn--primary" data-action="generate">AI 生成架构</button>') +
+          (readonly ? '' : '<button type="button" class="btn btn--text" data-action="save">保存接口草稿</button>') +
         '</div>' +
       '</section>';
     }
-    return '<section class="pane architecture-pane">' +
+  return '<section class="pane architecture-pane">' +
+    '<header class="stage-intro"><h2>先把模块间的接口约定清楚</h2><p>负责人确认接口、数据和权限后，开发任务再进入执行。</p></header>' +
       scaffoldHTML(data, busy) +
       '<div class="frame-sections">' +
-        groupHTML(arch, 'layers', '分层', true, readonly) +
+        interfacesHTML(data, readonly) +
+        groupHTML(arch, 'layers', '系统分层', false, readonly) +
         groupHTML(arch, 'folders', '目录', false, readonly) +
-        groupHTML(arch, 'decisions', '决策', false, readonly) +
+        groupHTML(arch, 'decisions', '技术决策', false, readonly) +
       '</div>' +
       (readonly
         ? '<p class="quiet">架构已确认。</p>'
         : '<div class="pane-actions">' +
+            '<button type="button" class="btn btn--text" data-action="save">保存草稿</button>' +
             '<button type="button" class="btn btn--primary" data-action="refine">AI 完善</button>' +
-            '<button type="button" class="btn" data-action="confirm">确认架构</button>' +
+            '<button type="button" class="btn" data-action="confirm">确认接口设计</button>' +
           '</div>') +
     '</section>';
   }
@@ -218,6 +270,43 @@ export function createArchitectureStep(ctx) {
       root.querySelectorAll('button, input').forEach((el) => { el.disabled = true; });
     }
     const live = ctx.data().architecture;
+
+    root.querySelectorAll('[data-api-edit]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const form = button.closest('.api-contract-row')?.querySelector('[data-api-form]');
+        if (!form) return;
+        form.hidden = !form.hidden;
+        button.textContent = form.hidden ? '编辑' : '收起';
+      });
+    });
+    root.querySelectorAll('[data-api-save]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = button.closest('.api-contract-row');
+        const item = interfaceRows(data)[Number(row?.dataset.apiIndex)];
+        if (!item) return;
+        row.querySelectorAll('[data-api-field]').forEach((field) => {
+          const key = field.dataset.apiField;
+          item[key] = field.type === 'checkbox' ? field.checked : (key === 'errors' ? field.value.split('\n').map((line) => line.trim()).filter(Boolean) : field.value.trim());
+        });
+        ctx.repaint();
+      });
+    });
+    root.querySelectorAll('[data-api-delete]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = button.closest('.api-contract-row');
+        const index = Number(row?.dataset.apiIndex);
+        data.framework.interfaces = interfaceRows(data).filter((_, i) => i !== index);
+        ctx.repaint();
+      });
+    });
+    root.querySelector('[data-api-add]')?.addEventListener('click', () => {
+      const rows = interfaceRows(data);
+      const used = new Set(rows.map((item) => item.id));
+      let next = rows.length + 1;
+      while (used.has('I' + next)) next += 1;
+      data.framework.interfaces = rows.concat([{ id: 'I' + next, module: data.framework.modules?.[0]?.id || '', name: '新接口', method: 'GET', path: '/api/new', request: '', response: '', version: '1.0.0', auth: '', errors: [], idempotent: false }]);
+      ctx.repaint();
+    });
 
     const filesDetails = root.querySelector('.scaffold-files');
     if (filesDetails) filesDetails.addEventListener('toggle', () => { data._scaffoldFilesOpen = filesDetails.open; });
@@ -351,7 +440,18 @@ export function createArchitectureStep(ctx) {
         await ctx.refresh();
         ctx.goStep('progress');
       } catch (err) {
-        if (btn) { btn.disabled = false; btn.textContent = '确认架构'; }
+        if (btn) { btn.disabled = false; btn.textContent = '确认接口设计'; }
+        ctx.showError(err);
+      }
+    }
+
+    async function save() {
+      try {
+        await api('/api/v2/framework/save', { method: 'POST', body: { project: ctx.id, framework: ctx.data().framework } });
+        await api('/api/v2/architecture/save', { method: 'POST', body: { project: ctx.id, architecture: ctx.data().architecture } });
+        await ctx.refresh();
+        showToast('接口草稿已保存');
+      } catch (err) {
         ctx.showError(err);
       }
     }
@@ -373,7 +473,7 @@ export function createArchitectureStep(ctx) {
       else showToast('已生成 ' + count + ' 个文件并推送到 main');
     }
 
-    const actions = { scaffold, generate, refine, confirm };
+    const actions = { scaffold, generate, refine, confirm, save };
     root.querySelectorAll('[data-action]').forEach((btn) => {
       const action = btn.getAttribute('data-action');
       if (!actions[action]) return;

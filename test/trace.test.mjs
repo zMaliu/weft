@@ -1,4 +1,5 @@
 // 追溯与门禁总判定：任何实体都必须能向上问「为什么存在」、向下问「影响到谁」。
+import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';

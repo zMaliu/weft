@@ -2,6 +2,11 @@ node_modules/
 .DS_Store
 *.log
 .env
+test/.env
+data/backups/
+data/v2/agent/
+deploy/backups/
+*.pem
 data/runtime/*.json
 !data/runtime/.gitkeep
 data/projects/*.json
@@ -11,3 +16,5 @@ data/v2/projects/*.json
 data/v2/ideas/*.json
 !data/v2/ideas/.gitkeep
 data/v2/settings.json
+data/v2/workspaces/*
+!data/v2/workspaces/.gitkeep

@@ -17,6 +17,7 @@ function counts(tasks) {
     total: tasks.length,
     doing: tasks.filter((t) => t.status === 'doing').length,
     blocked: tasks.filter((t) => t.status === 'blocked').length,
+    done: tasks.filter((t) => t.status === 'done').length,
   };
 }
 
@@ -32,22 +33,31 @@ function issueLinkHTML(github, task) {
     Number(task.issue) + ' <span aria-hidden="true">↗</span></a>';
 }
 
-function taskRow(task, github) {
+function taskRow(task, github, editable, assignable, members) {
   const status = STATUS.some((s) => s.key === task.status) ? task.status : 'todo';
   const blocked = status === 'blocked';
-  return '<div class="task-row" data-task="' + esc(task.id) + '">' +
+  return '<div class="task-row" data-task="' + esc(task.id) + '" data-status="' + status + '">' +
     '<div class="task-main">' +
       '<span class="task-title-wrap">' +
         '<span class="task-title">' + esc(task.title || '未命名任务') + '</span>' +
         issueLinkHTML(github, task) +
       '</span>' +
-      '<input class="line-input task-assignee" data-task-assignee placeholder="负责人" value="' + esc(task.assignee || '') + '">' +
-      '<input class="line-input task-branch" data-task-branch placeholder="feat/order-create" value="' + esc(task.branch || '') + '">' +
-      '<select class="status-select" data-task-status aria-label="状态">' +
+      (assignable ? '<input class="line-input task-assignee" data-task-assignee aria-label="负责人" placeholder="负责人"' +
+        (members.length ? ' list="task-members"' : '') + ' value="' + esc(task.assignee || '') + '">' :
+        (task.assignee ? '<span class="task-assignee">' + esc(task.assignee) + '</span>' : '')) +
+      (editable ? '<input class="line-input task-branch" data-task-branch aria-label="协商后的分支" placeholder="分支由负责人与成员协商" value="' + esc(task.branch || '') + '">' :
+        (task.branch ? '<span class="task-branch">' + esc(task.branch) + '</span>' : '')) +
+      (editable ? '<select class="status-select" data-task-status aria-label="状态">' +
         STATUS.map((s) => '<option value="' + s.key + '"' + (s.key === status ? ' selected' : '') + '>' + s.label + '</option>').join('') +
-      '</select>' +
+        '</select>' : '<span class="status-select" data-task-status-text>' + STATUS.find((item) => item.key === status).label + '</span>') +
     '</div>' +
-    '<input class="line-input blocker-input" data-task-blocker placeholder="阻塞原因" value="' + esc(task.blocker || '') + '"' +
+    (editable ? '<div class="task-ai-work"><div class="task-ai-field"><textarea class="line-input task-ai-instruction" data-task-ai-instruction rows="2" maxlength="4000" aria-label="AI 编码要求" placeholder="描述这项任务希望实现的改动…"></textarea>' +
+      '<small class="task-ai-hint"><span>输入修改要求，AI 会创建待审核 PR</span><span data-task-ai-count>0/4000</span></small></div>' +
+      '<button type="button" class="btn btn--text" data-action="ai-task" disabled>AI 实现</button></div>' : '') +
+    (task.aiRun ? '<div class="task-ai-result"><a href="' + esc(task.aiRun.prUrl || '#') + '" target="_blank" rel="noopener">AI PR #' + Number(task.aiRun.pr || 0) + ' · ' + esc(task.aiRun.branch || '') + ' ↗</a>' +
+      (task.aiRun.summary ? '<p>' + esc(task.aiRun.summary) + '</p>' : '') +
+      (task.aiRun.notes ? '<p class="review-hint">' + esc(task.aiRun.notes) + '</p>' : '') + '</div>' : '') +
+    '<input class="line-input blocker-input" data-task-blocker aria-label="阻塞原因" placeholder="阻塞原因" value="' + esc(task.blocker || '') + '"' + (editable ? '' : ' readonly') +
       (blocked ? '' : ' hidden') + '>' +
   '</div>';
 }
@@ -76,74 +86,25 @@ function taskPlanPreviewHTML(data, busy) {
         '<input class="line-input plan-title" data-plan-field="title" value="' + esc(task.title || '') + '" placeholder="任务标题"' + disabled + '>' +
         '<select class="line-select plan-module" data-plan-field="module"' + disabled + '>' + planModuleOptions(data, task.module) + '</select>' +
         '<input class="line-input plan-assignee" data-plan-field="assignee" value="' + esc(task.assignee || '') + '" placeholder="负责人"' + disabled + '>' +
-        '<input class="line-input plan-branch" data-plan-field="branch" value="' + esc(task.branch || '') + '" placeholder="分支"' + disabled + '>' +
+        '<input class="line-input plan-branch" data-plan-field="branch" value="' + esc(task.branch || '') + '" placeholder="与任务成员协商后填写"' + disabled + '>' +
         '<select class="line-select plan-estimate" data-plan-field="estimate"' + disabled + '>' +
           [1, 2, 3, 5, 8, 13].map((n) => '<option value="' + n + '"' + (Number(task.estimate) === n ? ' selected' : '') + '>' + n + ' 点</option>').join('') +
         '</select>' +
       '</div>').join('') + '</div>' +
     '<input class="line-input task-plan-instruction" data-plan-instruction placeholder="让 AI 调整：说明调整方向（可选）"' + (busy ? ' disabled' : '') + '>' +
     '<div class="task-plan-actions">' +
-      '<button type="button" class="btn btn--text" data-action="apply-plan"' + (busy ? ' disabled' : '') + '>应用</button>' +
+      '<button type="button" class="btn" data-action="apply-plan"' + (busy ? ' disabled' : '') + '>应用任务草稿</button>' +
       '<button type="button" class="btn btn--text" data-action="discard-plan"' + (busy ? ' disabled' : '') + '>丢弃</button>' +
       '<button type="button" class="btn btn--text" data-action="regenerate-plan"' + (busy ? ' disabled' : '') + '>让 AI 调整</button>' +
     '</div>' +
   '</section>';
 }
 
-function splitModules(value) {
-  return String(value || '').split(/[，,]/).map((v) => v.trim()).filter(Boolean);
-}
-
-function teamHTML(data, open) {
-  const members = data.team && Array.isArray(data.team.members) ? data.team.members : [];
-  return '<details class="team-panel"' + (open ? ' open' : '') + '>' +
-    '<summary><span class="field-label mono">团队</span>' +
-      '<span class="team-count mono">' + members.length + ' 人</span></summary>' +
-    '<div class="team-body">' +
-      '<label class="team-description"><span class="field-label mono">团队成员说明</span>' +
-        '<textarea class="line-input team-description-input" rows="3" data-team-description placeholder="写下所有成员与职能，AI 分工/任务规划会参考">' + esc(data.team && data.team.description || '') + '</textarea>' +
-      '</label>' +
-      '<div class="team-selects">' +
-        '<label class="team-reviewer"><span class="field-label mono">项目负责人</span>' +
-          '<select class="line-select" data-team-owner>' +
-            '<option value=""' + (!(data.team && data.team.owner) ? ' selected' : '') + '>未指定</option>' +
-            members.map((m) => '<option value="' + esc(m.name) + '"' + (data.team && data.team.owner === m.name ? ' selected' : '') + '>' + esc(m.name) + '</option>').join('') +
-          '</select>' +
-        '</label>' +
-        '<label class="team-reviewer"><span class="field-label mono">人工复核员</span>' +
-          '<select class="line-select" data-team-reviewer>' +
-            '<option value=""' + (!(data.team && data.team.reviewer) ? ' selected' : '') + '>未指定</option>' +
-            members.map((m) => '<option value="' + esc(m.name) + '"' + (data.team && data.team.reviewer === m.name ? ' selected' : '') + '>' + esc(m.name) + '</option>').join('') +
-          '</select>' +
-        '</label>' +
-      '</div>' +
-      '<p class="team-leads mono">负责人：' + esc((data.team && data.team.owner) || '未指定') + ' · 复核员：' + esc((data.team && data.team.reviewer) || '未指定') + '</p>' +
-      '<p class="team-permission-note mono">只有项目负责人使用 Weft 管理 AI 与框架；普通成员只通过 GitHub PR 参与。</p>' +
-      (members.length
-        ? '<div class="team-list">' + members.map((member, index) =>
-            '<div class="team-row" data-team-index="' + index + '">' +
-              '<input class="line-input team-name" data-team-name placeholder="姓名" value="' + esc(member.name || '') + '">' +
-              '<input class="line-input team-role" data-team-role placeholder="角色 / 擅长模块" value="' + esc(member.role || '') + '">' +
-              '<input class="line-input team-modules" data-team-modules placeholder="负责模块（可选）" value="' + esc((member.modules || []).join('，')) + '">' +
-              '<button type="button" class="btn btn--text btn--danger" data-delete-member>删除</button>' +
-            '</div>').join('') + '</div>'
-        : '<p class="empty-line">还没有成员。</p>') +
-      '<button type="button" class="btn btn--text add-row" data-add-member>＋ 添加成员</button>' +
-      '<div class="team-actions">' +
-        '<button type="button" class="btn btn--text" data-action="save-team">保存团队</button>' +
-        '<button type="button" class="btn btn--text" data-action="assign-tasks">AI 分工</button>' +
-      '</div>' +
-    '</div>' +
-  '</details>';
-}
-
 function numbersHTML(data) {
-  const tasks = tasksOf(data);
-  const c = data.stats && typeof data.stats.tasks === 'number'
-    ? { total: data.stats.tasks, doing: data.stats.doing, blocked: data.stats.blocked }
-    : counts(tasks);
+  const c = counts(tasksOf(data));
   return '<div class="numbers">' +
     '<div class="number"><b data-num="total">' + c.total + '</b><span class="mono">总数</span></div>' +
+    '<div class="number"><b data-num="done">' + c.done + '</b><span class="mono">已完成</span></div>' +
     '<div class="number"><b data-num="doing">' + c.doing + '</b><span class="mono">进行中</span></div>' +
     '<div class="number"><b data-num="blocked">' + c.blocked + '</b><span class="mono">阻塞</span></div>' +
   '</div>';
@@ -206,7 +167,7 @@ function branchesHTML(github) {
   return summary + fold;
 }
 
-function githubHTML(github, sync, connected, tasks, paused) {
+function githubHTML(github, sync, connected, tasks, paused, owner, workspaceAdmin) {
   if (github) {
     const openPulls = (github.pulls || []).filter((p) => p.state === 'open').length;
     const commits = (github.commits || []).slice(0, 3);
@@ -239,17 +200,17 @@ function githubHTML(github, sync, connected, tasks, paused) {
         ? '<p class="github-warn">实时更新未开启：' + esc(shortError(github.webhookError)) + '（每 1 分钟自动同步）</p>'
         : '') +
       '<p class="github-paused"' + (paused ? '' : ' hidden') + '>有未保存修改，已暂停自动刷新任务</p>' +
-      (missingIssues > 0
+      (owner && missingIssues > 0
         ? '<div class="github-actions"><button type="button" class="btn btn--text" data-action="gh-issues">同步任务到 GitHub Issues</button></div>'
         : '') +
       '<div class="github-foot">' +
         '<span class="mono">' + (running ? '同步中…' : '每 1 分钟自动刷新') + '</span>' +
-        '<button type="button" class="btn btn--text" data-action="gh-sync"' + (running ? ' disabled' : '') + '>' +
-          (running ? '同步中…' : '同步') + '</button>' +
+        (owner ? '<button type="button" class="btn btn--text" data-action="gh-sync"' + (running ? ' disabled' : '') + '>' +
+          (running ? '同步中…' : '同步') + '</button>' : '') +
       '</div>' +
     '</section>';
   }
-  if (connected) {
+  if (connected && workspaceAdmin && owner) {
     return '<section class="github-block">' +
       '<div class="github-line">' +
         '<span class="field-label mono">GitHub</span>' +
@@ -263,7 +224,7 @@ function githubHTML(github, sync, connected, tasks, paused) {
     '<div class="github-line">' +
       '<span class="field-label mono">GitHub</span>' +
       '<span class="github-meta">连接 GitHub 才能建仓库</span>' +
-      '<a class="btn btn--text" href="#/settings">去设置</a>' +
+      (workspaceAdmin ? '<a class="btn btn--text" href="#/settings">去设置</a>' : '') +
     '</div>' +
   '</section>';
 }
@@ -309,7 +270,7 @@ function latestReviewForPr(reviews, pr) {
 
 function findingsHTML(review) {
   const findings = Array.isArray(review.findings) ? review.findings : [];
-  if (!findings.length) return '<p class="review-empty">没有发现问题。</p>';
+  if (!findings.length) return '<p class="review-empty">' + (review.verdict === 'pass' ? '没有发现问题。' : '报告未列出具体问题。') + '</p>';
   const visible = findings.slice(0, 5);
   const extra = findings.slice(5);
   return '<div class="finding-list">' +
@@ -319,10 +280,11 @@ function findingsHTML(review) {
   (extra.length ? '<button type="button" class="btn btn--text" data-action="more-findings">更多 ' + extra.length + ' 条</button>' : '');
 }
 
-function humanReviewHTML(review, reviewer) {
+function humanReviewHTML(review, pr) {
   if (!review) return '';
-  const verdict = reviewVerdict(review.verdict);
-  const aiPass = verdict.tone === 'pass';
+  if (!review.commit || !review.baseCommit || (pr.headSha && review.commit !== pr.headSha)) {
+    return '<p class="review-hint">当前代码版本需要重新审核。</p>';
+  }
   const merged = review.status === 'merged';
   const approved = merged || review.status === 'approved' || Boolean(review.human && review.human.approved);
   const reviewId = esc(review.id);
@@ -335,29 +297,29 @@ function humanReviewHTML(review, reviewer) {
       (review.human && review.human.at ? ' · ' + esc(fmtWhen(review.human.at)) : '') + '</span>' +
       '<button type="button" class="btn btn--text" data-action="merge-review" data-review="' + reviewId + '" title="使用 merge commit 合并">合并到 ' + esc(review.base || 'main') + '（merge commit）</button>';
   } else {
-    actions = '<button type="button" class="btn btn--text" data-action="approve-review" data-review="' + reviewId + '"' + (aiPass ? '' : ' disabled title="AI 审核未通过"') + '>复核通过</button>' +
+    actions = '<button type="button" class="btn" data-action="approve-review" data-review="' + reviewId + '">负责人通过</button>' +
       '<button type="button" class="btn btn--text" data-action="reject-review" data-review="' + reviewId + '">退回</button>';
   }
-  const hint = !merged && !aiPass
-    ? '<p class="review-hint">AI 审核未通过，需先返修并重新审核后才能人工复核通过。</p>'
+  const hint = !merged && (review.verdict !== 'pass' || review.stats?.partial)
+    ? '<p class="review-hint">' + (review.stats?.partial ? 'AI 仅查看了部分差异。' : '') + '负责人可在检查代码后说明理由并通过。</p>'
     : '';
   return '<div class="review-human-actions">' +
-    (reviewer ? '<span class="reviewer-label mono">复核员：' + esc(reviewer) + '</span>' : '') +
     actions + '</div>' +
     (review.human && review.human.note ? '<p class="review-human-note">复核备注：' + esc(review.human.note) + '</p>' : '') +
     hint;
 }
 
-function prReviewHTML(pr, review, related, reviewer, busy) {
+function prReviewHTML(pr, review, related, canReview, busy) {
   const verdict = review ? reviewVerdict(review.verdict) : null;
   const status = review ? reviewStatus(review.status) : null;
   return '<article class="pr-card" data-pr="' + Number(pr.number) + '">' +
     '<div class="pr-head">' +
       '<a class="pr-title" href="' + esc(pr.url || '#') + '" target="_blank" rel="noopener">#' + Number(pr.number) + ' ' + esc(pr.title || '未命名 PR') + ' <span aria-hidden="true">↗</span></a>' +
       '<span class="pr-branch mono">' + esc(pr.head || '—') + ' → ' + esc(pr.base || '—') + '</span>' +
-      '<button type="button" class="btn btn--text" data-action="review-pr" data-pr="' + Number(pr.number) + '"' + (busy ? ' disabled' : '') + '>' +
+      (canReview ? '<button type="button" class="btn" data-action="view-diff" data-pr="' + Number(pr.number) + '">查看代码变更</button>' +
+      '<button type="button" class="btn btn--primary" data-action="review-pr" data-pr="' + Number(pr.number) + '"' + (busy ? ' disabled' : '') + '>' +
         (busy ? '审核中…' : 'AI 审核') +
-      '</button>' +
+      '</button>' : '') +
     '</div>' +
     (related.length ? '<p class="pr-tasks mono">关联任务：' + related.map(esc).join('、') + '</p>' : '') +
     (review
@@ -369,7 +331,7 @@ function prReviewHTML(pr, review, related, reviewer, busy) {
           '</div>' +
           (review.summary ? '<p class="review-summary">' + esc(review.summary) + '</p>' : '') +
           findingsHTML(review) +
-          humanReviewHTML(review, reviewer) +
+          (canReview ? humanReviewHTML(review, pr) : '') +
         '</div>'
       : '<p class="review-empty">还没有 AI 审核。</p>') +
   '</article>';
@@ -381,14 +343,13 @@ function reviewHTML(data, busy) {
   const pulls = (Array.isArray(github.pulls) ? github.pulls : []).filter((p) => p && p.state === 'open');
   const reviews = Array.isArray(data.reviews) ? data.reviews : [];
   const tasks = tasksOf(data);
-  const reviewer = (data.team && data.team.reviewer) || '';
   const items = pulls.map((pr) => {
     const related = tasks.filter((task) => task.branch && pr.head && task.branch === pr.head).map((task) => task.title);
     const review = latestReviewForPr(reviews, pr);
-    return prReviewHTML(pr, review, related, reviewer, busy);
+    return prReviewHTML(pr, review, related, data.access.canReview, busy);
   }).join('');
   return '<section class="review-block">' +
-    '<div class="review-head"><span class="field-label mono">代码审核</span>' +
+    '<div class="review-head"><span class="field-label mono">拉取请求</span>' +
       '<span class="review-base mono">' + pulls.length + ' 个打开 PR</span></div>' +
     (pulls.length
       ? '<div class="pr-list">' + items + '</div>'
@@ -396,20 +357,99 @@ function reviewHTML(data, busy) {
   '</section>';
 }
 
+function openDiff(root, project, number) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'work-dialog diff-dialog';
+  dialog.setAttribute('aria-labelledby', 'pr-diff-title');
+  dialog.innerHTML = '<div class="work-compose"><div class="work-compose-head"><h2 id="pr-diff-title">PR #' + number + ' 代码变更</h2>' +
+    '<button type="button" class="work-close" aria-label="关闭代码变更">×</button></div><div data-diff-body aria-live="polite"></div></div>';
+  const tools = dialog.querySelector('[data-diff-body]');
+  const controller = new AbortController();
+  let headSha = '';
+  let baseSha = '';
+  async function load(page) {
+    tools.textContent = '正在读取代码差异…';
+    try {
+      const data = await api('/api/v2/project/review/diff?' + new URLSearchParams({ id: project, pr: number, page }), { signal: controller.signal });
+      if (headSha && (data.pr.headSha !== headSha || data.pr.baseSha !== baseSha)) throw new Error('PR 已更新。请关闭后重新打开代码变更。');
+      ({ headSha, baseSha } = data.pr);
+      const files = data.files.map((file) => {
+        const lines = file.patch.split('\n').map((line) => {
+          const tone = line[0] === '+' ? 'diff-add' : line[0] === '-' ? 'diff-remove' : line.startsWith('@@') ? 'diff-hunk' : '';
+          return '<span' + (tone ? ' class="' + tone + '"' : '') + '>' + esc(line) + '</span>';
+        }).join('\n');
+        return '<details name="pr-diff-file"><summary><strong>' + esc(file.filename) + '</strong><span>+' + file.additions + ' / −' + file.deletions + '</span></summary>' +
+          (file.patch ? '<pre tabindex="0"><code>' + lines + '</code></pre>' : '<p>GitHub 未提供这个文件的文本差异。</p>') +
+          (file.truncated ? '<p>仅显示差异前 50,000 字符。</p>' : '') + '</details>';
+      }).join('');
+      tools.innerHTML = '<p class="review-meta">' + esc(data.pr.head) + ' → ' + esc(data.pr.base) + ' · ' + esc(headSha.slice(0, 12)) + '</p>' +
+        '<div class="diff-files">' + (files || '<p>没有代码变更。</p>') + '</div>' +
+        ((page > 1 || data.hasNext) ? '<div class="focus-panel-actions">' +
+          (page > 1 ? '<button class="btn" type="button" data-diff-prev>上一页</button>' : '') +
+          (data.hasNext ? '<button class="btn" type="button" data-diff-next>下一页</button>' : '') + '</div>' : '');
+      tools.querySelector('[data-diff-prev]')?.addEventListener('click', () => load(page - 1));
+      tools.querySelector('[data-diff-next]')?.addEventListener('click', () => load(page + 1));
+    } catch (err) {
+      if (!controller.signal.aborted) tools.textContent = err.message;
+    }
+  }
+  root.append(dialog);
+  dialog.querySelector('.work-close').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => { controller.abort(); dialog.remove(); }, { once: true });
+  dialog.showModal();
+  void load(1);
+}
+
+function workspaceStatus(workspace) {
+  return ({
+    not_initialized: '未启用', synced: '已同步', local_changes: '有本地修改', diverged: '分支已分叉',
+    ahead: '本地领先', behind: '有远端更新', error: '同步失败',
+  })[workspace?.status] || '待同步';
+}
+
+function workspaceHTML(data, owner, busy) {
+  const workspace = data.workspace || {};
+  const preview = data._preview || { running: false };
+  const branchRows = Array.isArray(data.github?.branches) ? data.github.branches : [];
+  const branchNames = [...new Set([workspace.branch, data.scaffold?.branch, data.github?.defaultBranch, ...branchRows.map((item) => item.name)].filter(Boolean))];
+  const previewBranch = data._previewBranch || data.scaffold?.branch || workspace.branch || data.github?.defaultBranch || 'main';
+  const files = Array.isArray(data._workspaceFiles) ? data._workspaceFiles : [];
+  const current = data._workspaceFile || null;
+  const fileList = files.length
+    ? '<div class="workspace-file-list">' + files.map((path) => '<button type="button" class="workspace-file mono' + (current?.path === path ? ' is-active' : '') + '" data-workspace-file="' + esc(path) + '">' + esc(path) + '</button>').join('') + '</div>'
+    : '<p class="empty-line">工作区文件会显示在这里。</p>';
+  const code = current
+    ? '<div class="workspace-code"><div class="workspace-code-path mono">' + esc(current.path) + '</div><pre><code>' + esc(current.content || '') + '</code></pre></div>'
+    : '<div class="workspace-code workspace-code--empty"><p>选择文件查看最新工作区内容。</p></div>';
+  return '<section class="workspace-block">' +
+    '<header class="workspace-head"><div><span class="field-label mono">Weft 工作区</span><p class="workspace-summary">' +
+      (workspace.enabled ? esc(workspace.message || workspaceStatus(workspace)) : '关联仓库后，在 Weft 中持续同步并查看代码。') +
+    '</p></div>' +
+    (workspace.enabled
+      ? '<div class="workspace-actions">' +
+        (owner ? '<label class="workspace-branch-label"><span class="sr-only">预览分支</span><select data-preview-branch aria-label="预览分支">' + branchNames.map((name) => '<option value="' + esc(name) + '"' + (name === (preview.running ? (preview.branch || workspace.branch || data.github?.defaultBranch || 'main') : previewBranch) ? ' selected' : '') + '>' + esc(name) + '</option>').join('') + '</select></label>' : '') +
+        (owner ? '<button type="button" class="btn btn--primary" data-action="preview-' + (preview.running ? 'stop' : 'start') + '"' + (busy ? ' disabled' : '') + '>' + (preview.running ? '停止预览' : '运行预览') + '</button>' : '') +
+        '<span class="workspace-state">' + esc(workspaceStatus(workspace)) + '</span>' + (owner ? '<button type="button" class="btn" data-action="workspace-sync"' + (busy ? ' disabled' : '') + '>立即同步</button>' : '') + '</div>'
+      : data.github && owner ? '<button type="button" class="btn btn--primary" data-action="workspace-enable"' + (busy ? ' disabled' : '') + '>启用并同步工作区</button>' : '') +
+    '</header>' +
+    (workspace.enabled ? '<p class="workspace-meta mono">分支 ' + esc(workspace.branch || '—') + ' · 本地领先 ' + Number(workspace.ahead || 0) + ' · 远端领先 ' + Number(workspace.behind || 0) + (workspace.syncedAt ? ' · 同步于 ' + esc(fmtWhen(workspace.syncedAt)) : '') + '</p>' : '') +
+    '<div class="workspace-browser">' + fileList + code + '</div>' +
+    (preview.running ? '<section class="workspace-preview"><div class="workspace-preview-head"><strong>运行中的页面</strong><span>基于启动预览时的工作区快照</span></div><iframe title="项目页面预览" sandbox="allow-scripts" referrerpolicy="no-referrer" src="' + esc(preview.url) + '"></iframe></section>' : '<p class="workspace-preview-hint">预览会在隔离容器中运行仓库的 npm dev 或 start 脚本。Vite 项目会自动适配代理路径。启动后使用代码快照，重新同步后需重新启动预览。</p>') +
+    (workspace.enabled && !files.length && !busy ? '<button type="button" class="btn btn--text" data-action="workspace-files">加载文件</button>' : '') +
+  '</section>';
+}
+
 export function createProgressStep(ctx) {
   const data = ctx.data();
   const tasks = tasksOf(data);
   const advice = data.progress && data.progress.advice;
-  if (!data.team) data.team = { members: [], updatedAt: null };
-  if (!Array.isArray(data.team.members)) data.team.members = [];
-  if (typeof data.team.description !== 'string') data.team.description = '';
-  if (typeof data.team.reviewer !== 'string') data.team.reviewer = '';
-  if (typeof data.team.owner !== 'string') data.team.owner = '';
-  if (data.team.reviewer && !data.team.members.some((m) => m.name === data.team.reviewer)) data.team.reviewer = '';
-  if (data.team.owner && !data.team.members.some((m) => m.name === data.team.owner)) data.team.owner = '';
-  const team = data.team;
-  let teamOpen = Boolean(data._teamOpen);
-  const dirtyTaskIds = new Set();
+  const owner = data.access.role === 'owner';
+  const taskEdits = ctx.taskEdits();
+  const canEdit = (task) => owner || data.access.editTasks.includes(task.module);
+  const editableTasks = tasks.some(canEdit);
+  for (const task of tasks) {
+    if (canEdit(task) && taskEdits.has(task.id)) Object.assign(task, taskEdits.get(task.id).fields);
+  }
   let github = data.github || null;
   let sync = null;
   let lastSyncedAt = github ? github.syncedAt : null;
@@ -424,33 +464,58 @@ export function createProgressStep(ctx) {
   }
 
   function cardHTML() {
-    return '<div id="github-card">' + githubHTML(github, sync, connected(), tasks, dirtyTaskIds.size > 0) + '</div>';
+    return '<div id="github-card">' + githubHTML(github, sync, connected(), tasks, taskEdits.size > 0, owner, ctx.workspaceAdmin()) + '</div>';
   }
 
   function html() {
+    const code = ctx.progressView() === 'code';
+    const workspaceView = ctx.progressView() === 'workspace';
+    const selector = '<label class="work-filter progress-view"><select data-progress-view aria-label="切换进度视图">' +
+      '<option value="tasks"' + (ctx.progressView() === 'tasks' ? ' selected' : '') + '>开发任务</option>' +
+      '<option value="workspace"' + (workspaceView ? ' selected' : '') + '>工作区代码</option>' +
+      '<option value="code"' + (code ? ' selected' : '') + '>代码审核</option></select></label>';
+    if (workspaceView) {
+      return '<section class="pane progress-pane"><header class="focus-panel-head"><h2>工作区代码</h2>' + selector + '</header>' +
+        workspaceHTML(data, owner, Boolean(ctx.job())) + '</section>';
+    }
+    if (code) {
+      return '<section class="pane progress-pane"><header class="focus-panel-head"><h2>代码审核</h2>' + selector + '</header>' +
+        reviewHTML(data, Boolean(ctx.job())) + (github ? '<details class="repository-activity"><summary>仓库活动</summary>' + cardHTML() + '</details>' : cardHTML()) + '</section>';
+    }
+    const needsModules = !data.framework?.modules?.length;
+    const hasPlan = owner && Boolean(data.taskPlanDraft?.tasks?.length);
+    const planButton = '<button type="button" class="btn ' + (tasks.length ? 'btn--text' : 'btn--primary') +
+      '" data-action="plan-tasks">AI 任务规划</button>';
     const tasksHTML = tasks.length
-      ? '<div class="task-list">' + tasks.map((task) => taskRow(task, github)).join('') + '</div>' +
-        '<div class="pane-actions">' +
-          '<button type="button" class="btn btn--primary" data-action="advice">AI 下一步建议</button>' +
-        '</div>' +
+      ? '<div class="task-list">' + tasks.map((task) => taskRow(task, github, canEdit(task), owner, data.team.members)).join('') + '</div>' +
+        (owner ? '<datalist id="task-members">' + data.team.members.map((member) => '<option value="' + esc(member.name) + '"></option>').join('') + '</datalist>' : '') +
+        '<p class="empty-line" data-task-no-results hidden>没有符合此状态的任务。</p>' +
+        (owner ? '<details class="task-tools"><summary>任务工具</summary>' +
+          '<button type="button" class="btn" data-action="advice">AI 下一步建议</button>' +
+          (data.team.members.length ? '<button type="button" class="btn" data-action="assign-tasks">AI 分工</button>' : '') + '</details>' : '') +
         adviceHTML(advice)
-      : '<p class="empty-line">框架里还没有任务。</p>';
+      : hasPlan ? '' : !owner ? '<p class="empty-line">项目还没有任务。</p>' : '<div class="task-start"><p><strong>还没有任务</strong><br>' +
+        (needsModules ? (github ? '先在功能设计里分析仓库或梳理模块，再拆出首批任务。' : '先在功能设计里补充模块，再拆出首批任务。')
+          : '根据现有模块生成任务草稿，确认后即可开始跟踪。') + '</p>' +
+        (needsModules ? '<button type="button" class="btn btn--primary" data-action="task-framework">前往功能设计</button>' : planButton) + '</div>';
+    const taskControls = tasks.length ? '<div class="task-controls">' +
+      '<label class="work-filter"><span class="sr-only">筛选任务状态</span><select data-task-filter>' +
+      '<option value="all">全部状态</option>' + STATUS.map(({ key, label }) =>
+        '<option value="' + key + '">' + label + '</option>').join('') + '</select></label>' +
+      (owner && !needsModules && !hasPlan ? planButton : '') + '</div>' : '';
     const taskHead = '<div class="task-head">' +
-      '<span class="task-section-title">任务</span>' +
-      '<button type="button" class="btn btn--text" data-action="plan-tasks"' + (ctx.job() ? ' disabled' : '') + '>AI 任务规划</button>' +
+      '<h2 class="task-section-title">任务</h2>' + taskControls +
     '</div>';
     return '<section class="pane progress-pane">' +
+      '<header class="focus-panel-head"><h2>开发任务</h2>' + selector + '</header>' +
       numbersHTML(data) +
-      teamHTML(data, teamOpen) +
       taskHead +
-      taskPlanPreviewHTML(data, Boolean(ctx.job() && String(ctx.job().label || '').indexOf('规划') >= 0)) +
+      (owner ? taskPlanPreviewHTML(data, Boolean(ctx.job())) : '') +
       tasksHTML +
-      cardHTML() +
-      reviewHTML(data, Boolean(ctx.job() && String(ctx.job().label || '').indexOf('审核') >= 0)) +
       '<p class="task-auto-note" id="task-auto-note" hidden>任务状态已自动更新</p>' +
-      (tasks.length
+      (editableTasks
         ? '<div class="pane-footer">' +
-            '<button type="button" class="btn btn--text" data-action="save"' + (dirtyTaskIds.size ? '' : ' disabled') + '>保存进度</button>' +
+            '<button type="button" class="btn btn--primary" data-action="save"' + (taskEdits.size ? '' : ' disabled') + '>保存进度</button>' +
           '</div>'
         : '') +
     '</section>';
@@ -459,24 +524,32 @@ export function createProgressStep(ctx) {
   function refreshNumbers() {
     if (!stepRoot) return;
     const c = counts(tasks);
-    const totalEl = stepRoot.querySelector('[data-num="total"]');
-    const doingEl = stepRoot.querySelector('[data-num="doing"]');
-    const blockedEl = stepRoot.querySelector('[data-num="blocked"]');
-    if (totalEl) totalEl.textContent = c.total;
-    if (doingEl) doingEl.textContent = c.doing;
-    if (blockedEl) blockedEl.textContent = c.blocked;
+    stepRoot.querySelectorAll('[data-num]').forEach((number) => { number.textContent = c[number.dataset.num]; });
+  }
+
+  function filterTasks() {
+    const filter = stepRoot?.querySelector('[data-task-filter]');
+    if (!filter) return;
+    let visible = 0;
+    for (const row of stepRoot.querySelectorAll('[data-task]')) {
+      row.hidden = filter.value !== 'all' && row.dataset.status !== filter.value && !taskEdits.has(row.dataset.task);
+      if (!row.hidden) visible += 1;
+    }
+    stepRoot.querySelector('[data-task-no-results]').hidden = visible > 0;
   }
 
   function updateDirtyUI() {
     if (!stepRoot) return;
     const hint = stepRoot.querySelector('.github-paused');
-    if (hint) hint.hidden = dirtyTaskIds.size === 0;
+    if (hint) hint.hidden = taskEdits.size === 0;
     const saveBtn = stepRoot.querySelector('[data-action="save"]');
-    if (saveBtn) saveBtn.disabled = dirtyTaskIds.size === 0;
+    if (saveBtn) saveBtn.disabled = taskEdits.size === 0;
   }
 
-  function markDirty(taskId) {
-    dirtyTaskIds.add(taskId);
+  function markDirty(task, field) {
+    const edit = taskEdits.get(task.id) || { fields: {} };
+    edit.fields[field] = task[field];
+    taskEdits.set(task.id, edit);
     updateDirtyUI();
   }
 
@@ -517,6 +590,7 @@ export function createProgressStep(ctx) {
     } catch {
       return;
     }
+    if (!stepRoot?.isConnected) return;
     const freshTasks = res && res.framework && Array.isArray(res.framework.tasks) ? res.framework.tasks : [];
     let statusChanged = false;
     for (const fresh of freshTasks) {
@@ -525,12 +599,15 @@ export function createProgressStep(ctx) {
       const local = tasks.find((t) => t.id === fresh.id);
       if (!local) continue;
       const editing = row.contains(document.activeElement);
-      if (dirtyTaskIds.has(fresh.id) || editing) continue;
+      if (taskEdits.has(fresh.id) || editing) continue;
       if (local.status !== fresh.status) {
         local.status = fresh.status;
         statusChanged = true;
+        row.dataset.status = fresh.status;
         const select = row.querySelector('[data-task-status]');
         if (select) select.value = STATUS.some((s) => s.key === fresh.status) ? fresh.status : 'todo';
+        const text = row.querySelector('[data-task-status-text]');
+        if (text) text.textContent = STATUS.find((item) => item.key === fresh.status)?.label || '待办';
         const blocker = row.querySelector('[data-task-blocker]');
         if (blocker) {
           const blocked = local.status === 'blocked';
@@ -545,6 +622,7 @@ export function createProgressStep(ctx) {
     }
     if (statusChanged) {
       refreshNumbers();
+      filterTasks();
       showAutoNote();
       updateDirtyUI();
     }
@@ -555,8 +633,9 @@ export function createProgressStep(ctx) {
     refreshing = true;
     try {
       const res = await api('/api/v2/project/github?id=' + encodeURIComponent(ctx.id));
-      if (!res) return;
+      if (!res || !stepRoot?.isConnected) return;
       const nextGithub = res.github || null;
+      const pullsChanged = JSON.stringify(github?.pulls || []) !== JSON.stringify(nextGithub?.pulls || []);
       const nextSyncedAt = nextGithub ? nextGithub.syncedAt : null;
       const syncedChanged = Boolean(nextSyncedAt && nextSyncedAt !== lastSyncedAt);
       github = nextGithub;
@@ -566,11 +645,15 @@ export function createProgressStep(ctx) {
         lastSyncedAt = nextSyncedAt;
         await refreshTasksFromServer();
       }
-      const card = stepRoot ? stepRoot.querySelector('#github-card') : document.getElementById('github-card');
+      if (pullsChanged && ctx.progressView() === 'code' && !ctx.job() && !stepRoot.querySelector('dialog[open]')) {
+        ctx.repaint();
+        return;
+      }
+      const card = stepRoot?.querySelector('#github-card');
       if (!card) return;
       const oldFold = card.querySelector('.branch-fold');
       const foldOpen = Boolean(oldFold && oldFold.open);
-      card.innerHTML = githubHTML(github, sync, connected(), tasks, dirtyTaskIds.size > 0);
+      card.innerHTML = githubHTML(github, sync, connected(), tasks, taskEdits.size > 0, owner, ctx.workspaceAdmin());
       const nextFold = card.querySelector('.branch-fold');
       if (nextFold && foldOpen) nextFold.open = true;
       bindGithubActions(card);
@@ -669,6 +752,89 @@ export function createProgressStep(ctx) {
 
   function bind(root) {
     stepRoot = root;
+    root.querySelector('[data-progress-view]')?.addEventListener('change', (event) => ctx.setProgressView(event.target.value));
+    root.querySelector('[data-action="task-framework"]')?.addEventListener('click', () => ctx.goStep('framework'));
+    async function loadWorkspaceFiles(selectedPath = '') {
+      try {
+        const list = await api('/api/v2/project/workspace/files?id=' + encodeURIComponent(ctx.id));
+        data._workspaceFiles = Array.isArray(list.files) ? list.files : [];
+        const path = selectedPath || data._workspaceFiles[0] || '';
+        data._workspaceFile = path
+          ? await api('/api/v2/project/workspace/files?id=' + encodeURIComponent(ctx.id) + '&path=' + encodeURIComponent(path))
+          : null;
+        ctx.repaint();
+      } catch (err) {
+        ctx.showError(err);
+      }
+    }
+    if (ctx.progressView() === 'workspace' && data.workspace?.enabled && !Array.isArray(data._workspaceFiles)) {
+      void loadWorkspaceFiles();
+    }
+    if (ctx.progressView() === 'workspace' && data.workspace?.enabled && !data._preview) {
+      api('/api/v2/project/workspace/preview?id=' + encodeURIComponent(ctx.id))
+        .then((result) => { data._preview = result.preview; ctx.repaint(); })
+        .catch(() => { data._preview = { running: false }; });
+    }
+    root.querySelectorAll('[data-workspace-file]').forEach((button) => {
+      button.addEventListener('click', () => { void loadWorkspaceFiles(button.dataset.workspaceFile); });
+    });
+    root.querySelector('[data-preview-branch]')?.addEventListener('change', (event) => {
+      data._previewBranch = event.currentTarget.value;
+    });
+    async function workspaceAction(action, button) {
+      if (!button || button.disabled) return;
+      button.disabled = true;
+      const label = button.textContent;
+      button.textContent = action === 'enable' ? '正在创建工作区…' : '正在同步…';
+      try {
+        const result = await api(action === 'enable' ? '/api/v2/project/workspace' : '/api/v2/project/workspace/sync', {
+          method: 'POST', body: { project: ctx.id },
+        });
+        data.workspace = result.workspace;
+        data._workspaceFiles = undefined;
+        await loadWorkspaceFiles();
+        showToast(action === 'enable' ? 'Weft 工作区已启用' : '工作区同步完成');
+      } catch (err) {
+        button.disabled = false;
+        button.textContent = label;
+        await ctx.refresh().catch(() => {});
+        ctx.showError(err);
+      }
+    }
+    root.querySelector('[data-action="workspace-enable"]')?.addEventListener('click', (event) => workspaceAction('enable', event.currentTarget));
+    root.querySelector('[data-action="workspace-sync"]')?.addEventListener('click', (event) => workspaceAction('sync', event.currentTarget));
+    root.querySelector('[data-action="workspace-files"]')?.addEventListener('click', () => { void loadWorkspaceFiles(); });
+    root.querySelectorAll('[data-action="preview-start"], [data-action="preview-stop"]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        if (button.disabled) return;
+        button.disabled = true;
+        const starting = button.dataset.action === 'preview-start';
+        button.textContent = starting ? '正在准备隔离环境…' : '正在停止…';
+        try {
+          const result = await api('/api/v2/project/workspace/preview' + (starting ? '' : '?id=' + encodeURIComponent(ctx.id)), {
+            method: starting ? 'POST' : 'DELETE',
+            body: starting ? { project: ctx.id, branch: data._previewBranch && data._previewBranch !== data.workspace?.branch ? data._previewBranch : '' } : undefined,
+            timeout: starting ? 240000 : 25000,
+          });
+          data._preview = result.preview;
+          ctx.repaint();
+        } catch (err) {
+          button.disabled = false;
+          button.textContent = starting ? '运行预览' : '停止预览';
+          ctx.showError(err);
+        }
+      });
+    });
+    const taskFilter = root.querySelector('[data-task-filter]');
+    if (taskFilter) {
+      taskFilter.value = ctx.taskFilter();
+      if (!taskFilter.value) taskFilter.value = 'all';
+      taskFilter.addEventListener('change', () => {
+        ctx.setTaskFilter(taskFilter.value);
+        filterTasks();
+      });
+      filterTasks();
+    }
     if (ctx.job()) {
       root.querySelectorAll('button, input, select').forEach((el) => { el.disabled = true; });
     }
@@ -682,6 +848,7 @@ export function createProgressStep(ctx) {
       if (select && task) {
         select.addEventListener('change', () => {
           task.status = STATUS.some((s) => s.key === select.value) ? select.value : 'todo';
+          row.dataset.status = task.status;
           if (blocker) {
             if (task.status === 'blocked') {
               blocker.removeAttribute('hidden');
@@ -690,95 +857,54 @@ export function createProgressStep(ctx) {
               blocker.setAttribute('hidden', '');
             }
           }
-          markDirty(task.id);
+          markDirty(task, 'status');
           refreshNumbers();
         });
       }
       if (blocker && task) {
         blocker.addEventListener('input', () => {
           task.blocker = blocker.value;
-          markDirty(task.id);
+          markDirty(task, 'blocker');
         });
       }
       if (assignee && task) {
         assignee.addEventListener('input', () => {
           task.assignee = assignee.value;
-          markDirty(task.id);
+          markDirty(task, 'assignee');
         });
       }
       if (branch && task) {
         branch.addEventListener('input', () => {
           task.branch = branch.value;
-          markDirty(task.id);
+          markDirty(task, 'branch');
+        });
+      }
+      const aiButton = row.querySelector('[data-action="ai-task"]');
+      if (aiButton && task) {
+        const instructionField = row.querySelector('[data-task-ai-instruction]');
+        const count = row.querySelector('[data-task-ai-count]');
+        instructionField?.addEventListener('input', () => {
+          const value = instructionField.value.trim();
+          if (count) count.textContent = instructionField.value.length + '/4000';
+          aiButton.disabled = !value || instructionField.value.length > 4000;
+        });
+        aiButton.addEventListener('click', async () => {
+          const instruction = instructionField?.value.trim() || '';
+          if (!instruction) { showToast('请先写下希望 AI 完成的改动', 'error'); instructionField?.focus(); return; }
+          if (instruction.length > 4000) { showToast('修改要求不能超过 4000 个字符', 'error'); instructionField?.focus(); return; }
+          if (aiButton.disabled) return;
+          const branchName = task.branch || data.workspace?.branch || data.github?.defaultBranch || 'main';
+          const result = await ctx.runJob({
+            label: 'AI 正在实现任务并创建审核 PR',
+            start: () => api('/api/v2/project/ai-task', { method: 'POST', body: { project: ctx.id, task: task.id, branch: branchName, instruction } }),
+          });
+          if (!result) return;
+          await ctx.refresh();
+          showToast('AI 已创建待审核 PR', 'ok', '#' + (result.aiRun?.pr || ''));
         });
       }
     });
 
-    const teamPanel = root.querySelector('.team-panel');
-    if (teamPanel) {
-      teamPanel.addEventListener('toggle', () => { teamOpen = teamPanel.open; data._teamOpen = teamOpen; });
-    }
-    const teamDescription = root.querySelector('[data-team-description]');
-    if (teamDescription) teamDescription.addEventListener('input', () => { team.description = teamDescription.value; });
-    const teamOwner = root.querySelector('[data-team-owner]');
-    if (teamOwner) teamOwner.addEventListener('change', () => { team.owner = teamOwner.value; });
-    const teamReviewer = root.querySelector('[data-team-reviewer]');
-    if (teamReviewer) teamReviewer.addEventListener('change', () => { team.reviewer = teamReviewer.value; });
-    root.querySelectorAll('.team-row').forEach((row) => {
-      const index = Number(row.getAttribute('data-team-index'));
-      const member = team.members[index];
-      if (!member) return;
-      const nameInput = row.querySelector('[data-team-name]');
-      const roleInput = row.querySelector('[data-team-role]');
-      const modulesInput = row.querySelector('[data-team-modules]');
-      if (nameInput) nameInput.addEventListener('input', () => { member.name = nameInput.value; });
-      if (roleInput) roleInput.addEventListener('input', () => { member.role = roleInput.value; });
-      if (modulesInput) modulesInput.addEventListener('input', () => { member.modules = splitModules(modulesInput.value); });
-    });
-    const addMember = root.querySelector('[data-add-member]');
-    if (addMember) {
-      addMember.addEventListener('click', () => {
-        team.members.push({ name: '', role: '', modules: [] });
-        teamOpen = true;
-        data._teamOpen = true;
-        ctx.repaint();
-      });
-    }
-    root.querySelectorAll('[data-delete-member]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const row = btn.closest('.team-row');
-        if (!row) return;
-        const index = Number(row.getAttribute('data-team-index'));
-        const removed = team.members[index];
-        team.members.splice(index, 1);
-        if (removed && removed.name === team.reviewer) team.reviewer = '';
-        if (removed && removed.name === team.owner) team.owner = '';
-        teamOpen = true;
-        data._teamOpen = true;
-        ctx.repaint();
-      });
-    });
-    const saveTeamBtn = root.querySelector('[data-action="save-team"]');
-    if (saveTeamBtn) {
-      saveTeamBtn.addEventListener('click', async () => {
-        if (saveTeamBtn.disabled) return;
-        saveTeamBtn.disabled = true;
-        try {
-          const members = team.members.map((m) => ({ name: String(m.name || '').trim(), role: String(m.role || '').trim(), modules: m.modules || [] })).filter((m) => m.name);
-          const description = String(team.description || '').trim();
-          const reviewer = String(team.reviewer || '').trim();
-          const owner = String(team.owner || '').trim();
-          const res = await api('/api/v2/project/team', { method: 'POST', body: { project: ctx.id, members, description, reviewer, owner } });
-          showToast('团队已保存');
-          ctx.data().team = (res && res.team) || { members, description, reviewer, owner, updatedAt: new Date().toISOString() };
-          data._teamOpen = true;
-          ctx.repaint();
-        } catch (err) {
-          saveTeamBtn.disabled = false;
-          ctx.showError(err);
-        }
-      });
-    }
     const assignBtn = root.querySelector('[data-action="assign-tasks"]');
     if (assignBtn) {
       assignBtn.addEventListener('click', async () => {
@@ -837,6 +963,11 @@ export function createProgressStep(ctx) {
         if (applyPlan.disabled) return;
         const draft = ctx.data().taskPlanDraft;
         if (!draft || !Array.isArray(draft.tasks)) return;
+        const planned = draft.tasks.filter((task) => String(task.title || '').trim());
+        const keptIds = new Set(planned.map((task) => task.id));
+        const keptTitles = new Set(planned.map((task) => task.title.trim().toLowerCase()));
+        const removed = tasks.filter((task) => !keptIds.has(task.id) && !keptTitles.has(task.title.toLowerCase()));
+        if (removed.length && !window.confirm('应用后，当前任务列表会移除 ' + removed.length + ' 项任务。要应用这份草稿吗？')) return;
         applyPlan.disabled = true;
         try {
           await api('/api/v2/project/plan-tasks/apply', { method: 'POST', body: { project: ctx.id, tasks: draft.tasks } });
@@ -867,10 +998,18 @@ export function createProgressStep(ctx) {
     }
 
     async function saveTasks() {
-      return api('/api/v2/progress/save', {
+      if (!taskEdits.size) return;
+      const edits = [...taskEdits].map(([id, edit]) => ({ id, ...edit.fields }));
+      const next = await api('/api/v2/project/tasks', {
         method: 'POST',
-        body: { project: ctx.id, tasks: ctx.data().framework.tasks || [] },
+        body: { project: ctx.id, tasks: edits },
       });
+      for (const edit of edits) {
+        const local = taskEdits.get(edit.id);
+        for (const [field, value] of Object.entries(edit)) if (local?.fields[field] === value) delete local.fields[field];
+        if (local && !Object.keys(local.fields).length) taskEdits.delete(edit.id);
+      }
+      return next;
     }
 
     const saveBtn = root.querySelector('[data-action="save"]');
@@ -881,7 +1020,6 @@ export function createProgressStep(ctx) {
         saveBtn.textContent = '保存中…';
         try {
           await saveTasks();
-          dirtyTaskIds.clear();
           showToast('进度已保存');
           await ctx.refresh();
         } catch (err) {
@@ -894,6 +1032,10 @@ export function createProgressStep(ctx) {
 
     bindGithubActions(root);
     updateDirtyUI();
+
+    root.querySelectorAll('[data-action="view-diff"]').forEach((button) => {
+      button.addEventListener('click', () => openDiff(root, ctx.id, Number(button.dataset.pr)));
+    });
 
     root.querySelectorAll('[data-action="review-pr"]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -916,15 +1058,20 @@ export function createProgressStep(ctx) {
         if (!reviewId) return;
         btn.disabled = true;
         try {
-          const reviewer = (ctx.data().team && ctx.data().team.reviewer) || '';
-          const body = { project: ctx.id, review: reviewId, approved };
-          if (reviewer) body.by = reviewer;
+          const review = ctx.data().reviews.find((item) => item.id === reviewId);
+          let note = '';
+          if (approved && (review?.verdict !== 'pass' || review?.stats?.partial)) {
+            note = window.prompt('说明你决定继续合并的理由。')?.trim() || '';
+            if (!note) return;
+          }
+          const body = { project: ctx.id, review: reviewId, approved, note };
           await api('/api/v2/project/review/human', { method: 'POST', body });
           showToast(approved ? '人工复核已通过' : '已退回返修');
           await ctx.refresh();
         } catch (err) {
-          btn.disabled = false;
           ctx.showError(err);
+        } finally {
+          btn.disabled = false;
         }
       });
     });
@@ -933,10 +1080,11 @@ export function createProgressStep(ctx) {
         if (btn.disabled) return;
         const reviewId = btn.getAttribute('data-review');
         if (!reviewId) return;
+        if (!window.confirm('确认将此 PR 合并到默认分支？')) return;
         btn.disabled = true;
         try {
           await api('/api/v2/project/review/merge', { method: 'POST', body: { project: ctx.id, review: reviewId } });
-          showToast('已合并到 main');
+          showToast('PR 已合并');
           await ctx.refresh();
         } catch (err) {
           btn.disabled = false;

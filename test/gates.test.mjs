@@ -1,6 +1,7 @@
 // 这份测试测的不是页面，是判据本身。
 // 一个「判据系统」如果不能区分「通过」和「卡住」，它就只是个装饰。
 
+import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';

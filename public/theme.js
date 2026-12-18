@@ -1,6 +1,6 @@
 (function () {
-  var KEY = 'weft-theme';
-  var COOKIE = 'weft_theme';
+  var KEY = 'mlserver-theme';
+  var COOKIE = 'mlserver_theme';
   var root = document.documentElement;
   var media = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
   function stored() {
@@ -35,7 +35,7 @@
   function save(theme) {
     try { localStorage.setItem(KEY, theme); } catch (error) {}
     var secure = location.protocol === 'https:' ? '; Secure' : '';
-    var domain = '';
+    var domain = /(^|\.)mlserver\.us\.ci$/.test(location.hostname) ? '; Domain=.mlserver.us.ci' : '';
     document.cookie = COOKIE + '=' + theme + '; Path=/; Max-Age=31536000; SameSite=Lax' + secure + domain;
   }
   apply(saved() || system());
@@ -52,5 +52,9 @@
     save(next);
     apply(next);
   });
-  document.addEventListener('DOMContentLoaded', function () { labels(root.dataset.theme); });
+  document.addEventListener('DOMContentLoaded', function () {
+    labels(root.dataset.theme);
+    var header = document.getElementById('site-header');
+    if (header) new MutationObserver(function () { labels(root.dataset.theme); }).observe(header, { childList: true });
+  });
 })();

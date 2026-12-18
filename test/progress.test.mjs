@@ -1,4 +1,5 @@
 // 进度分母为 0（刚生成的草稿项目）时必须给出 0 与可读结论，而不是 NaN。
+import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';

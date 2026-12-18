@@ -1,6 +1,7 @@
 // v2 AI 离线测试：不打网络、不读 .env、不打印凭据。
 // 覆盖五个函数的 schema 校验通过/失败、失败重试一次（带具体错误）、输入守卫与 round 收敛规则。
 
+import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -162,8 +163,8 @@ test('validateClarify：合法问题通过；不足 3 条 / 缺 why / 选项不�
   assert.match(joined, /不要重复已经问过的问题/);
 });
 
-test('validateClarify：第 3 轮强制 done=true 且 questions=[]', () => {
-  const r = validateClarify(fixtureClarify(), { round: 3, previous: [] });
+test('validateClarify：第 8 轮强制 done=true 且 questions=[]', () => {
+  const r = validateClarify(fixtureClarify(), { round: 8, previous: [] });
   assert.deepEqual(r.errors, []);
   assert.equal(r.node.done, true);
   assert.deepEqual(r.node.questions, []);
@@ -228,7 +229,7 @@ test('validateAdvice：3~5 条建议 + 0~3 条风险通过；数量与空句失�
 test('askClarify：合法输出原样返回，prompt 带上想法/轮次/历史回答', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureClarify())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await askClarify({ idea: '做一个邻里团购小程序', name: '邻里团购', round: 1, previous: [{ q: '给谁用？', a: '团长与邻居' }] });
       assert.deepEqual(Object.keys(result).sort(), ['done', 'note', 'questions']);
       assert.equal(result.questions.length, 3);
@@ -237,18 +238,18 @@ test('askClarify：合法输出原样返回，prompt 带上想法/轮次/历史�
       assert.match(user, /邻里团购/);
       assert.match(user, /第 1 轮/);
       assert.match(user, /团长与邻居/);
-      assert.ok(!JSON.stringify(result).includes('sk-test-v2-key'));
+      assert.ok(!JSON.stringify(result).includes('deepseek-fixture-v2-key'));
     });
   } finally {
     stub.restore();
   }
 });
 
-test('askClarify：第 3 轮即使模型还想追问，也强制 done=true 且 questions=[]', async () => {
+test('askClarify：第 8 轮即使模型还想追问，也强制 done=true 且 questions=[]', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureClarify())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
-      const result = await askClarify({ idea: '想法', round: 3, previous: [] });
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
+      const result = await askClarify({ idea: '想法', round: 8, previous: [] });
       assert.equal(stub.calls.length, 1);
       assert.equal(result.done, true);
       assert.deepEqual(result.questions, []);
@@ -262,7 +263,7 @@ test('askClarify：第一次输出不合法 → 带错误重试一次；两次�
   const broken = { questions: [{ id: 'Q1', q: '只有一个问题', why: '理由', options: ['A', 'B'] }], done: false, note: '' };
   const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureClarify())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await askClarify({ idea: '想法', round: 1, previous: [] });
       assert.equal(stub.calls.length, 2);
       assert.equal(result.questions.length, 3);
@@ -276,7 +277,7 @@ test('askClarify：第一次输出不合法 → 带错误重试一次；两次�
 
   const alwaysBroken = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => askClarify({ idea: '想法', round: 1, previous: [] }),
         (err) => {
@@ -300,7 +301,7 @@ test('askClarify：第一次输出不合法 → 带错误重试一次；两次�
 test('summarize：合法画像返回 {summary}，prompt 带上问答', async () => {
   const stub = stubDeepSeek([JSON.stringify({ summary: fixtureSummary() })]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await summarize({ idea: '做一个邻里团购小程序', name: '邻里团购', qa: [{ q: '给谁用？', a: '团长与邻居' }] });
       assert.deepEqual(Object.keys(result), ['summary']);
       assert.equal(result.summary.users, '社区团长与邻居');
@@ -317,7 +318,7 @@ test('summarize：画像不合法两次 → AiError(422) 带具体错误', async
   const broken = JSON.stringify({ summary: { users: '', goal: '', inScope: [], outOfScope: [], constraints: [], success: [] } });
   const stub = stubDeepSeek([broken, broken]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => summarize({ idea: '想法', qa: [] }),
         (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
@@ -335,7 +336,7 @@ test('summarize：画像不合法两次 → AiError(422) 带具体错误', async
 test('generateFramework：合法框架返回 {framework}，prompt 带上画像与人类补充要求', async () => {
   const stub = stubDeepSeek([JSON.stringify({ framework: fixtureFramework() })]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await generateFramework({ idea: '做一个邻里团购小程序', summary: fixtureSummary(), instruction: '不要做购物车' });
       assert.deepEqual(Object.keys(result), ['framework']);
       assert.equal(result.framework.modules.length, 3);
@@ -356,7 +357,7 @@ test('generateFramework：非法框架两次 → AiError(422)，detail.errors �
   const broken = JSON.stringify({ framework: bad });
   const stub = stubDeepSeek([broken, broken]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => generateFramework({ idea: '想法', summary: fixtureSummary() }),
         (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
@@ -378,7 +379,7 @@ test('refineFramework：返回精修后的完整框架，prompt 带上现有框�
 
   const stub = stubDeepSeek([JSON.stringify({ framework: refined })]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await refineFramework({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework(), instruction: '加上到店提醒' });
       assert.equal(result.framework.modules.length, 4);
       assert.deepEqual(result.framework.modules.slice(0, 3).map((m) => m.id), ['M1', 'M2', 'M3']);
@@ -397,7 +398,7 @@ test('refineFramework：返回精修后的完整框架，prompt 带上现有框�
 test('adviseProgress：合法建议返回 {advice}，prompt 带上画像与框架', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureAdvice())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await adviseProgress({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework() });
       assert.deepEqual(Object.keys(result), ['advice']);
       assert.equal(result.advice.items.length, 3);
@@ -415,7 +416,7 @@ test('adviseProgress：建议不足 3 条两次 → AiError(422)', async () => {
   const broken = JSON.stringify({ advice: { items: ['只给一条'], risks: [] } });
   const stub = stubDeepSeek([broken, broken]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => adviseProgress({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework() }),
         (err) => err instanceof AiError && err.status === 422 && err.detail.errors.some((e) => /advice.items/.test(e))
@@ -439,7 +440,7 @@ test('输入守卫：空 idea / 非法 round / 缺 summary / 缺 framework 都�
       (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_IDEA_REQUIRED'
     );
     await assert.rejects(
-      () => askClarify({ idea: '想法', round: 4 }),
+      () => askClarify({ idea: '想法', round: 9 }),
       (err) => err instanceof AiError && err.status === 400 && err.code === 'AI_ROUND_INVALID'
     );
     await assert.rejects(
@@ -556,7 +557,7 @@ test('validateIdeaAnalysis：合法分析通过；verdict / 必填 / 数组数�
 test('validateIdea：合法输出返回 {analysis}；两次不合法 → AiError(422)', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureIdeaAnalysis())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await validateIdea({ idea: '做一个邻里团购小程序', name: '邻里团购' });
       assert.deepEqual(Object.keys(result), ['analysis']);
       assert.equal(result.analysis.verdict, 'caution');
@@ -571,7 +572,7 @@ test('validateIdea：合法输出返回 {analysis}；两次不合法 → AiError
   const broken = JSON.stringify({ analysis: { verdict: 'maybe', summary: '', targetUsers: '' } });
   const badStub = stubDeepSeek([broken, broken]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => validateIdea({ idea: '想法' }),
         (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
@@ -615,7 +616,7 @@ test('validateArchitecture：合法架构通过；数量 / 目录重复或非法
 test('generateArchitecture：合法输出返回 {architecture}，prompt 带上画像/框架/补充要求', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureArchitecture())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await generateArchitecture({
         idea: '做一个邻里团购小程序',
         summary: fixtureSummary(),
@@ -642,7 +643,7 @@ test('generateArchitecture：非法架构两次 → AiError(422)，detail 指向
   const broken = JSON.stringify({ architecture: bad });
   const stub = stubDeepSeek([broken, broken]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => generateArchitecture({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework() }),
         (err) => err instanceof AiError && err.status === 422 &&
@@ -662,7 +663,7 @@ test('refineArchitecture：在现有架构上精修，prompt 带上现有架构�
   refined.layers.push({ name: '集成层', responsibility: '对接微信登录与支付', folders: ['src/integrations'] });
   const stub = stubDeepSeek([JSON.stringify({ architecture: refined })]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await refineArchitecture({
         idea: '想法',
         summary: fixtureSummary(),
@@ -686,7 +687,7 @@ test('refineArchitecture：在现有架构上精修，prompt 带上现有架构�
 test('adviseProgress：可选 github 会进 prompt 并影响建议；不传 github 保持旧行为', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureAdvice()), JSON.stringify(fixtureAdvice())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const withGithub = await adviseProgress({
         idea: '想法',
         summary: fixtureSummary(),
@@ -834,7 +835,7 @@ test('validateRepositoryAnalysis：合法分析通过；数量/字段/重复/不
 test('analyzeRepository：合法输出返回 {analysis}，prompt 带上 repo/tree/README/已有模块', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureRepoAnalysis())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await analyzeRepository({
         repo: 'laozhou/linli-group-buy',
         tree: fixtureRepoTree(),
@@ -868,7 +869,7 @@ test('analyzeRepository：首次输出路径不存在 → 带错误重试一次'
   broken.folders[0].path = 'src/not-in-tree';
   const stub = stubDeepSeek([JSON.stringify({ analysis: broken }), JSON.stringify(fixtureRepoAnalysis())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await analyzeRepository({ repo: 'a/b', tree: fixtureRepoTree(), readme: '', languages: {} });
       assert.equal(stub.calls.length, 2, '路径不存在应触发一次修复重试');
       assert.equal(result.analysis.folders.length, 6);
@@ -887,7 +888,7 @@ test('analyzeRepository：两次输出都不合法 → AiError(422)，detail 带
   const payload = JSON.stringify({ analysis: broken });
   const stub = stubDeepSeek([payload, payload]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => analyzeRepository({ repo: 'a/b', tree: fixtureRepoTree(), readme: '', languages: {} }),
         (err) => {
@@ -1022,7 +1023,7 @@ test('validateScaffold：files 不足 5 个 / 总大小超限 被拒', () => {
 test('generateScaffold：合法输出返回 {scaffold}，prompt 带上技术栈/接口/架构目录', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureScaffold())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await generateScaffold({
         idea: '做一个邻里团购小程序',
         summary: fixtureSummary(),
@@ -1049,7 +1050,7 @@ test('generateScaffold：首次输出不合法 → 带错误重试一次；两�
   broken.files = broken.files.slice(0, 3);
   const stub = stubDeepSeek([JSON.stringify({ scaffold: broken }), JSON.stringify(fixtureScaffold())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await generateScaffold({
         idea: '想法',
         summary: fixtureSummary(),
@@ -1066,7 +1067,7 @@ test('generateScaffold：首次输出不合法 → 带错误重试一次；两�
 
   const badStub = stubDeepSeek([JSON.stringify({ scaffold: broken }), JSON.stringify({ scaffold: broken })]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => generateScaffold({ idea: '想法', summary: fixtureSummary(), framework: fixtureFramework(), architecture: fixtureArchitecture().architecture }),
         (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
@@ -1124,7 +1125,7 @@ test('reviewCode：合法输出返回 {review}，prompt 带上 diff 与模块业
   const diff = 'diff --git a/src/routes/orders.js b/src/routes/orders.js\n+ export function createOrder() { /* TODO */ }';
   const stub = stubDeepSeek([JSON.stringify(fixtureReview())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await reviewCode({
         repo: 'laozhou/linli-group-buy',
         branch: 'feat/orders',
@@ -1153,7 +1154,7 @@ test('reviewCode：首次不合法 → 重试一次；两次不合法 → 422', 
   const broken = { review: { verdict: 'maybe', summary: '', findings: [] } };
   const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureReview())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await reviewCode({ diff: 'diff --git a/x b/x', framework: fixtureFramework() });
       assert.equal(stub.calls.length, 2);
       assert.equal(result.review.verdict, 'needs_work');
@@ -1164,7 +1165,7 @@ test('reviewCode：首次不合法 → 重试一次；两次不合法 → 422', 
 
   const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => reviewCode({ diff: 'diff --git a/x b/x', framework: fixtureFramework() }),
         (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
@@ -1284,7 +1285,7 @@ test('validateScenarioSuggestions：合法通过；数量/未知模块/priority/
 test('suggestScenarios：合法输出返回 {scenarios}，prompt 带上画像/模块/已有场景', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureScenarioSuggestions())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await suggestScenarios({
         idea: '做一个邻里团购小程序',
         summary: fixtureSummary(),
@@ -1323,7 +1324,7 @@ test('suggestScenarios：缺 modules 400，不发请求；首次 priority 非法
   broken.scenarios[0].priority = 'P2';
   const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureScenarioSuggestions())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await suggestScenarios({ idea: '想法', summary: fixtureSummary(), modules: fixtureModules() });
       assert.equal(stub.calls.length, 2);
       assert.equal(result.scenarios.length, 5);
@@ -1335,7 +1336,7 @@ test('suggestScenarios：缺 modules 400，不发请求；首次 priority 非法
 
   const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => suggestScenarios({ idea: '想法', summary: fixtureSummary(), modules: fixtureModules() }),
         (err) => err instanceof AiError && err.status === 422 && err.detail.errors.some((e) => /priority/.test(e))
@@ -1371,7 +1372,7 @@ test('validateChecklistSuggestions：合法通过；缺模块/未知模块/条�
 test('suggestChecklists：合法输出返回 {modules}，prompt 带上模块职责与角色', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureChecklistSuggestions())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await suggestChecklists({ modules: fixtureModules() });
       assert.deepEqual(Object.keys(result), ['modules']);
       assert.equal(result.modules.length, 3);
@@ -1405,7 +1406,7 @@ test('suggestChecklists：缺 modules 400；首次缺模块→重试，两次非
   broken.modules = broken.modules.slice(0, 2);
   const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureChecklistSuggestions())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await suggestChecklists({ modules: fixtureModules() });
       assert.equal(stub.calls.length, 2);
       assert.equal(result.modules.length, 3);
@@ -1417,7 +1418,7 @@ test('suggestChecklists：缺 modules 400；首次缺模块→重试，两次非
 
   const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => suggestChecklists({ modules: fixtureModules() }),
         (err) => err instanceof AiError && err.status === 422 && err.detail.errors.some((e) => /没有生成审核清单/.test(e))
@@ -1444,7 +1445,7 @@ test('analyzeRepository：模块可带 reviewChecklist（3~6 条），prompt 要
 
   const stub = stubDeepSeek([JSON.stringify(fixtureRepoAnalysisWithChecklists())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await analyzeRepository({ repo: 'a/b', tree: fixtureRepoTree(), readme: '', languages: {} });
       assert.equal(result.analysis.modules[0].reviewChecklist.length, 3);
       const system = stub.messages(0).find((m) => m.role === 'system').content;
@@ -1518,7 +1519,7 @@ test('validateAssignments：合法通过；未知/重复 taskId、非成员、�
 test('assignTasks：合法输出返回 {assignments}，prompt 带上模块清单/团队/任务', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureAssignments())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const input = fixtureAssignTasksInput();
       const result = await assignTasks(input);
       assert.deepEqual(Object.keys(result), ['assignments']);
@@ -1560,7 +1561,7 @@ test('assignTasks：首次非团队/漏任务 → 重试一次；两次不合法
   broken.assignments[0].assignee = '编造的人';
   const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureAssignments())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await assignTasks(fixtureAssignTasksInput());
       assert.equal(stub.calls.length, 2);
       assert.equal(result.assignments.length, 3);
@@ -1572,7 +1573,7 @@ test('assignTasks：首次非团队/漏任务 → 重试一次；两次不合法
 
   const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => assignTasks(fixtureAssignTasksInput()),
         (err) => err instanceof AiError && err.status === 422 && err.code === 'AI_VALIDATION' &&
@@ -1617,7 +1618,7 @@ test('validatePlannedTasks：合法通过；数量/未知模块/非成员/estima
 test('planTasks：合法输出返回 {tasks}，prompt 带上现有任务与补充要求', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixturePlannedTasks())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await planTasks({
         modules: fixtureModules(),
         team: fixtureTeam(),
@@ -1638,12 +1639,28 @@ test('planTasks：合法输出返回 {tasks}，prompt 带上现有任务与补�
   }
 });
 
+test('planTasks：个人项目可规划任务，缺少团队成员时负责人留空', async () => {
+  const proposed = fixturePlannedTasks();
+  const unassigned = { tasks: proposed.tasks.map((task) => ({ ...task, assignee: '' })) };
+  const stub = stubDeepSeek([JSON.stringify(proposed), JSON.stringify(unassigned)]);
+  try {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
+      const result = await planTasks({ modules: fixtureModules() });
+      assert.equal(result.tasks.length, unassigned.tasks.length);
+      assert.ok(result.tasks.every((task) => task.assignee === ''));
+    });
+    assert.equal(stub.calls.length, 2);
+  } finally {
+    stub.restore();
+  }
+});
+
 test('planTasks：首次分支非法 → 重试一次；两次不合法 → 422；缺 modules 400', async () => {
   const broken = clone(fixturePlannedTasks());
   broken.tasks[0].branch = 'Feat Order Create';
   const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixturePlannedTasks())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await planTasks({ modules: fixtureModules(), team: fixtureTeam() });
       assert.equal(stub.calls.length, 2);
       assert.equal(result.tasks.length, 3);
@@ -1655,7 +1672,7 @@ test('planTasks：首次分支非法 → 重试一次；两次不合法 → 422�
 
   const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => planTasks({ modules: fixtureModules(), team: fixtureTeam() }),
         (err) => err instanceof AiError && err.status === 422 && err.detail.errors.some((e) => /branch/.test(e))
@@ -1684,7 +1701,7 @@ test('reviewCode：prompt 带上模块 aiRole 与 reviewChecklist（逐条核对
   const framework = { modules: fixtureModules() };
   const stub = stubDeepSeek([JSON.stringify(fixtureReview())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await reviewCode({
         repo: 'a/b',
         branch: 'feat/orders',
@@ -1738,7 +1755,7 @@ test('generateFramework/refineFramework/generateScaffold：constraints 进入 pr
     JSON.stringify({ framework: fixtureFramework() }),
   ]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await generateFramework({ idea: '想法', summary: fixtureSummary(), constraints: '只能用 Node.js + SQLite，禁止云服务' });
       const frameworkUser = stub.messages(0).find((m) => m.role === 'user').content;
       assert.match(frameworkUser, /技术约束/);
@@ -1800,7 +1817,7 @@ test('analyzeRepository：可反推 scenarios（5~15），合法通过；旧输�
 test('analyzeRepository：真实输出带 scenarios，prompt 要求从代码/README 反推', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureRepoAnalysisWithScenarios())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await analyzeRepository({ repo: 'a/b', tree: fixtureRepoTree(), readme: '', languages: {} });
       assert.equal(result.analysis.scenarios.length, 5);
       assert.ok(result.analysis.scenarios.every((s) => ['P0', 'P1'].includes(s.priority)));
@@ -1882,7 +1899,7 @@ test('validateAskIdeaQuestions：合法通过；数量/空字段/id/重复旧问
 test('askIdea：合法输出返回 {questions}，多轮 prompt 带上之前的问答', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureAskIdeaQuestions())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await askIdea({ idea: '做一个邻里团购小程序', name: '邻里团购', round: 3, previous: fixtureIdeaQaRounds() });
       assert.deepEqual(Object.keys(result), ['questions']);
       assert.equal(result.questions.length, 3);
@@ -1902,7 +1919,7 @@ test('askIdea：合法输出返回 {questions}，多轮 prompt 带上之前的�
 test('askIdea：第 5 轮 prompt 要求收尾问题；缺 idea / round 非法 400 不发网', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureAskIdeaQuestions())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await askIdea({ idea: '想法', round: 5, previous: fixtureIdeaQaRounds() });
       const user = stub.messages(0).find((m) => m.role === 'user').content;
       assert.match(user, /最后一轮/);
@@ -1935,7 +1952,7 @@ test('askIdea：首次重复旧问题 → 重试一次；两次不合法 → 422
   broken.questions[0].question = '这个产品给谁用？';
   const stub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(fixtureAskIdeaQuestions())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const result = await askIdea({ idea: '想法', round: 2, previous: fixtureIdeaQaRounds() });
       assert.equal(stub.calls.length, 2);
       assert.equal(result.questions.length, 3);
@@ -1947,7 +1964,7 @@ test('askIdea：首次重复旧问题 → 重试一次；两次不合法 → 422
 
   const badStub = stubDeepSeek([JSON.stringify(broken), JSON.stringify(broken)]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       await assert.rejects(
         () => askIdea({ idea: '想法', round: 2, previous: fixtureIdeaQaRounds() }),
         (err) => err instanceof AiError && err.status === 422 && err.detail.errors.some((e) => /不要重复之前轮次问过的问题/.test(e))
@@ -1962,7 +1979,7 @@ test('askIdea：首次重复旧问题 → 重试一次；两次不合法 → 422
 test('validateIdea：传 qa 时 prompt 含问答证据，不传 qa 保持旧 prompt', async () => {
   const stub = stubDeepSeek([JSON.stringify(fixtureIdeaAnalysis()), JSON.stringify(fixtureIdeaAnalysis())]);
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test-v2-key' }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'deepseek-fixture-v2-key' }, async () => {
       const withQa = await validateIdea({ idea: '做一个邻里团购小程序', name: '邻里团购', qa: fixtureIdeaQaRounds() });
       assert.equal(withQa.analysis.verdict, 'caution');
       const withQaUser = stub.messages(0).find((m) => m.role === 'user').content;

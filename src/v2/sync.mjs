@@ -1,8 +1,11 @@
 // GitHub 自动同步：后台定时刷新所有已关联仓库（提交/PR/元信息），
 // 并在打开项目时做 stale-while-revalidate。
 
-import { createProjectFromGithub, deleteProject, findProjectByGithub, listGithubProjectDocs, readProject, saveGithub, saveProject } from './store.mjs';
-import { ensureWebhook, getRepoExtras, githubStatus, listIssues, listUserRepos, syncBranches, syncRepo } from './github.mjs';
+import { createProjectFromGithub, deleteProject, findProjectByGithub, listGithubProjectDocs, readProject, updateProject, projectMember, projectOwnerLogin, v2Error, V2_DIR } from './store.mjs';
+import { ensureWebhook, getRepoExtras, githubStatus, listIssues, listRepoCollaborators, listUserRepos, syncBranches, syncRepo } from './github.mjs';
+import { syncWorkspace } from './workspace.mjs';
+import { copyFile, mkdir, chmod } from 'node:fs/promises';
+import { join } from 'node:path';
 
 const state = {
   running: false,
@@ -19,13 +22,7 @@ export function githubSyncState() {
   return { ...state };
 }
 
-async function updateTasksFromIssues(doc) {
-  let issues = null;
-  try {
-    issues = await listIssues(doc.github.fullName);
-  } catch {
-    return;
-  }
+function applyIssues(doc, issues) {
   const tasks = doc.framework.tasks || [];
   let changed = false;
   if (tasks.length === 0) {
@@ -44,7 +41,7 @@ async function updateTasksFromIssues(doc) {
       changed = true;
     }
   } else {
-    const commitMentions = (num) => (doc.github.commits || []).some((c) => String(c.message || '').includes('#' + num));
+    const commitMentions = (num) => (doc.github.commits || []).some((c) => new RegExp('(^|[^A-Za-z0-9])#' + Number(num) + '(?![0-9])').test(String(c.message || '')));
     for (const task of tasks) {
       if (!task.issue) continue;
       const issue = issues.find((x) => x.number === task.issue);
@@ -58,65 +55,146 @@ async function updateTasksFromIssues(doc) {
       }
     }
   }
-  if (changed) await saveProject(doc);
+  return changed;
+}
+
+async function updateTasksFromIssues(doc) {
+  const { fullName } = doc.github;
+  let issues;
+  try {
+    issues = await listIssues(fullName);
+  } catch {
+    return doc;
+  }
+  return updateProject(doc.project.id, (current) => {
+    if (current.project.archived || current.github?.fullName !== fullName) return false;
+    return applyIssues(current, issues);
+  });
 }
 
 async function ensureWebhookFor(doc) {
+  const fullName = doc.github.fullName;
+  let patch;
   try {
     // 每次都确认 hook 还在：仓库改名/转移后旧 hook 会被 GitHub 删除。
-    const hook = await ensureWebhook(doc.github.fullName);
-    if (doc.github.webhookId !== hook.id || doc.github.webhookUrl !== hook.url || doc.github.webhookError) {
-      doc.github = { ...doc.github, webhookId: hook.id, webhookUrl: hook.url, webhookError: null };
-      await saveGithub(doc, doc.github);
-    }
+    const hook = await ensureWebhook(fullName);
+    patch = { webhookId: hook.id, webhookUrl: hook.url, webhookError: null };
   } catch (err) {
-    if (doc.github.webhookError !== err.message) {
-      doc.github = { ...doc.github, webhookError: err.message };
-      await saveGithub(doc, doc.github);
-    }
+    patch = { webhookError: err.message };
   }
+  const next = await updateProject(doc.project.id, (current) => {
+    if (current.project.archived || current.github?.fullName !== fullName) return false;
+    if (Object.entries(patch).every(([key, value]) => current.github[key] === value)) return false;
+    Object.assign(current.github, patch);
+  });
+  doc.github = next.github;
+}
+
+export async function syncProjectTeam(doc) {
+  if (!doc.github) throw v2Error(400, '请先关联 GitHub 仓库');
+  const fullName = doc.github.fullName;
+  const collaborators = await listRepoCollaborators(fullName);
+  return updateProject(doc.project.id, (current) => {
+    if (current.github?.fullName !== fullName) throw v2Error(409, '仓库已更新，请重新同步团队');
+    const team = current.team;
+    const owner = projectOwnerLogin(current);
+    const ownerId = team.members.find((member) => member.login.toLowerCase() === owner)?.githubId;
+    const roster = [...collaborators];
+    if (!roster.some((member) => member.login.toLowerCase() === owner || (ownerId && member.githubId === ownerId))) {
+      roster.unshift({ githubId: ownerId || 0, login: owner, name: owner });
+    }
+    team.members = roster.map((member) => {
+      const previous = projectMember(current, { id: member.githubId, login: member.login });
+      return { role: '', modules: [], editModules: [], editTasks: [], ...previous, ...member, name: previous?.name || member.name };
+    });
+    const ownerRecord = team.members.find((member) => ownerId ? member.githubId === ownerId : member.login.toLowerCase() === owner);
+    team.owner = ownerRecord?.name || owner;
+    team.ownerLogin = ownerRecord?.login || owner;
+    team.githubSyncedAt = new Date().toISOString();
+  });
 }
 
 async function syncOne(doc) {
+  if (doc.project.archived) return doc.github;
+  const previousFullName = doc.github.fullName;
   try {
-    const previousFullName = doc.github.fullName;
     const [repo, branches] = await Promise.all([
       syncRepo(doc.github),
       syncBranches(doc.github.fullName, doc.github.branches).catch(() => doc.github.branches || []),
     ]);
     const renamed = previousFullName && repo.fullName && previousFullName.toLowerCase() !== repo.fullName.toLowerCase();
-    doc.github = { ...doc.github, ...repo, branches, syncError: null, lastAttemptAt: new Date().toISOString() };
-    if (renamed) {
-      // 仓库改名/转移后旧 webhook 会失效，重新注册。
-      doc.github.webhookId = 0;
-      doc.github.webhookUrl = null;
-      doc.github.webhookError = null;
+    const latest = await updateProject(doc.project.id, (current) => {
+      if (current.project.archived || current.github?.fullName !== previousFullName) return false;
+      current.github = { ...current.github, ...repo, branches, syncError: null, lastAttemptAt: new Date().toISOString() };
+      if (renamed) {
+        const previousOwner = previousFullName.split('/')[0].toLowerCase();
+        if (projectOwnerLogin(current) === previousOwner && repo.owner.toLowerCase() !== previousOwner) {
+          current.team.owner = repo.owner;
+          current.team.ownerLogin = repo.owner;
+          current.team.githubSyncedAt = null;
+        }
+        current.github.webhookId = 0;
+        current.github.webhookUrl = null;
+        current.github.webhookError = null;
+      }
+      if (current.project.origin?.kind === 'github') {
+        if (current.project.name.includes('/')) current.project.name = repo.fullName;
+        current.project.origin.repo = repo.fullName;
+      }
+    });
+    if (latest.project.archived || latest.github?.fullName !== repo.fullName) return latest.github;
+    const updated = await updateTasksFromIssues(latest);
+    if (!updated.project.archived && updated.github?.fullName === repo.fullName) {
+      const lastTeamSync = Date.parse(updated.team.githubSyncedAt || '') || 0;
+      if (Date.now() - lastTeamSync > 5 * 60 * 1000) await syncProjectTeam(updated).catch(() => {});
+      await ensureWebhookFor(updated);
+      if (updated.workspace?.enabled) {
+        try {
+          const result = await syncWorkspace(updated, { initialize: true });
+          const { path: workspacePath, ...workspace } = result;
+          void workspacePath;
+          await updateProject(updated.project.id, (current) => { current.workspace = workspace; });
+        } catch (error) {
+          await updateProject(updated.project.id, (current) => {
+            current.workspace.status = 'error';
+            current.workspace.message = String(error.message || '工作区同步失败').slice(0, 500);
+          }).catch(() => {});
+        }
+      }
     }
-    if (doc.project.origin && doc.project.origin.kind === 'github') {
-      // GitHub 导入的项目名跟随 owner/repo（改名/转移后同步更新）。
-      if (String(doc.project.name).includes('/') && doc.project.name !== repo.fullName) doc.project.name = repo.fullName;
-      doc.project.origin.repo = repo.fullName;
-    }
-    await saveGithub(doc, doc.github);
-    await updateTasksFromIssues(doc);
-    await ensureWebhookFor(doc);
-    return doc.github;
+    return updated.github;
   } catch (err) {
+    const latest = await readProject(doc.project.id);
+    if (!latest || latest.project.archived || latest.github?.fullName !== previousFullName) throw err;
     const missing = err.status === 404;
-    doc.github = {
-      ...doc.github,
-      syncError: missing ? '仓库已在 GitHub 删除或无权访问' : err.message,
-      repoMissing: missing,
-      missingSince: missing ? (doc.github.missingSince || new Date().toISOString()) : null,
-      lastAttemptAt: new Date().toISOString(),
-    };
-    const isImportedMirror = doc.project.origin && doc.project.origin.kind === 'github';
-    const hasLocalWork = (doc.framework.tasks || []).length > 0 || (doc.progress.decisions || []).length > 0;
+    const isImportedMirror = latest.project.origin?.kind === 'github';
+    const summary = latest.clarify.summary;
+    const hasLocalWork = Boolean(
+      (summary && (summary.users || summary.goal || summary.inScope.length || summary.outOfScope.length || summary.constraints.length || summary.success.length)) ||
+      latest.clarify.qa.length || latest.clarify.questions.length || latest.framework.modules.length || latest.framework.tech.length ||
+      latest.framework.interfaces.length || latest.framework.tasks.length || latest.architecture.layers.length || latest.architecture.folders.length ||
+      latest.architecture.decisions.length || latest.scenarios.length || latest.scenarioDraft || latest.taskPlanDraft || latest.reviews.length ||
+      latest.scaffold || latest.progress.decisions.length || latest.progress.advice
+    );
     if (missing && isImportedMirror && !hasLocalWork) {
+      const source = join(V2_DIR, latest.project.id + '.json');
+      const backups = join(V2_DIR, '..', 'deleted-project-backups');
+      await mkdir(backups, { recursive: true, mode: 0o700 });
+      await chmod(backups, 0o700).catch(() => {});
+      await copyFile(source, join(backups, latest.project.id + '-' + Date.now() + '.json'));
       await deleteProject(doc.project.id);
-      return { deleted: true, fullName: doc.github.fullName };
+      return { deleted: true, fullName: previousFullName };
     }
-    await saveGithub(doc, doc.github);
+    await updateProject(doc.project.id, (current) => {
+      if (current.project.archived || current.github?.fullName !== previousFullName) return false;
+      const attemptedAt = new Date().toISOString();
+      Object.assign(current.github, {
+        syncError: missing ? '仓库已在 GitHub 删除或无权访问' : err.message,
+        repoMissing: missing,
+        missingSince: missing ? (current.github.missingSince || attemptedAt) : null,
+        lastAttemptAt: attemptedAt,
+      });
+    });
     throw err;
   }
 }
@@ -133,19 +211,6 @@ export async function syncProjectByRepo(fullName) {
 
 export async function ensureWebhookForDoc(doc) {
   return ensureWebhookFor(doc);
-}
-
-async function removeNonOwnedProjects(login) {
-  if (!login) return 0;
-  const docs = await listGithubProjectDocs();
-  let removed = 0;
-  for (const doc of docs) {
-    if (doc.github.owner && doc.github.owner.toLowerCase() !== login.toLowerCase()) {
-      await deleteProject(doc.project.id);
-      removed += 1;
-    }
-  }
-  return removed;
 }
 
 async function autoImportOwnRepos(login) {
@@ -168,6 +233,7 @@ async function autoImportOwnRepos(login) {
         fullName: repo.fullName,
         languages: extras.languages,
         folders: extras.folders,
+        collaborators: extras.collaborators,
       });
       await ensureWebhookFor(doc);
       imported += 1;
@@ -206,8 +272,7 @@ export async function syncAll(reason = 'auto') {
         state.lastError = null;
         return state.lastResult;
       }
-      const removedOther = await removeNonOwnedProjects(status.login);
-      const docs = await listGithubProjectDocs();
+      const docs = (await listGithubProjectDocs()).filter((doc) => !doc.project.archived);
       const results = await mapLimit(docs, 3, async (doc) => {
         try {
           const value = await syncOne(doc);
@@ -224,7 +289,6 @@ export async function syncAll(reason = 'auto') {
         total: docs.length,
         updated: docs.length - failed.length - removed,
         removed,
-        removedOther,
         imported,
         failed: failed.length,
         durationMs: Date.now() - started,

@@ -1,9 +1,11 @@
 // v5 双工作区 + 四步项目：基础工具、API、AI 任务轮询。
+import { LIFECYCLE } from './lifecycle.js';
+
 export const STEPS = [
-  { key: 'clarify', index: 1, label: '澄清', glyph: '①' },
-  { key: 'framework', index: 2, label: '框架', glyph: '②' },
-  { key: 'architecture', index: 3, label: '架构', glyph: '③' },
-  { key: 'progress', index: 4, label: '进度', glyph: '④' },
+  { key: 'clarify', index: 1, label: LIFECYCLE.clarify.label, glyph: '①' },
+  { key: 'framework', index: 2, label: LIFECYCLE.framework.label, glyph: '②' },
+  { key: 'architecture', index: 3, label: LIFECYCLE.architecture.label, glyph: '③' },
+  { key: 'progress', index: 4, label: LIFECYCLE.progress.label, glyph: '④' },
 ];
 
 export function stepMeta(key) {
@@ -22,16 +24,6 @@ export function normalizeStep(value) {
 export function unlockedSteps(projectStep) {
   const order = stepOrder(projectStep);
   return STEPS.filter((s) => s.index <= order);
-}
-
-export function workspaceTabs(active) {
-  const tabs = [
-    { key: 'ideas', label: '想法验证', href: '#/ideas' },
-    { key: 'main', label: '主工作区', href: '#/main' },
-  ];
-  return '<nav class="workspace-tabs" aria-label="工作区">' + tabs.map((tab) =>
-    '<a class="workspace-tab' + (active === tab.key ? ' is-active' : '') + '" href="' + tab.href + '"' +
-      (active === tab.key ? ' aria-current="page"' : '') + '>' + esc(tab.label) + '</a>').join('') + '</nav>';
 }
 
 const VERDICT_MAP = {
@@ -113,9 +105,12 @@ export async function api(url, { method = 'GET', body, timeout = 25000, signal }
   }
   let res;
   try {
+    const requestMethod = String(method || 'GET').toUpperCase();
+    const headers = body == null ? {} : { 'Content-Type': 'application/json' };
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(requestMethod)) headers['X-Weft-CSRF'] = '1';
     res = await fetch(url, {
-      method,
-      headers: body == null ? undefined : { 'Content-Type': 'application/json' },
+      method: requestMethod,
+      headers,
       body: body == null ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
@@ -169,15 +164,49 @@ export async function pollJob(jobId, { interval = 1300, timeout = 360000, onTick
   throw new Error('AI 任务超时（360 秒）');
 }
 
-export function showToast(message, tone = 'ok', detail = '') {
+export function showToast(message, tone = 'ok', detail = '', action = null) {
   const region = document.getElementById('toast-region');
   if (!region) return;
   const el = document.createElement('div');
   el.className = 'toast toast--' + tone;
-  el.textContent = detail ? message + ' · ' + detail : message;
+  const label = detail ? message + ' · ' + detail : message;
+  const text = document.createElement('span');
+  text.className = 'toast-text';
+  text.textContent = label;
+  el.appendChild(text);
+  let hold = action ? 6000 : 2600;
+  if (action && typeof action.onClick === 'function') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-action';
+    btn.textContent = action.label || '撤销';
+    btn.addEventListener('click', () => {
+      btn.disabled = true;
+      el.classList.add('is-out');
+      action.onClick();
+    });
+    el.appendChild(btn);
+  }
   region.appendChild(el);
-  setTimeout(() => { el.classList.add('is-out'); }, 2600);
-  setTimeout(() => { el.remove(); }, 3200);
+  setTimeout(() => { el.classList.add('is-out'); }, hold);
+  setTimeout(() => { el.remove(); }, hold + 600);
+}
+
+export function downloadText(filename, text, type = 'text/markdown;charset=utf-8') {
+  const blob = new Blob([text], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+export function fileName(value, fallback = 'weft') {
+  const text = String(value || '').replace(/[\\/:*?"<>|\s]+/g, '-').replace(/^-+|-+$/g, '');
+  return (text || fallback).slice(0, 60);
 }
 
 export function errorLine(message) {
