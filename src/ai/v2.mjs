@@ -719,6 +719,7 @@ export async function validateIdea(input = {}) {
   const qa = normalizeIdeaQaRounds(src.qa);
   const { value } = await generateValidated({
     stage: 'v2:validateIdea',
+    signal:src.signal,
     messages: buildValidateIdeaMessages({ idea, name, qa }),
     validate: (raw) => validateIdeaAnalysis(raw),
   });
@@ -946,6 +947,7 @@ export async function generateScaffold(input = {}) {
   const constraints = str(src.constraints);
   const { value } = await generateValidated({
     stage: 'v2:generateScaffold',
+    signal:src.signal,
     messages: buildScaffoldMessages({ idea, summary, framework, architecture, constraints }),
     validate: (raw) => validateScaffold(raw),
   });
@@ -963,6 +965,7 @@ export async function implementTask(input = {}) {
     : files.map((file) => str(file?.path)).filter(Boolean);
   const { value } = await generateValidated({
     stage: 'v2:implementTask',
+    signal:src.signal,
     messages: buildTaskImplementationMessages({
       project: src.project,
       summary: src.summary,
@@ -1031,6 +1034,7 @@ export async function reviewCode(input = {}) {
   const base = str(src.base);
   const { value } = await generateValidated({
     stage: 'v2:reviewCode',
+    signal:src.signal,
     messages: buildReviewMessages({ repo, branch, base, diff, framework, architecture }),
     validate: (raw) => validateReview(raw),
   });

@@ -167,10 +167,11 @@ test('旧 store 保存保留 schema v2 未知字段且不降级', async () => {
   const saved = await store.readProject(doc.project.id);
   assert.equal(saved.schemaVersion, 2);
   assert.equal(saved.project.name, '已更新名称');
-  for (const key of ['rev', 'policy', 'artifactVersions', 'baseline', 'agent']) assert.deepEqual(saved[key], extension[key]);
+  assert.equal(saved.rev, 8);
+  for (const key of ['policy', 'artifactVersions', 'baseline', 'agent']) assert.deepEqual(saved[key], extension[key]);
 
   const legacy = await store.createProject({ idea: '一个用于验证旧版 schema 行为的项目' });
-  assert.equal((await store.readProject(legacy.project.id)).schemaVersion, 1);
+  assert.equal((await store.readProject(legacy.project.id)).schemaVersion, 2);
 });
 
 test('带 baseUpdatedAt 的旧快照检测冲突且不覆盖新值', async () => {

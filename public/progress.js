@@ -321,11 +321,11 @@ function prReviewHTML(pr, review, related, canReview, busy) {
     '<div class="pr-head">' +
       '<a class="pr-title" href="' + esc(pr.url || '#') + '" target="_blank" rel="noopener">#' + Number(pr.number) + ' ' + esc(pr.title || '未命名 PR') + ' <span aria-hidden="true">↗</span></a>' +
       '<span class="pr-branch mono">' + esc(pr.head || '—') + ' → ' + esc(pr.base || '—') + '</span>' +
-      '<details class="pr-checks" data-pr-checks="' + Number(pr.number) + '"><summary>GitHub 检查结果</summary><p data-check-result role="status"></p></details>' +
+      '<details class="pr-checks" data-pr-checks="' + Number(pr.number) + '"><summary>提交检查结果</summary><p data-check-result role="status"></p></details>' +
       (canReview ? '<button type="button" class="btn" data-action="view-diff" data-pr="' + Number(pr.number) + '">查看代码变更</button>' +
       '<button type="button" class="btn btn--primary" data-action="review-pr" data-pr="' + Number(pr.number) + '"' + (busy ? ' disabled' : '') + '>' +
         (busy ? '审核中…' : 'AI 审核') +
-      '</button>' : '') +
+      '</button><button type="button" class="btn btn--text" data-action="close-pr" data-pr="'+Number(pr.number)+'">关闭 PR</button>' : '') +
     '</div>' +
     (related.length ? '<p class="pr-tasks mono">关联任务：' + related.map(esc).join('、') + '</p>' : '') +
     (review
@@ -1056,9 +1056,18 @@ export function createProgressStep(ctx) {
           const checks = await api('/api/v2/project/review/checks?' + new URLSearchParams({ id: ctx.id, pr: details.dataset.prChecks }));
           result.textContent = '提交 ' + checks.sha.slice(0,8) + ' · ' +
             (checks.items.map(item => item.name + '：' + (item.conclusion || item.status)).join('；') || 'GitHub 未报告检查') +
-            (checks.partial ? '（仅显示部分结果）' : '');
+            (checks.partial ? '（仅显示部分结果）' : '') +
+            (checks.local?.length?' · Weft '+checks.local.map(c=>({passed:'通过',failed:'失败',not_run:'未运行'})[c.status]||c.status).join('、'):'');
         } catch (error) { result.textContent = error.message; }
       });
+    });
+    root.querySelectorAll('[data-action="close-pr"]').forEach(button=>{
+      button.onclick=async()=>{
+        if(!confirm('关闭 PR #'+button.dataset.pr+'？现有提交会保留。'))return;
+        button.disabled=true;
+        try{await api('/api/v2/project/review/close',{method:'POST',body:{project:ctx.id,pr:Number(button.dataset.pr)}});await ctx.refresh();}
+        catch(e){showToast(e.message,'bad');button.disabled=false;}
+      };
     });
     root.querySelectorAll('[data-action="view-diff"]').forEach((button) => {
       button.addEventListener('click', () => openDiff(root, ctx.id, Number(button.dataset.pr)));

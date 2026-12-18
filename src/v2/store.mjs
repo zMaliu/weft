@@ -6,12 +6,15 @@ import { readFile, writeFile, readdir, mkdir, rename, unlink } from 'node:fs/pro
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { recordDelivery } from './delivery.mjs';
+import { backup, snapshot } from './history.mjs';
+import { planningFields, trackBoard } from './planning.mjs';
+import { deliveryContext, recordDelivery } from './delivery.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..', '..');
 export const V2_DIR = process.env.LOOM_V2_DATA_DIR || join(APP, 'data/v2/projects');
 export const IDEA_DIR = process.env.LOOM_V2_IDEA_DIR || join(APP, 'data/v2/ideas');
+export const AGENT_DIR = join(V2_DIR,'..','agent');
 const bootTime = Date.now() - process.uptime() * 1000;
 const STEPS = ['clarify', 'framework', 'architecture', 'progress'];
 
@@ -33,7 +36,7 @@ export function emptyProjectDoc({ idea, name }) {
   const id = 'p_' + randomBytes(4).toString('hex');
   const text = str(idea);
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     project: {
       id,
       name: str(name) || text.slice(0, 14) || '未命名项目',
@@ -162,7 +165,7 @@ function normalizeDoc(raw) {
       instruction: str(raw.taskPlanDraft.instruction),
       tasks: arr(raw.taskPlanDraft.tasks),
     } : null,
-    scaffold: raw.scaffold && ['pr_open', 'merged'].includes(raw.scaffold.status) ? {
+    scaffold: raw.scaffold && ['pr_open', 'merged','closed'].includes(raw.scaffold.status) ? {
       status: raw.scaffold.status,
       at: raw.scaffold.at || nowIso(),
       branch: str(raw.scaffold.branch) || 'main',
@@ -188,6 +191,7 @@ function normalizeDoc(raw) {
       stats: r.stats || null,
       commit: str(r.commit) || null,
       baseCommit: str(r.baseCommit) || null,
+      ...(r.baselineBound?{baselineBound:true,designRevs:r.designRevs||null}:{}),
       pr: Number(r.pr) || 0,
       prUrl: str(r.prUrl),
       status: ['ai_review', 'human_review', 'approved', 'merged'].includes(r.status) ? r.status : 'ai_review',
@@ -242,6 +246,8 @@ function normalizeFramework(raw) {
   const tasks = arr(raw.tasks).map((t, i) => ({
     id: str(t.id) || 'T' + (i + 1),
     module: moduleIds.has(str(t.module)) ? str(t.module) : (modules[0]?.id || ''),
+    ...planningFields(t),
+    createdAt:str(t.createdAt), startedAt:str(t.startedAt), completedAt:str(t.completedAt),
     title: str(t.title) || '未命名任务',
     estimate: [1, 2, 3, 5, 8].includes(Number(t.estimate)) ? Number(t.estimate) : 3,
     status: taskStates.includes(str(t.status)) ? str(t.status) : 'todo',
@@ -377,6 +383,10 @@ function projectStats(doc) {
 
 export function projectPayload(doc) {
   return {
+    board:clone(doc.board||{activity:[],read:{}}),
+    checks:clone(doc.checks||[]),
+    baseline:clone(doc.baseline||null),
+    policy:clone(doc.policy||{mode:'auto',baselineApproval:'confirm'}),
     dialogue: clone(doc.dialogue || []),
     agentRuns: clone((doc.agentRuns || []).map(run => run.status === 'running' && Date.parse(run.startedAt) < bootTime
       ? { ...run, status: 'interrupted' } : run)),
@@ -411,7 +421,9 @@ function pathFor(id) {
 
 export async function readProject(id) {
   try {
-    return normalizeDoc(JSON.parse(await readFile(pathFor(id), 'utf8')));
+    const doc=normalizeDoc(JSON.parse(await readFile(pathFor(id), 'utf8')));
+    Object.defineProperty(doc,'baseUpdatedAt',{value:doc.project.updatedAt,writable:true,configurable:true,enumerable:false});
+    return doc;
   } catch (err) {
     if (err.code === 'ENOENT') return null;
     throw err;
@@ -434,17 +446,30 @@ async function withProjectWrite(id, write) {
 async function writeProject(doc, previous = null) {
   await mkdir(V2_DIR, { recursive: true });
   const next = normalizeDoc(doc);
-  recordDelivery(next, previous);
-  next.project.updatedAt = nowIso();
+  // New projects use the current schema. Existing documents remain readable
+  // while the standalone migration prepares their historical timeline.
+  next.schemaVersion = 2;
+  next.rev = (Number(previous?.rev)||0)+1;
+  const actor=deliveryContext.getStore()?.actor?.login || '本地用户';
+  trackBoard(next,previous,actor,nowIso());
+  recordDelivery(next, previous, doc.confirmation || {});
+  delete next.confirmation;
+  delete next.baseUpdatedAt;
+  if(previous) {
+    await backup(AGENT_DIR,previous);
+    if(previous.delivery?.rev!==next.delivery.rev) await snapshot(AGENT_DIR,previous);
+  }
+  next.project.updatedAt = new Date(Math.max(Date.now(),(Date.parse(previous?.project.updatedAt)||0)+1)).toISOString();
   const path = pathFor(next.project.id);
   const tmp = path + '.tmp-' + process.pid + '-' + randomBytes(6).toString('hex');
   try {
-    await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
+    await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', {mode:0o600});
     await rename(tmp, path);
   } catch (error) {
     await unlink(tmp).catch(() => {});
     throw error;
   }
+  Object.defineProperty(next,'baseUpdatedAt',{value:next.project.updatedAt,writable:true,configurable:true,enumerable:false});
   return next;
 }
 
@@ -458,13 +483,16 @@ export function saveProject(doc) {
         throw v2Error(409, '项目内容已被其他操作更新，请刷新后重试', { code: 'PROJECT_WRITE_CONFLICT', expected: baseUpdatedAt, actual: latest.project.updatedAt });
       }
       // 团队身份和授权只走 updateProject，旧快照保存不能覆盖它们。
+      for(const key of ['board','checks','policy','baseline','artifactVersions','usage']) if(latest[key]) doc[key]=latest[key];
       doc.team = latest.team;
       if (latest.dialogue) doc.dialogue = latest.dialogue;
       if (latest.agentRuns) doc.agentRuns = latest.agentRuns;
       if (latest.reviewAudit) doc.reviewAudit = latest.reviewAudit;
       retainModuleGrants({ framework: latest.framework, team: doc.team }, doc.framework.modules);
     }
-    return writeProject(doc, latest);
+    const saved=await writeProject(doc, latest);
+    Object.defineProperty(doc,'baseUpdatedAt',{value:saved.project.updatedAt,writable:true,configurable:true,enumerable:false});
+    return saved;
   });
 }
 
@@ -473,19 +501,21 @@ export function updateProject(id, update) {
     const doc = await readProject(id);
     if (!doc) throw v2Error(404, '项目不存在：' + id);
     const previous = clone(doc);
-    if (update(doc) === false) return doc;
+    if (await update(doc) === false) return doc;
     return writeProject(doc, previous);
   });
 }
 
 export async function deleteProject(id) {
-  try {
-    await unlink(pathFor(id));
-    return true;
-  } catch (err) {
-    if (err.code === 'ENOENT') return false;
-    throw err;
-  }
+  return withProjectWrite(id,async()=>{
+    try {
+      await unlink(pathFor(id));
+      return true;
+    } catch (err) {
+      if (err.code === 'ENOENT') return false;
+      throw err;
+    }
+  });
 }
 
 export async function archiveProject(id, archived = true) {
@@ -910,7 +940,7 @@ async function writeIdea(doc) {
   const path = ideaPathFor(next.id);
   const tmp = path + '.tmp-' + process.pid + '-' + randomBytes(6).toString('hex');
   try {
-    await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
+    await writeFile(tmp, JSON.stringify(next, null, 2) + '\n', {mode:0o600});
     await rename(tmp, path);
   } catch (error) {
     await unlink(tmp).catch(() => {});

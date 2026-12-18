@@ -6,7 +6,9 @@ import { createArchitectureStep } from './architecture.js';
 import { createProgressStep } from './progress.js';
 import { createTeamPanel } from './team.js';
 import { runtimeHTML } from './runtime.js';
-import { bindOverview, overviewHTML } from './overview.js';
+import {agentHTML,bindAgent,connectAgent} from './agent.js';
+import {boardHTML,bindBoard} from './board.js';
+import {overviewHTML} from './overview.js';
 
 function stepStatus(data, key) {
   if (!data) return '';
@@ -47,6 +49,8 @@ export async function mount(root, ctx) {
     data: null,
     runtime: ctx.params?.get('view') === 'runtime',
     runtimeState: {},
+    board: ctx.params?.get('view') === 'board',
+    boardState: {},
     overview: !ctx.params?.has('step') || ctx.params?.get('view') === 'overview',
     agent: { reply: '', suggestions: [], proposal: null, busy: false },
     settings: null,
@@ -59,6 +63,7 @@ export async function mount(root, ctx) {
     taskFilter: ctx.params?.get('tasks') === 'blocked' ? 'blocked' : 'all',
   };
   let destroyed = false;
+  let connection;
   let stepCleanup = null;
   function runStepCleanup() {
     if (typeof stepCleanup === 'function') {
@@ -77,6 +82,10 @@ export async function mount(root, ctx) {
 
   function syncUrl() {
     if (!S.step) return;
+    if (S.board && !S.panel) {
+      history.replaceState(null,'','#/p/'+encodeURIComponent(id)+'?view=board');
+      return;
+    }
     if (S.runtime && !S.panel) {
       try { history.replaceState(null, '', '#/p/' + encodeURIComponent(id) + '?view=runtime'); } catch { /* ignore */ }
       return;
@@ -92,9 +101,10 @@ export async function mount(root, ctx) {
   }
 
   function goStep(key) {
-    if (destroyed || S.job || (S.step === key && !S.panel && !S.overview && !S.runtime) || !allowedKeys().includes(key)) return;
+    if (destroyed || S.job || (S.step === key && !S.panel && !S.overview && !S.runtime && !S.board) || !allowedKeys().includes(key)) return;
     S.step = key;
     S.agent.focus = key;
+    S.board = false;
     S.runtime = false;
     S.overview = false;
     S.panel = '';
@@ -106,7 +116,8 @@ export async function mount(root, ctx) {
   }
 
   function goOverview() {
-    if (destroyed || S.job || (S.overview && !S.panel && !S.runtime)) return;
+    if (destroyed || S.job || (S.overview && !S.panel && !S.runtime && !S.board)) return;
+    S.board = false;
     S.runtime = false;
     S.overview = true;
     S.panel = '';
@@ -115,10 +126,12 @@ export async function mount(root, ctx) {
     paint();
     window.scrollTo(0, 0);
     root.querySelector('[data-overview]')?.focus({ preventScroll: true });
+    void connection?.refresh().catch(e=>showToast(e.message,'bad'));
   }
 
   function goRuntime() {
     if (destroyed || S.job || S.runtimeState.busy) return;
+    S.board = false;
     S.runtime = true;
     S.panel = '';
     S.error = null;
@@ -268,12 +281,16 @@ export async function mount(root, ctx) {
         (S.data.access.role === 'owner' && github?.fullName ? '<button type="button" class="is-danger" data-delete-repository>删除 GitHub 仓库</button>' : '') +
         (S.data.access.role === 'owner' ? '<button type="button" data-archive-project>' + (project.archived ? '恢复项目' : '归档项目') + '</button>' : '') +
       '</div></details>') + '</header>' + (S.panel ? '' : '<div class="project-navigation" role="group" aria-label="项目导航">' +
-        '<div class="project-primary-nav"><button type="button" data-overview' + (S.overview && !S.runtime ? ' aria-current="page"' : '') + '>智能体</button>' +
-        '<button type="button" data-web-runtime' + (S.runtime ? ' aria-current="page"' : '') + '>Web 运行</button></div>' +
-        stepNav(S.data, S.step, allowedKeys(), Boolean(S.job), !S.overview && !S.runtime) + '</div>') +
+        '<div class="project-primary-nav"><button type="button" data-overview' + (S.overview && !S.runtime && !S.board ? ' aria-current="page"' : '') + '>智能体</button>' +
+        '<button type="button" data-web-runtime' + (S.runtime ? ' aria-current="page"' : '') + '>Web 运行</button><button type="button" data-board-open' + (S.board ? ' aria-current="page"' : '') + '>协作看板</button></div>' +
+        stepNav(S.data, S.step, allowedKeys(), Boolean(S.job), !S.overview && !S.runtime && !S.board) + '</div>') +
       jobHTML + errorHTML +
-      (S.runtime && !S.panel ? '<div id="runtime-root">' + runtimeHTML(S.data, S.runtimeState) + '</div>' : S.overview && !S.panel ? '<section id="overview-root">' + overviewHTML(S.data, { ...S.agent, busy: S.agent.busy || Boolean(S.job) }) + '</section>' : '<section class="step-root" id="step-root"></section>') + '</div>';
+      (S.board && !S.panel ? '<div id="board-root">' + boardHTML(S.data,S.boardState) + '</div>' : S.runtime && !S.panel ? '<div id="runtime-root">' + runtimeHTML(S.data, S.runtimeState) + '</div>' : S.overview && !S.panel ? '<section id="overview-root">' + overviewHTML(S.data, S.agent, agentHTML(S.agent,S.data)) + '</section>' : '<section class="step-root" id="step-root"></section>') + '</div>';
     root.querySelector('[data-overview]')?.addEventListener('click', goOverview);
+    root.querySelector('[data-board-open]')?.addEventListener('click',()=>{
+      if(S.job)return;
+      S.board=true;S.overview=false;S.runtime=false;S.panel='';S.error=null;syncUrl();paint();
+    });
     root.querySelector('[data-web-runtime]')?.addEventListener('click', goRuntime);
     root.querySelectorAll('[data-step]').forEach((button) => {
       button.addEventListener('click', () => goStep(button.dataset.step));
@@ -347,6 +364,10 @@ export async function mount(root, ctx) {
         }
       });
     }
+    if(S.board&&!S.panel){
+      bindBoard(root.querySelector('#board-root'),S.data,S.boardState,{paint,save:data=>{S.data=data;S.error=null;if(S.boardState.selected==='new')S.boardState.selected='';paint();},error:message=>showToast(message,'bad')});
+      return;
+    }
     if (S.runtime && !S.panel) {
       root.querySelector('[data-runtime-branch]')?.addEventListener('change', event => { S.runtimeState.branch = event.target.value; });
       root.querySelectorAll('[data-runtime-action]').forEach(button => {
@@ -356,37 +377,27 @@ export async function mount(root, ctx) {
     }
     if (S.overview && !S.panel) {
       const overviewRoot = root.querySelector('#overview-root');
-      bindOverview(overviewRoot, {
-        onStage: goStep,
-        onTeamReview: () => {
-          S.panel = 'team';
-          paint();
-        },
-        agent: S.agent,
-        onAction: async (mode,entry) => {
-          try {
-            await api('/api/v2/project/agent',{method:'POST',body:{project:id,mode,entry}});
-            if(mode!=='cancel') await loadData();
-          } catch(err) { S.error=err.message; }
-          paint();
-        },
-        onAgentMessage: async (message,mode) => {
-          S.agent.busy=true;
-          S.agent.reply='';
-          paint();
-          try {
-            const result=await stepCtx().runJob({
-              label:'智能体正在分析项目',
-              start:()=>api('/api/v2/project/agent',{method:'POST',body:{project:id,mode,message,focus:S.agent.focus || S.data.project.step}}),
-              timeout:600000,
-            });
-            if(result) {
-              S.agent.draft='';
-              await loadData();
-            }
-          } catch(err) { S.error=err.message; }
-          finally { S.agent.busy=false; paint(); }
-        },
+      bindAgent(overviewRoot,S.agent,S.data,{signal:ctx.signal,refresh:()=>connection.refresh(),error:message=>showToast(message,'bad')});
+      overviewRoot.querySelectorAll('[data-open-stage]').forEach(b=>b.onclick=()=>goStep(b.dataset.openStage));
+      overviewRoot.querySelector('[data-team-review]')?.addEventListener('click',()=>{S.panel='team';paint();});
+      overviewRoot.querySelectorAll('[data-history-rev]').forEach(b=>b.onclick=async()=>{
+        try{
+          const rev=Number(b.dataset.historyRev);
+          const snapshot=await api('/api/v2/project/history?project='+encodeURIComponent(id)+'&rev='+rev);
+          const dialog=document.createElement('dialog');
+          const title=document.createElement('h2');title.textContent='设计快照 · '+rev;dialog.append(title);
+          const pre=document.createElement('pre');pre.textContent=JSON.stringify(snapshot.values,null,2);dialog.append(pre);
+          const close=document.createElement('button');close.textContent='关闭';close.className='btn';close.onclick=()=>dialog.close();dialog.append(close);
+          if(S.data.access.role==='owner'&&rev!==S.data.delivery?.rev&&!S.data.project.archived){
+            const restore=document.createElement('button');restore.textContent='恢复为新草稿';restore.className='btn';dialog.append(restore);
+            restore.onclick=async()=>{
+              if(!confirm('将恢复这份设计快照并重新进入确认流程。当前执行记录将保留。继续吗？'))return;
+              try{S.data=await api('/api/v2/project/history',{method:'POST',body:{project:id,rev,expectedRev:S.data.delivery.rev}});dialog.close();paint();}
+              catch(e){showToast(e.message,'bad');}
+            };
+          }
+          dialog.addEventListener('close',()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();
+        }catch(e){showToast(e.message,'bad');}
       });
       overviewRoot.querySelectorAll('[data-delivery-view]').forEach(button => {
         button.onclick = () => {
@@ -476,5 +487,25 @@ export async function mount(root, ctx) {
     if (notice) { sessionStorage.removeItem('loom:notice'); showToast(notice, 'bad'); }
   } catch { /* ignore */ }
   paint();
+  connection=connectAgent(id,S.agent,{signal:ctx.signal,change:()=>{
+    if(destroyed)return;
+    if(S.overview&&!S.runtime&&!S.board&&!S.panel&&!S.job){
+      const active=document.activeElement;
+      const typing=active?.matches('#overview-root input,#overview-root textarea');
+      const pending=S.agent.snapshot?.run?.status;
+      if(typing&&['waiting_user','waiting_approval'].includes(pending)&&active.closest('.agent-pending'))return;
+      if(S.agent.snapshot?.project?.project &&
+        String(S.agent.snapshot.project.project.updatedAt)>=String(S.data.project.updatedAt))S.data=S.agent.snapshot.project;
+      const start=typing?active.selectionStart:null,end=typing?active.selectionEnd:null;
+      paint();
+      if(typing&&active.name==='message'){
+        const field=root.querySelector('[data-agent-send] textarea');
+        field?.focus({preventScroll:true});if(start!=null)field?.setSelectionRange(start,end);
+      }
+    }
+  },progress:data=>{
+    const line=root.querySelector('[data-agent-progress]');
+    if(line)line.textContent='正在生成 · 第 '+data.step+' 步';
+  },error:message=>showToast(message,'bad')});
   if (S.runtime && S.data.workspace?.enabled) void runtimeAction('refresh');
 }

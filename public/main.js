@@ -75,8 +75,8 @@ function resumePanel(project) {
   return '<h2>继续工作</h2>' +
     '<p class="work-resume-name">' + esc(project.name || '未命名项目') + '</p>' +
     (detail.text !== next.label ? '<p>' + esc(detail.text) + '</p>' : '') +
-    '<a class="work-resume-link" href="' + projectHref(project, next) + '">' +
-      esc(next.label) + '<span aria-hidden="true"> →</span></a>';
+    '<a class="work-resume-link" href="' + projectHref(project) + '">' +
+      '继续智能体协作' + '<span aria-hidden="true"> →</span></a>';
 }
 
 export async function mountMain(root, ctx) {
@@ -397,10 +397,10 @@ function bindComposer(root, ctx) {
     submit.textContent = '保存中…';
     try {
       const project = mode === 'project';
-      const res = await api(project ? '/api/v2/projects' : '/api/v2/ideas', {
-        method: 'POST', body: { idea: value, name: name.value.trim() || undefined },
+      const res = await api('/api/v2/agent/threads', {
+        method: 'POST', body: { kind: mode, idea: value, name: name.value.trim() || undefined },
       });
-      const id = project ? res?.project?.id : res?.idea?.id;
+      const id = project ? res?.thread?.projectId : res?.thread?.ideaId;
       if (!id) throw new Error('服务未返回新记录。');
       try {
         sessionStorage.removeItem('weft:draft:' + mode);
@@ -410,7 +410,7 @@ function bindComposer(root, ctx) {
       if (res.github?.fullName) showToast('已创建 GitHub 仓库 ' + res.github.fullName);
       else if (res.githubError) showToast('项目已创建，GitHub 建仓失败', 'bad', res.githubError);
       dialog.close();
-      ctx.navigate(project ? '#/p/' + encodeURIComponent(id) : '#/ideas/' + encodeURIComponent(id) + (saveOnly ? '' : '?analyze=1'));
+      ctx.navigate(project ? '#/p/' + encodeURIComponent(id) : '#/ideas/' + encodeURIComponent(id) + (saveOnly ? '?view=details' : ''));
     } catch (err) {
       setError(err.message);
     } finally {

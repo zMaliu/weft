@@ -89,7 +89,7 @@ export async function createWorkspaceBranchSnapshot(id, branch) {
   const snapshot = join(tmpdir(), 'weft-preview-source-' + String(id).toLowerCase() + '-' + Date.now().toString(36));
   await git(checkout, ['worktree', 'add', '--detach', snapshot, sha], token, { timeout: 30000 });
   return {
-    path: snapshot,
+    path: snapshot, sha,
     cleanup: async () => {
       await git(checkout, ['worktree', 'remove', '--force', snapshot], token, { timeout: 30000 }).catch(() => {});
       await rm(snapshot, { recursive: true, force: true }).catch(() => {});
@@ -135,7 +135,7 @@ export async function readWorkspaceBranchContext(id, branch, { maxFiles = 18, ma
       files.push({ path: candidate.path, content: clipped });
       chars += clipped.length;
     }
-    return { files, cleanup: snapshot.cleanup };
+    return { files, sha:snapshot.sha, path:snapshot.path, cleanup: snapshot.cleanup };
   } catch (error) {
     await snapshot.cleanup();
     throw error;
@@ -196,7 +196,7 @@ export async function readWorkspaceFile(id, relativePath) {
 
 function isSensitivePath(name) {
   const value = String(name || '').toLowerCase();
-  return value.startsWith('.env') || /^secrets?\./i.test(value) || /(?:credential|secret|private.?key)/i.test(value) ||
+  return ['.git','.ssh','.npmrc','.netrc','id_rsa','id_ed25519','.pypirc','.yarnrc.yml'].includes(value) || value.startsWith('.env') || /^secrets?\./i.test(value) || /(?:credential|secret|private.?key)/i.test(value) ||
     /\.(?:pem|key|p12|pfx)$/i.test(value);
 }
 

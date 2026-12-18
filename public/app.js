@@ -1,4 +1,5 @@
 // 路由：工作台（想法 + 项目）/ 想法详情 / 项目四步 / 设置 / GitHub 导入。
+import {mountIdeaConversation} from './idea-agent.js';
 import { mountIdea } from './ideas.js';
 import { mountMain } from './main.js';
 import { mountSettings } from './settings.js';
@@ -106,7 +107,8 @@ async function route() {
       main.classList.add('main--idea');
       setHeader(simpleHeader('#/', '想法'));
       setTitle('想法');
-      await mountIdea(view, ctx);
+      if(ctx.params.get('view')==='details'||ctx.params.has('analyze'))await mountIdea(view,ctx);
+      else await mountIdeaConversation(view,ctx);
     } else if (parsed.name === 'settings') {
       main.classList.add('main--settings');
       setHeader(simpleHeader('#/', '设置'));

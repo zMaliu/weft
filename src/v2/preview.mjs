@@ -216,10 +216,14 @@ export async function proxyWorkspacePreview(id, token, request, response, pathAn
     signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
   });
   const outputHeaders = previewResponseHeaders(upstream.headers);
+  if (upstream.status >= 300 && upstream.status < 400 && upstream.headers.has('location')) {
+    response.writeHead(502, {'Cache-Control':'no-store'});
+    return response.end('预览暂不支持重定向');
+  }
   if (outputHeaders['content-security-policy']) {
     outputHeaders['content-security-policy'] = outputHeaders['content-security-policy'].replace(/frame-ancestors\s+[^;]+;?/ig, '');
   }
-  outputHeaders['Content-Security-Policy'] = [outputHeaders['content-security-policy'], 'frame-ancestors ' + FRAME_ORIGIN].filter(Boolean).join('; ');
+  outputHeaders['Content-Security-Policy'] = [outputHeaders['content-security-policy'], 'frame-ancestors ' + FRAME_ORIGIN, 'sandbox allow-scripts', "base-uri 'none'", "form-action 'none'"].filter(Boolean).join('; ');
   outputHeaders['Allow'] = 'GET, HEAD, OPTIONS';
   outputHeaders['Referrer-Policy'] = 'no-referrer';
   outputHeaders['Cache-Control'] = 'no-store';
@@ -233,6 +237,7 @@ export async function proxyWorkspacePreview(id, token, request, response, pathAn
 
 function isSensitivePath(relative) {
   return String(relative || '').split(/[\\/]/).some((name) =>
+    ['.npmrc','.netrc','.ssh','.yarnrc.yml','.pypirc','id_rsa','id_ed25519'].includes(name.toLowerCase()) ||
     name.toLowerCase().startsWith('.env') || /^secrets?\./i.test(name) || /(?:credential|secret|private.?key)/i.test(name) ||
     /\.(?:pem|key|p12|pfx)$/i.test(name));
 }
@@ -249,7 +254,7 @@ export function previewRequestHeaders(source) {
 }
 
 export function previewResponseHeaders(source) {
-  const removed = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length', 'set-cookie', 'set-cookie2', 'strict-transport-security', 'x-frame-options', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'upgrade']);
+  const removed = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length', 'set-cookie', 'set-cookie2', 'strict-transport-security', 'x-frame-options', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'upgrade', 'clear-site-data', 'refresh', 'location', 'link', 'reporting-endpoints', 'report-to', 'nel', 'alt-svc']);
   const output = {};
   source.forEach((value, key) => { if (!removed.has(key.toLowerCase())) output[key] = value; });
   return output;

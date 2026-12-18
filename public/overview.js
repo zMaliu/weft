@@ -44,7 +44,7 @@ function assignmentChart(tasks, members) {
   ).join('') + '</div>';
 }
 
-export function overviewHTML(data, agentState = {}) {
+export function overviewHTML(data, agentState = {}, agentMarkup = '') {
   const project = data.project || {};
   const summary = data.clarify?.summary || {};
   const modules = data.framework?.modules || [];
@@ -86,7 +86,7 @@ export function overviewHTML(data, agentState = {}) {
         ${owner?`<button class="btn" data-decision="approve" data-id="${esc(item.id)}">批准写入</button>
         <button class="btn btn--text" data-decision="reject" data-id="${esc(item.id)}">放弃</button>`:''}`:''}
     </article>`).join('');
-  return `<div class="desk"><section class="desk-chat">
+  return `<div class="desk">${agentMarkup || `<section class="desk-chat">
     <header><div><span class="eyebrow">项目协作</span><h2>Weft 智能体</h2></div><small>团队可见</small></header>
     <div class="desk-focus"><label>当前关注 <select data-agent-focus aria-label="会话关注阶段">${STAGE_META.map(([key, phase]) =>
       `<option value="${key}" ${key === focus ? 'selected' : ''}>${phase.label}</option>`).join('')}</select></label>
@@ -103,14 +103,15 @@ export function overviewHTML(data, agentState = {}) {
       <textarea name="message" aria-label="项目消息" maxlength="4000" rows="3" required placeholder="提出问题，或描述要改动的需求…" ${busy?'readonly':''}>${esc(agentState.draft||'')}</textarea>
       <footer><small class="desk-count" data-dialogue-count>${(agentState.draft||'').length}/4000</small><select name="mode" aria-label="修改方式">${Object.entries(modes).map(([key,label])=>'<option value="'+key+'" '+(mode===key?'selected':'')+'>'+label+'</option>').join('')}</select>
       ${agentState.busy && owner?'<button type="button" class="btn" data-decision="cancel">停止</button>':'<button class="btn btn--primary" data-dialogue-send '+(busy || !agentState.draft?.trim()?'disabled':'')+'>发送</button>'}</footer>
-    </form></section><aside class="project-overview">` +
+    </form></section>`}<aside class="project-overview">` +
     teamNudge +
     '<header class="lifecycle-heading"><span class="eyebrow">产物与进度</span><h2>软件生命周期</h2><p>打开阶段可查看产物，并按项目权限手动编辑。Web 运行可用于查看实际页面。</p></header>' +
+    '<div class="overview-goal"><small>项目目标</small><strong>'+esc(summary.goal || project.idea || '待讨论')+'</strong></div>' +
     '<section class="overview-stages" aria-label="项目阶段进度">' + stageTiles + '</section>' +
     (data.delivery ? '<details class="lifecycle-metrics"><summary>版本与变更记录 · ' +
-      (data.delivery.baseline ? '已建立基线' : '待确认基线') + '</summary><ul>' +
+      (data.delivery.baseline ? '已建立基线' : data.delivery.stale ? '基线已过期' : '待确认基线') + '</summary><ul>' +
       (data.delivery.audit || []).slice(-8).reverse().map(entry => '<li>版本 ' + Number(entry.rev) + ' · ' +
-        esc(entry.actor) + ' · ' + esc(entry.artifacts.join('、')) + '</li>').join('') + '</ul></details>' : '') +
+        esc(entry.actor) + ' · ' + esc(entry.artifacts.join('、')) + ' <button type="button" class="btn btn--text" data-history-rev="' + Number(entry.rev) + '">查看版本</button></li>').join('') + '</ul></details>' : '') +
     '<details class="lifecycle-metrics"><summary>项目概况与分工</summary><section class="overview-grid">' +
       '<article class="overview-card overview-requirements"><header><div><span class="eyebrow">已确认的方向</span><h3>需求摘要</h3></div><span class="overview-status">' + (data.clarify?.status === 'confirmed' ? '已确认' : '待完善') + '</span></header>' +
         '<div class="requirement-facts"><div><small>目标用户</small><p>' + esc(summary.users || '待补充') + '</p></div><div><small>核心目标</small><p>' + esc(summary.goal || project.idea || '待讨论') + '</p></div></div>' +

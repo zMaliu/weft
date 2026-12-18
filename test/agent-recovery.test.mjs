@@ -1,0 +1,102 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {appendFile,readFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {AGENT_DIR,createProject,readProject} from '../src/v2/store.mjs';
+import {cancel,ensureThread,get,list,put,resume,snapshotThread,start} from '../server/agent/engine.mjs';
+import {append,events} from '../server/agent/storage.mjs';
+
+const wait=async(thread,status)=>{
+  for(let i=0;i<200;i++){
+    const run=(await snapshotThread(await get('threads',thread.id))).run;
+    if(run?.status===status)return run;
+    await new Promise(r=>setTimeout(r,5));
+  }
+  assert.fail('缺少状态 '+status);
+};
+const reply=content=>({message:{role:'assistant',content}});
+const call=(name,args)=>({message:{role:'assistant',content:null,tool_calls:[{id:'call_'+name,type:'function',function:{name,arguments:JSON.stringify(args)}}]}});
+const fixture=async(model)=>{
+  const doc=await createProject({idea:'用于验证智能体重启恢复的演练'});
+  const thread=await ensureThread(doc);
+  const access={role:'owner',editModules:[],editTasks:[]};
+  return {thread,doc,services:{actor:{kind:'user',login:'tester'},current:async()=>({doc:await readProject(doc.project.id),access}),
+    access:()=>access,model,names:()=>['get_project_state','ask_user','update_requirements','update_plan']}};
+};
+test('恢复中断运行会记录原运行，先读取状态，禁止直接重放写操作',async()=>{
+  let cursor=0;
+  const {thread,services,doc}=await fixture(async()=>[
+    call('update_requirements',{requirements:{goal:'不应写入'}}),
+    call('get_project_state',{}),
+    call('update_requirements',{requirements:{goal:'恢复后更新'}}),
+    reply('已更新')
+  ][cursor++]);
+  const interrupted={id:'r_12345678',threadId:thread.id,actor:services.actor,status:'running',mode:'execute',startedAt:new Date().toISOString()};
+  await put('runs',interrupted);
+  await put('threads',{...thread,activeRunId:interrupted.id});
+  assert.equal((await snapshotThread(await get('threads',thread.id))).run.status,'interrupted');
+  const result=await resume(thread,interrupted.id,{},services);
+  assert.equal(result.restart,true);
+  const run=await start(thread,{message:'请继续当前项目的工作',resumeOf:interrupted.id},services);
+  assert.notEqual(run.id,interrupted.id);
+  await wait(thread,'completed');
+  assert.equal((await readProject(doc.project.id)).clarify.summary.goal,'恢复后更新');
+  assert.equal((await get('runs',interrupted.id)).status,'interrupted');
+  const trail=await events(thread.id);
+  assert.equal(trail.filter(e=>e.type==='artifact.updated').length,1);
+  assert.ok(trail.some(e=>e.type==='tool.result'&&e.data.ok===false));
+});
+test('暂停预算后继续同一运行，事件尾损伤不使事件读取失败',async()=>{
+  let step=0;
+  const {thread,services}=await fixture(async()=>step++<24?call('update_plan',{steps:[{title:'处理',status:'pending'}]}):reply('完成'));
+  const run=await start(thread,{message:'制定计划'},services);
+  assert.equal((await wait(thread,'paused_budget')).step,24);
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal((await resume(thread,run.id,{},services)).run.id,run.id);
+  assert.equal((await wait(thread,'completed')).step,25);
+  const file=join(AGENT_DIR,'events',thread.id+'.jsonl');
+  await appendFile(file,'{"seq":');
+  const prev=(await events(thread.id)).at(-1);
+  const entry=await append(thread,null,'system.notice',{kind:'system'},{message:'恢复后可读'});
+  assert.equal(entry.seq,prev.seq+1);
+  assert.equal((await events(thread.id)).at(-1).seq,entry.seq);
+  assert.equal((await list('runs')).some(r=>r.id.includes('.messages')),false);
+});
+test('仅讨论模式即使模型要求修改也不会写入',async()=>{
+  let step=0;
+  const {thread,services,doc}=await fixture(async()=>step++?reply('建议') : call('update_requirements',{requirements:{goal:'禁止写入'}}));
+  await start(thread,{message:'只给建议',discuss:true},services);
+  await wait(thread,'completed');
+  assert.equal((await readProject(doc.project.id)).clarify.summary,null);
+});
+
+test('取消等待中的工具后，不执行同批次剩余修改',async()=>{
+  let entered;
+  const started=new Promise(resolve=>{entered=resolve;});
+  const {thread,services,doc}=await fixture(async()=>({message:{role:'assistant',content:null,tool_calls:[
+    ...call('run_checks',{command:'npm test'}).message.tool_calls,
+    ...call('update_requirements',{requirements:{goal:'不得写入'}}).message.tool_calls
+  ]}}));
+  services.names=()=>['run_checks','update_requirements'];
+  services.execute=async(name,args,{signal})=>{
+    assert.equal(name,'run_checks');
+    await new Promise((resolve,reject)=>{
+      signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+      entered();
+    });
+  };
+  const run=await start(thread,{message:'验证项目'},services);
+  await started;
+  assert.equal(await cancel(thread,run.id,services),'cancelling');
+  await wait(thread,'cancelled');
+  assert.equal((await readProject(doc.project.id)).clarify.summary,null);
+});
+
+test('项目和想法编号后缀相同也使用不同会话',async()=>{
+  const {thread,doc}=await fixture(async()=>reply('完成'));
+  const idea={id:'i_'+doc.project.id.slice(2),name:'另一条想法'};
+  const ideaThread=await ensureThread(idea,'idea');
+  assert.notEqual(ideaThread.id,thread.id);
+  assert.equal(ideaThread.ideaId,idea.id);
+  assert.equal((await ensureThread(idea,'idea')).id,ideaThread.id);
+});

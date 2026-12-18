@@ -18,6 +18,7 @@ if (!isAbsolute(output) || [app, appRoot].some(root =>
 }
 
 const paths = [
+  ['apps/loom/data/v2/agent', 'data/v2/agent'],
   ['apps/loom/data/v2/projects', 'data/v2/projects'],
   ['apps/loom/data/v2/ideas', 'data/v2/ideas'],
   ['apps/loom/data/v2/settings.json', 'data/v2/settings.json'],

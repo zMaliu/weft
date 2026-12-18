@@ -1,0 +1,119 @@
+import {api,esc} from './lib.js';
+
+const base='/api/v2/agent';
+const live=['running','cancelling','waiting_user','waiting_approval','paused_budget','interrupted'];
+const labels={running:'执行中',cancelling:'停止中',waiting_user:'等你回答',waiting_approval:'待负责人批准',paused_budget:'预算暂停',interrupted:'服务重启后可继续',completed:'已完成',failed:'运行失败',cancelled:'已停止'};
+const tools={update_requirements:'更新需求',update_framework:'更新功能设计',update_interfaces:'更新接口',update_architecture:'更新架构',update_tasks:'调整任务',implement_task:'实现任务',review_pr:'独立审核',run_checks:'运行检查',request_baseline:'确认基线',merge_pr:'合并 PR',delete_repo:'删除 GitHub 仓库',delete_project:'删除 Weft 项目',close_pr:'关闭 PR',scaffold_project:'生成框架'};
+
+export function agentHTML(state,data){
+  const a=state.snapshot||{};
+  const run=a.run;
+  const canAct=data.access.role==='owner'||run?.actor?.login===(data.access.login||'本地用户');
+  const approval=a.pending?.approvals?.[0], question=a.pending?.questions?.[0];
+  const items=(a.events||[]).map(e=>{
+    if(['user.message','assistant.message'].includes(e.type)){
+      return '<article class="'+(e.type==='user.message'?'agent-user':'agent-answer')+'"><strong>'+
+        (e.type==='user.message'?esc(e.actor.login||'用户'):'Weft')+'</strong><p>'+esc(e.data.text||e.data.summary)+'</p></article>';
+    }
+    if(e.type==='system.notice')return '<div class="agent-tool">'+esc(e.data.message||e.data.summary)+'</div>';
+    if(e.type==='tool.result')return '<div class="agent-tool">'+(e.data.ok?'✓ ':'! ')+esc(tools[e.data.name]||e.data.name)+' · '+esc(e.data.summary)+'</div>';
+    return '';
+  }).join('');
+  const busy=live.includes(run?.status);
+  const readonly=Boolean(data.project.archived||a.thread?.archived);
+  return '<section class="desk-chat agent-chat"><header><div><span class="eyebrow">'+(state.ideaId?'想法验证':'项目执行台')+'</span><h2>Weft 智能体</h2></div><small>'+
+    esc(labels[run?.status]||'准备就绪')+'</small></header>'+
+    '<div class="agent-controls">'+(state.older?'<button class="btn btn--text" data-agent-older>加载更早消息</button>':'')+
+    (run?.usage?'<span>'+Number(run.usage.totalTokens||0).toLocaleString()+' Tokens</span>':'')+
+    (data.access.role==='owner'&&!state.ideaId?'<label>执行策略 <select data-agent-policy><option value="auto" '+(a.policy?.mode!=='stepwise'?'selected':'')+'>自动推进</option><option value="stepwise" '+(a.policy?.mode==='stepwise'?'selected':'')+'>逐步审批</option></select></label>':'')+'</div>'+
+    '<div class="desk-feed" aria-live="polite">'+(items||(state.ideaId?
+      '<h3>这个想法值得做吗？</h3><p>可以一起核对目标用户、风险、范围和成功标准。</p><button data-agent-prompt>帮我验证这个想法，先问清关键问题</button>':
+      '<h3>下一步想推进什么？</h3><p>可以请我梳理需求、同步修改接口和任务，或为选定任务准备 PR。</p><button data-agent-prompt>先核对项目现状，给出下一步计划</button>'))+
+    (run?.plan?.length?'<article><strong>执行计划</strong><ol>'+run.plan.map(p=>'<li>'+esc(p.title)+' · '+esc(({done:'完成',in_progress:'进行中',pending:'待处理',blocked:'阻塞',skipped:'跳过'})[p.status])+'</li>').join('')+'</ol></article>':'')+
+    (run?.error?'<p role="alert">'+esc(run.error.message)+'</p>':'')+
+    '<p data-agent-progress role="status">'+(run?.status==='running'?'正在处理…':'')+'</p>'+
+    (approval?'<article class="agent-pending"><strong>负责人审批</strong><p>'+esc(tools[approval.details?.tool]||approval.title)+'</p>'+
+    '<details><summary>审批参数</summary><pre>'+esc(approval.details?.args||'')+'</pre></details>'+
+    (data.access.role==='owner'?'<form data-agent-approval><textarea name="note" maxlength="2000" placeholder="审批理由"></textarea><div><button class="btn btn--primary" value="approved">批准</button> <button class="btn" value="rejected">拒绝</button></div></form>':'')+'</article>':'')+
+    (question?'<article class="agent-pending"><strong>等你回答</strong>'+(canAct?'<form data-agent-answers>'+question.questions.map(q=>'<fieldset><legend>'+esc(q.question)+'</legend>'+
+      q.options.map(o=>'<label><input type="'+(q.multiSelect?'checkbox':'radio')+'" name="'+esc(q.id)+'" value="'+esc(o.label)+'"> '+esc(o.label)+'</label>').join('')+
+      (q.allowCustom?'<input name="'+esc(q.id)+'-custom" maxlength="2000" placeholder="补充回答">':'')+'</fieldset>').join('')+
+      '<div><button class="btn btn--primary" value="answer">提交答案</button> '+(question.allowSkip?'<button class="btn" value="skip">跳过</button>':'')+'</div></form>':
+      question.questions.map(q=>'<p>'+esc(q.question)+'</p>').join(''))+'</article>':'')+'</div>'+
+    '<form data-agent-send><textarea name="message" maxlength="20000" rows="3" aria-label="项目消息" placeholder="描述你要做的事，或让智能体同步改动相关产物。">'+esc(state.draft||'')+'</textarea>'+
+    '<footer><label class="agent-mode">本次 <select name="action"><option value="execute">执行</option><option value="discuss" '+(state.discuss?'selected':'')+'>只讨论</option></select></label><small data-agent-count>'+String((state.draft||'').length)+'/20000</small>'+
+    (busy&&canAct?(['paused_budget','interrupted'].includes(run.status)?'<button type="button" class="btn" data-agent-run="continue">继续</button>':'')+'<button type="button" class="btn" data-agent-run="cancel">停止</button>':'')+
+    '<button class="btn btn--primary" '+(busy||state.sending||readonly||!a.thread?'disabled':'')+'>发送</button></footer></form></section>';
+}
+
+export function bindAgent(root,state,data,actions){
+  const thread=base+'/threads/'+(state.snapshot?.thread?.id||'t_'+data.project.id.slice(2));
+  const send=(path,body)=>api(base+path,{method:'POST',body,signal:actions.signal});
+  const action=async(fn)=>{
+    if(state.sending)return;
+    state.sending=true;
+    try{await fn();}catch(e){actions.error(e.message);}
+    finally{state.sending=false;await actions.refresh().catch(e=>actions.error(e.message));}
+  };
+  const run=state.snapshot?.run,pending=state.snapshot?.pending;
+  const form=root.querySelector('[data-agent-send]');
+  form.elements.action.onchange=()=>{state.discuss=form.elements.action.value==='discuss';};
+  form.message.oninput=()=>{state.draft=form.message.value;root.querySelector('[data-agent-count]').textContent=state.draft.length+'/20000';};
+  form.message.onkeydown=e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();form.requestSubmit();}};
+  form.onsubmit=e=>{
+    e.preventDefault();
+    if(!form.message.value.trim()||live.includes(run?.status))return;
+    action(async()=>{await api(thread+'/turns',{method:'POST',body:{message:form.message.value,discuss:state.discuss===true,idempotencyKey:crypto.randomUUID()},signal:actions.signal});state.draft='';});
+  };
+  root.querySelector('[data-agent-prompt]')?.addEventListener('click',e=>{form.message.value=e.target.textContent;form.message.oninput();form.message.focus();});
+  root.querySelector('[data-agent-older]')?.addEventListener('click',()=>{state.tail=Math.min(500,(state.tail||100)+100);action(async()=>{});});
+  root.querySelector('[data-agent-policy]')?.addEventListener('change',e=>action(()=>api('/api/v2/project/policy',{method:'PATCH',body:{project:data.project.id,mode:e.target.value}})));
+  root.querySelectorAll('[data-agent-run]').forEach(b=>b.onclick=()=>action(()=>send('/runs/'+run.id+'/'+b.dataset.agentRun,{})));
+  root.querySelector('[data-agent-approval]')?.addEventListener('submit',e=>{e.preventDefault();action(()=>send('/approvals/'+pending.approvals[0].id,{decision:e.submitter?.value||'approved',note:e.target.note.value}));});
+  root.querySelector('[data-agent-answers]')?.addEventListener('submit',e=>{
+    e.preventDefault();const q=pending.questions[0],f=new FormData(e.target);
+    action(()=>send('/questions/'+q.id+'/answers',{skip:e.submitter?.value==='skip',answers:q.questions.map(item=>({id:item.id,selected:f.getAll(item.id),custom:f.get(item.id+'-custom')||''}))}));
+  });
+  const feed=root.querySelector('.desk-feed');
+  feed.scrollTop=feed.scrollHeight;
+}
+
+export function connectAgent(id,state,{signal,change,progress,error}){
+  const path=()=>base+'/threads/'+(state.snapshot?.thread?.id||'t_'+id.slice(2));
+  const scope=(state.ideaId?'&idea=':'&project=')+encodeURIComponent(id);
+  let source,timer,pollTimer,stopped=false,polling=false,latest=0,chain=Promise.resolve();
+  const read=()=>{chain=chain.catch(()=>{}).then(async()=>{
+    if(stopped)return;
+    state.snapshot=await api(path()+'?eventsTail='+(state.tail||100)+scope,{signal});
+    state.older=(state.snapshot.eventsFromSeq||0)>1&&(state.tail||100)<500;
+    latest=state.snapshot.lastSeq;
+    change();
+  });return chain;};
+  const refresh=()=>{if(!timer)timer=setTimeout(()=>{timer=null;read().catch(e=>{if(!stopped)error(e.message);});},150);};
+  const usePolling=()=>{
+    if(polling||stopped)return;
+    polling=true;
+    const tick=async()=>{
+      try{
+        if(!state.snapshot)await read();
+        const r=await api(path()+'/events?format=json&wait=1&after='+latest,{signal});
+        if(r.lastSeq!==latest||r.resync)await read();
+      }catch(e){if(!stopped)error(e.message);}
+      if(!stopped)pollTimer=setTimeout(tick,1000);
+    };
+    pollTimer=setTimeout(tick,1000);
+  };
+  const boot=async()=>{
+    await read();
+    if(stopped)return;
+    if(!globalThis.EventSource){usePolling();return;}
+    source=new EventSource(path()+'/events?format=sse&after='+latest);
+    for(const type of ['thread.updated','user.message','assistant.message','run.started','run.interrupted','run.ended','run.resumed','run.paused','tool.result','plan.updated','question.asked','question.answered','approval.requested','approval.decided','artifact.updated','baseline.updated','policy.updated','resync'])source.addEventListener(type,refresh);
+    source.addEventListener('run.progress',e=>{try{progress(JSON.parse(e.data));}catch{/* invalid frame */}});
+    source.onerror=()=>{source.close();usePolling();};
+  };
+  const close=()=>{stopped=true;source?.close();clearTimeout(timer);clearTimeout(pollTimer);};
+  signal?.addEventListener('abort',close,{once:true});
+  boot().catch(e=>{if(!stopped){error(e.message);usePolling();}});
+  return {refresh:read,close};
+}

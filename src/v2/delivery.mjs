@@ -12,32 +12,46 @@ export const ARTIFACTS = {
   decisions: d => d.progress.decisions,
 };
 const stages = { requirements: 'clarify', framework: 'framework', interfaces: 'architecture', architecture: 'architecture' };
+const hasRequirements = value => Boolean(value && Object.values(value).some(v => Array.isArray(v) ? v.some(Boolean) : Boolean(v)));
 const hash = value => createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex');
 
-export function recordDelivery(next, previous) {
+export function recordDelivery(next, previous, options = {}) {
   const prior = previous?.delivery;
   const versions = {};
   const changed = [];
-  const at = new Date().toISOString();
-  const actor = deliveryContext.getStore()?.actor?.login || '系统或本地用户';
+  const at = options.at || new Date().toISOString();
+  const actor = options.by?.login || deliveryContext.getStore()?.actor?.login || '系统或本地用户';
   for (const [key, projectValue] of Object.entries(ARTIFACTS)) {
     const digest = hash(projectValue(next));
     const old = prior?.versions?.[key];
     const differs = !previous || hash(projectValue(previous)) !== digest;
     const status = next[stages[key]]?.status;
-    const rev = old ? old.rev + Number(differs) : 1;
-    const confirmedRev = status === 'confirmed' ? (old && previous?.[stages[key]]?.status === 'confirmed' ? old.confirmedRev : rev) : null;
+    const has=value=>Array.isArray(value)?value.some(has):value&&typeof value==='object'?Object.values(value).some(has):Boolean(value);
+    const rev = old ? old.rev + Number(differs) : Number(has(projectValue(next)));
+    const confirmedRev = rev && status === 'confirmed' ? (old && previous?.[stages[key]]?.status === 'confirmed' && !options.confirm?.includes(key) ? old.confirmedRev : rev) : null;
     versions[key] = { rev, confirmedRev, digest };
     if (differs || (old && old.confirmedRev !== confirmedRev)) changed.push(key);
   }
   const design = Object.keys(stages);
-  const ready = Boolean(next.clarify.summary?.goal && next.framework.modules.length && next.framework.interfaces.length &&
+  const ready = Boolean(hasRequirements(next.clarify.summary) && (next.framework.modules.length || next.framework.tech.length || next.techConstraints) && next.framework.interfaces.length &&
     (next.architecture.layers.length || next.architecture.folders.length || next.architecture.decisions.length) &&
-    design.every(key => versions[key].rev === versions[key].confirmedRev));
+    design.every(key => versions[key].rev > 0 && versions[key].rev === versions[key].confirmedRev));
   const revs = Object.fromEntries(design.map(key => [key, versions[key].rev]));
   const baseline = ready ? (JSON.stringify(prior?.baseline?.revs) === JSON.stringify(revs) ? prior.baseline : { at, actor, revs }) : null;
+  const by = options.by || {kind:'user',login:actor,name:actor};
+  if(baseline && baseline !== prior?.baseline) next.baseline={at,by,approvalId:options.approvalId || null,revs};
+  else if(previous?.baseline) next.baseline=previous.baseline;
+  if (!previous?.artifactVersions || previous.artifactVersions.tasks) {
+    next.artifactVersions=Object.fromEntries(Object.entries(versions).map(([key,v])=>{
+      const last=previous?.artifactVersions?.[key];
+      if(last&&!changed.includes(key)) return [key,last];
+      return [key,key in stages ? {rev:v.rev,confirmedRev:v.confirmedRev,
+        confirmedAt:v.confirmedRev?(last?.confirmedRev===v.confirmedRev?last.confirmedAt:at):null,
+        confirmedBy:v.confirmedRev?(last?.confirmedRev===v.confirmedRev?last.confirmedBy:by):null} : {rev:v.rev,updatedAt:at,updatedBy:by}];
+    }));
+  }
   const audit = prior?.audit || [];
   const rev = (prior?.rev || 0) + Number(!prior || changed.length > 0);
-  next.delivery = { rev, versions, baseline, audit: !prior || changed.length
+  next.delivery = { rev, versions, baseline, stale: Boolean(next.baseline&&!baseline), audit: !prior || changed.length
     ? [...audit, { rev, at, actor, artifacts: changed }].slice(-100) : audit };
 }

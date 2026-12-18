@@ -10,13 +10,15 @@ import { retryMessages } from './prompts.mjs';
 
 export const MAX_ATTEMPTS = 2;
 
-export async function generateValidated({ stage, messages, validate }) {
+export async function generateValidated({ stage, messages, validate, signal }) {
   let msgs = messages;
   const usage = emptyUsage();
   let lastErrors = [];
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const res = await chat({ messages: msgs });
+    signal?.throwIfAborted();
+    const res = await chat({ messages: msgs, signal });
+    signal?.throwIfAborted();
     addUsage(usage, res.usage);
 
     let parsed;

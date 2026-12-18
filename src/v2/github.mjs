@@ -568,3 +568,9 @@ export async function syncRepo(github) {
   ]);
   return { ...base, commits, pulls, syncedAt: nowIso() };
 }
+
+export async function closePullRequest(fullName, number) {
+  if (!Number.isSafeInteger(number) || number < 1) throw githubError(422, 'PR 编号无效');
+  const pr=await ghFetch('/repos/'+fullName+'/pulls/'+number,{method:'PATCH',body:{state:'closed'}});
+  return {closed:pr.state==='closed',pr:number};
+}
