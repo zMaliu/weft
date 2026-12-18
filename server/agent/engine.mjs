@@ -5,6 +5,7 @@ import {parseJsonObject} from '../../src/ai/client.mjs';
 import {artifact,patchArtifact,patchDesignChange} from '../artifacts.mjs';
 import {updateBoard} from '../../src/v2/planning.mjs';
 import {agentModel} from './model.mjs';
+import {replyPreview} from './reply-preview.mjs';
 import {append,bus,events,get,list,put,pointThread,safeText,serialize} from './storage.mjs';
 
 const id=prefix=>prefix+'_'+randomBytes(4).toString('hex');
@@ -35,6 +36,7 @@ const properties={
   delete_project:{},enable_workspace:{},sync_workspace:{},archive_project:{},unarchive_project:{},
 };
 const irreversible=new Set(['merge_pr','delete_repo','delete_project','close_pr']);
+const deleteTarget=(name,doc)=>name==='delete_repo'?doc.github?.fullName:name==='delete_project'?doc.project?.name:null;
 const reads=new Set(Object.keys(properties).filter(k=>/^(get|list|read)_/.test(k)));
 const low=new Set([...reads,'update_plan','ask_user','request_approval','review_pr','list_checks']);
 const summary={
@@ -145,8 +147,8 @@ export async function streamEvents(req,res,url,thread,authorize){
   let last=after,ready=false,queued=[],timer;
   const frame=(event,data,seq)=>!res.destroyed&&res.write((seq?'id: '+seq+'\n':'')+'event: '+event+'\ndata: '+JSON.stringify(data)+'\n\n');
   const send=e=>{
-    if(!ready){queued.push(e);return;}
-    if(!e.seq){frame(e.type,e.data);return;}
+    if(!ready){if(e.seq)queued.push(e);return;}
+    if(!e.seq){if(frame(e.type,e.data)===false)res.end();return;}
     if(e.seq<=last)return;
     last=e.seq;
     if(frame(e.type,e,e.seq)===false)res.end();
@@ -220,6 +222,7 @@ async function useTool(name,args,ctx){
   const {doc,access}=await services.current(thread);
   ctx.signal.throwIfAborted();
   if(ctx.approval&&(ctx.approval.details.rev!==doc.delivery?.rev||ctx.approval.details.repo!==doc.github?.fullName))throw v2Error(409,'审批所对应的版本已变化');
+  if(ctx.approval&&['delete_repo','delete_project'].includes(name)&&deleteTarget(name,doc)!==(ctx.approval.details.fullName||ctx.approval.details.name))throw v2Error(409,'删除目标已变化');
   const owner=access.role==='owner';
   if(run.mode==='discuss'&&!low.has(name))throw v2Error(403,'讨论模式仅允许读取和规划');
   if(run.verifyFirst&&!low.has(name))throw v2Error(409,'恢复前请先使用 get_project_state 检查原有进度');
@@ -241,9 +244,13 @@ async function useTool(name,args,ctx){
     if(!question&&!owner)throw v2Error(403,'需要负责人发起审批');
     const kind=question?'question':approvedKind(name,args,policyOf(doc));
     const guard=name==='merge_pr'?await services.guard?.(doc,args):undefined;
+    const isDelete=['delete_repo','delete_project'].includes(name);
+    if(isDelete&&!deleteTarget(name,doc))throw v2Error(409,'没有可删除的目标');
+    const deletion=name==='delete_repo'?{fullName:doc.github?.fullName,effects:['永久删除 GitHub 仓库，影响所有协作者','清除 Weft 中的仓库关联并停止预览'],recoverable:false}:
+      name==='delete_project'?{projectId:doc.project.id,name:doc.project.name,effects:['删除项目、任务与工作区并停止预览','GitHub 仓库保持原样'],recoverable:false,threadPolicy:'archive'}:null;
     const pending={id:id(question?'q':'ap'),threadId:thread.id,runId:run.id,status:'pending',createdAt:now(),expiresAt:new Date(Date.now()+86400000).toISOString(),kind,
       ...(question?{questions:getQuestions(args),allowSkip:args.allowSkip===true}:{requiredRole:'owner',title:safeText(args.title||name,120),
-        summary:safeText(args.summary||'审核后继续执行',500),details:{tool:name,guard,rev:doc.delivery?.rev,repo:doc.github?.fullName,args:safeText(JSON.stringify(args),10000)}})};
+        summary:safeText(args.summary||'审核后继续执行',500),details:{...deletion,tool:name,guard,rev:doc.delivery?.rev,repo:doc.github?.fullName,args:safeText(JSON.stringify(args),10000)}})};
     if(name==='merge_pr'&&!guard)throw v2Error(409,'请先完成针对当前 PR 的独立审核');
     if(guard?.blocked)throw v2Error(409,guard.blocked);
     run.status=question?'waiting_user':'waiting_approval';
@@ -434,12 +441,12 @@ function launch(thread,run,messages,services,resume){
         }
         const {doc}=await services.current(thread);
         if(doc.project?.archived||doc.archived)throw v2Error(409,'归档会话只读');
-        let characters=0;
-        const result=await services.model({messages,tools:toolSpecs(services.names(thread)),signal,delta:chunk=>{
-          characters+=chunk.length;
-          // Stream progress without exposing unredacted fragments.
-          bus.emit(thread.id,{type:'run.progress',data:{step:run.step+1,characters}});
-        }});
+        const preview=replyPreview(text=>bus.emit(thread.id,{type:'assistant.delta',data:{runId:run.id,text}}));
+        let result;
+        try{
+          bus.emit(thread.id,{type:'run.progress',data:{runId:run.id,step:run.step+1,phase:'model'}});
+          result=await services.model({messages,tools:toolSpecs(services.names(thread)),signal,delta:preview.push});
+        }finally{preview.close();}
         signal.throwIfAborted();
         run.step++;
         if(!services.accountForModels)recordUsage({...result.usage,calls:1});
@@ -578,10 +585,15 @@ export function resume(thread,runId,body,services,pendingId){
       }else{
         if(access.role!=='owner')throw v2Error(403,'只允许负责人审批');
         if(!['approved','rejected'].includes(body.decision))throw v2Error(422,'请选择批准或拒绝');
-        const note=safeText(body.note,2000).trim();
+      const note=safeText(body.note,2000).trim();
         if(body.decision==='approved'){
           const {doc}=await services.current(thread);
           if(doc.delivery?.rev!==pending.details.rev||doc.github?.fullName!==pending.details.repo)throw v2Error(409,'项目版本或仓库已变化，请取消后重新发起');
+          if(['delete_repo','delete_project'].includes(pending.kind)){
+            const target=deleteTarget(pending.kind,doc);
+            if(!target||target!==(pending.details.fullName||pending.details.name))throw v2Error(409,'删除目标已变化，请重新发起');
+            if(body.note!==target)throw v2Error(422,'请输入完整的删除目标名称');
+          }
           if(pending.kind==='merge'){
             const guard=await services.guard(doc,JSON.parse(pending.details.args));
             if(!guard||guard.head!==pending.details.guard.head||guard.base!==pending.details.guard.base||guard.review!==pending.details.guard.review)throw v2Error(409,'PR 或审核已更新');
@@ -592,7 +604,8 @@ export function resume(thread,runId,body,services,pendingId){
         }else if(pending.kind==='merge'){
           await services.rejectMerge?.(thread,pending,note);
         }
-        pending.status=body.decision;resolution={pending,decision:body.decision,note};
+        pending.status=body.decision;resolution={pending,decision:body.decision,
+          note:body.decision==='approved'&&['delete_repo','delete_project'].includes(pending.kind)?'':note};
       }
       pending.resolvedAt=now();pending.resolvedBy=services.actor;
       if(resolution.message&&body.idempotencyKey)pending.decisionKey=safeText(body.idempotencyKey,100);

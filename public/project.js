@@ -7,7 +7,7 @@ import { createProgressStep } from './progress.js';
 import { createTeamPanel } from './team.js';
 import { runtimeHTML } from './runtime.js';
 import {bindDeliveryJobs,deliveryStageLabel} from './delivery-jobs.js';
-import {agentHTML,bindAgent,connectAgent} from './agent.js';
+import {agentHTML,agentView,bindAgent,connectAgent,paintAgentProgress} from './agent.js';
 import {boardHTML,bindBoard} from './board.js';
 import {overviewHTML} from './overview.js';
 
@@ -268,6 +268,7 @@ export async function mount(root, ctx) {
 
   function paint() {
     if (destroyed) return;
+    const chatView=agentView(root);
     runStepCleanup();
     const jobHTML = S.job
       ? '<div class="job-line" id="job-line"><span class="job-dot" aria-hidden="true"></span>' +
@@ -407,7 +408,7 @@ export async function mount(root, ctx) {
     }
     if (S.overview && !S.panel) {
       const overviewRoot = root.querySelector('#overview-root');
-      bindAgent(overviewRoot,S.agent,S.data,{signal:ctx.signal,refresh:async()=>connection?.refresh(),error:message=>showToast(message,'bad')});
+      bindAgent(overviewRoot,S.agent,S.data,{view:chatView,signal:ctx.signal,refresh:async()=>connection?.refresh(),error:message=>showToast(message,'bad')});
       overviewRoot.querySelectorAll('[data-open-stage]').forEach(b=>b.onclick=()=>goStep(b.dataset.openStage));
       overviewRoot.querySelector('[data-team-review]')?.addEventListener('click',()=>{S.panel='team';paint();});
       overviewRoot.querySelectorAll('[data-history-rev]').forEach(b=>b.onclick=async()=>{
@@ -541,10 +542,7 @@ export async function mount(root, ctx) {
           field?.focus({preventScroll:true});if(start!=null)field?.setSelectionRange(start,end);
         }
       },
-      progress:data=>{
-        const line=root.querySelector('[data-agent-progress]');
-        if(line)line.textContent='正在生成 · 第 '+data.step+' 步';
-      },
+      progress:frame=>paintAgentProgress(root,S.agent,frame),
       error:message=>showToast(message,'bad'),
     });
   }

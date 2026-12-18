@@ -106,6 +106,33 @@ test('审批驳回和批准后的执行失败都出现在会话时间线',async(
   }
 });
 
+test('智能体删除审批要求负责人输入准确目标，拒绝和过时审批不执行',async()=>{
+  for(const mode of ['correct','reject','rename']){
+    let step=0,executions=0;
+    const {thread,services,doc}=await fixture(async()=>step++?reply('删除流程结束'):call('delete_project',{}));
+    const name=doc.project.name;
+    services.names=()=>['delete_project'];
+    services.execute=async()=>{executions++;return {deleted:true};};
+    const run=await start(thread,{message:'删除这个隔离测试项目'},services);
+    const waiting=await wait(thread,'waiting_approval');
+    await new Promise(r=>setTimeout(r,20));
+    const id=waiting.pending.id;
+    const pending=await get('pending',id);
+    assert.equal(pending.details.name,name);
+    assert.equal(pending.details.recoverable,false);
+    await assert.rejects(resume(thread,run.id,{decision:'approved',note:'其他项目'},services,id),/输入完整/);
+    assert.equal((await get('pending',id)).status,'pending');
+    if(mode==='rename'){
+      await updateProject(doc.project.id,p=>{p.project.name='更名后的项目';});
+      await assert.rejects(resume(thread,run.id,{decision:'approved',note:name},services,id),{status:409});
+    }
+    assert.equal(executions,0);
+    await resume(thread,run.id,mode==='correct'?{decision:'approved',note:name}:{decision:'rejected'},services,id);
+    await wait(thread,'completed');
+    assert.equal(executions,mode==='correct'?1:0);
+  }
+});
+
 test('智能体读取并更新项目交付计划，旧版本写入被拒绝',async()=>{
   let step=0;
   const plan={kind:'sprint',name:'验证迭代',target:'2027-01-04',expectedBoardRev:0,expectedTaskRev:0};

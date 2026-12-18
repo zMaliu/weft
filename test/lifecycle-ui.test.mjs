@@ -42,3 +42,20 @@ test('会话显示额度和用量来源，仅运行发起人或负责人可直�
   assert.doesNotMatch(view('observer'),/>发送回答<\/button>/);
   assert.match(view('observer'),/btn--primary" disabled>发送<\/button>/);
 });
+
+test('会话显示回答记录与删除影响，预览文本按纯文本处理',()=>{
+  const snapshot={thread:{},run:{id:'r_test',status:'running'},events:[
+    {type:'question.asked',actor:{},data:{questions:[{question:'应该支持什么？'}]}},
+    {type:'question.answered',actor:{login:'tester'},data:{answers:[{selected:['项目看板'],custom:'支持移动端'}]}},
+    {type:'approval.decided',actor:{login:'owner'},data:{status:'rejected',note:'先补齐验收'}},
+  ],pending:{approvals:[{kind:'delete_repo',details:{tool:'delete_repo',fullName:'owner/repo',effects:['停止预览']}}]}};
+  const view=role=>agentHTML({snapshot,preview:{runId:'r_test',text:'<b>实时回复</b>'}},{project:{},access:{role}});
+  const owner=view('owner');
+  assert.match(owner,/应该支持什么？/);
+  assert.match(owner,/项目看板 · 支持移动端/);
+  assert.match(owner,/已拒绝操作[\s\S]*先补齐验收/);
+  assert.match(owner,/&lt;b&gt;实时回复&lt;\/b&gt;/);
+  assert.match(owner,/owner\/repo[\s\S]*停止预览/);
+  assert.match(owner,/value="approved" disabled>确认删除/);
+  assert.doesNotMatch(view('member'),/data-agent-approval/);
+});

@@ -6,11 +6,11 @@ import {createProject,readProject,saveIdeaAnalysis} from '../src/v2/store.mjs';
 
 const fakeKey='test-only';
 const tick=()=>new Promise(r=>setTimeout(r,10));
-const tool=(name,args)=>({role:'assistant',content:null,tool_calls:[{id:'call_'+name,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
+const tool=(name,args)=>({role:'assistant',content:null,tool_calls:[{index:0,id:'call_'+name,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
 const reply=content=>({role:'assistant',content});
 function modelStream(m){
   const line=obj=>'data: '+JSON.stringify(obj)+'\r\n\r\n';
-  const result=line({choices:[{delta:m}]})+line({choices:[],usage:{total_tokens:14}})+'data: [DONE]\r\n\r\n';
+  const result=line({choices:[{delta:m,finish_reason:m.tool_calls?'tool_calls':'stop'}]})+line({choices:[],usage:{total_tokens:14}})+'data: [DONE]\r\n\r\n';
   const bytes=new TextEncoder().encode(result);
   return new Response(new ReadableStream({start(c){for(let i=0;i<bytes.length;i+=13)c.enqueue(bytes.slice(i,i+13));c.close();}}),{headers:{'Content-Type':'text/event-stream'}});
 }

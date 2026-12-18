@@ -11,7 +11,7 @@ import {modelUsage,withModelScope} from '../server/model-usage.mjs';
 
 const wait=()=>new Promise(resolve=>setTimeout(resolve,10));
 const usage={prompt_tokens:3000,completion_tokens:1000,total_tokens:4000};
-const sse=delta=>new Response('data: '+JSON.stringify({choices:[{delta}],usage})+'\n\ndata: [DONE]\n\n');
+const sse=delta=>new Response('data: '+JSON.stringify({choices:[{delta,finish_reason:delta.tool_calls?'tool_calls':'stop'}],usage})+'\n\ndata: [DONE]\n\n');
 const localModel='http://127.0.0.1:1';
 const key='fixture-model-key-no-external-calls';
 

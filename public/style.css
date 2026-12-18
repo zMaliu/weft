@@ -1724,6 +1724,8 @@ html[data-theme="dark"] {
 .desk-feed > p { margin: 0; color: var(--ink-soft); font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .desk-feed > button { align-self: flex-start; max-width: 100%; padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); color: var(--ink-soft); text-align: left; font-size: 12px; line-height: 1.5; }
 .desk-feed article { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line-soft); border-radius: 12px; background: var(--paper); }
+.desk-feed [data-agent-preview] { border-style: dashed; }
+.desk-feed [data-agent-preview][hidden] { display: none; }
 .desk-feed article > small { color: var(--muted); font-size: 10px; }
 .desk-feed article > strong { color: var(--work-accent); font-size: 11px; }
 .desk-feed article > p { margin: 0; color: var(--ink-soft); font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }

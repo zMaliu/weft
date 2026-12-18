@@ -394,7 +394,7 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
       if(JSON.parse(options.body).stream){
         const delta=nextTool?{tool_calls:[{index:0,id:'fixture-merge',function:{name:'merge_pr',arguments:JSON.stringify(nextTool)}}]}:{content:'已记录负责人决定'};
         nextTool=null;
-        return new Response('data: '+JSON.stringify({choices:[{delta}]})+'\n\ndata: [DONE]\n\n');
+        return new Response('data: '+JSON.stringify({choices:[{delta,finish_reason:delta.tool_calls?'tool_calls':'stop'}]})+'\n\ndata: [DONE]\n\n');
       }
       const reply = { review: { verdict: reviewVerdict, summary: '已检查边界条件。', findings: reviewVerdict==='pass'?[]:[
         { severity: 'major', module: 'M1', file: 'src/example.js', line: 1, problem: '缺少错误处理', why: '调用方无法区分异常', suggestion: '返回明确的错误结果' },
