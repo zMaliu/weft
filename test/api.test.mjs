@@ -52,6 +52,29 @@ test('健康检查不依赖任何外部服务', async () => {
   assert.equal(typeof body.ai.configured, 'boolean');
 });
 
+test('工作台提供加载状态，前端资源使用当前发布版本的路径',async()=>{
+  const {body:{version}}=await get('/healthz');
+  const staticPath='/static/'+version+'/';
+  for(const path of ['/','/index.html','/opening-workspace']){
+    const page=await fetch(base+path);
+    assert.equal(page.status,200);
+    const html=await page.text();
+    assert.ok(html.includes('src="'+staticPath+'boot.js"'));
+    assert.ok(html.includes('href="'+staticPath+'style.css"'));
+    assert.doesNotMatch(html,/\{\{WEFT_VERSION\}\}/);
+    assert.match(html,/role="status">正在打开织序 Weft/);
+    assert.equal(Number(page.headers.get('content-length')),Buffer.byteLength(html));
+  }
+  for(const [name,type] of [['boot.js','javascript'],['app.js','javascript'],['style.css','css'],['project.js','javascript']]){
+    const asset=await fetch(base+staticPath+name);
+    assert.equal(asset.status,200);
+    assert.ok(asset.headers.get('content-type').includes(type));
+    assert.equal((await asset.arrayBuffer()).byteLength,Number(asset.headers.get('content-length')));
+  }
+  assert.equal((await fetch(base+'/static/stale/app.js')).status,404);
+  assert.equal((await fetch(base+staticPath+'missing.js')).status,404);
+});
+
 test('项目列表：种子与 AI 草稿都能被列出，且默认项目是基线快照', async () => {
   const { status, body } = await get('/api/projects');
   assert.equal(status, 200);

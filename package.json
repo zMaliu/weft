@@ -1,6 +1,6 @@
 {
   "name": "weft",
-  "version": "2.8.5",
+  "version": "2.8.6",
   "private": true,
   "type": "module",
   "description": "织序 Weft —— 以智能体为中心的软件开发协作工作台",

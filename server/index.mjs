@@ -3276,21 +3276,26 @@ function requireIdea(idea) {
 
 // ── 静态资源 ─────────────────────────────────────────────────────
 async function serveStatic(req, res, url) {
-  const path = url.pathname === '/' ? '/index.html' : url.pathname;
+  const versioned=url.pathname.match(/^\/static\/([^/]+)\/([a-zA-Z0-9_-]+\.(?:js|css))$/);
+  if(url.pathname.startsWith('/static/')&&versioned?.[1]!==VERSION)throw httpError(404,'静态资源已更新，请刷新页面');
+  const path=versioned?'/'+versioned[2]:url.pathname==='/'?'/index.html':url.pathname;
   const file = resolve(PUBLIC, '.' + path);
+  const sendPage=async()=>{
+    const template=await readFile(join(PUBLIC,'index.html'),'utf8');
+    const html=template.replaceAll('{{WEFT_VERSION}}',VERSION);
+    return send(res,200,html,MIME['.html'],{'Content-Length':Buffer.byteLength(html)});
+  };
   if (file !== resolve(PUBLIC) && !file.startsWith(resolve(PUBLIC) + sep)) {
     throw httpError(403, 'forbidden');
   }
   try {
-    const body = await readFile(file);
-    return send(res, 200, body, MIME[extname(file)] || 'application/octet-stream');
+    if(path==='/index.html')return await sendPage();
+    const body=await readFile(file);
+    return send(res,200,body,MIME[extname(file)]||'application/octet-stream',{'Content-Length':body.length});
   } catch (err) {
     if (err.code !== 'ENOENT') throw err;
     // 前端是单页应用：未知路径回落到 index.html
-    if (!extname(path)) {
-      const html = await readFile(join(PUBLIC, 'index.html'));
-      return send(res, 200, html, MIME['.html']);
-    }
+    if(!extname(path))return sendPage();
     throw httpError(404, 'not found: ' + path);
   }
 }

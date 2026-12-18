@@ -1,12 +1,4 @@
 // 路由：工作台（想法 + 项目）/ 想法详情 / 项目四步 / 设置 / GitHub 导入。
-import {mountIdeaConversation} from './idea-agent.js';
-import { mountIdea } from './ideas.js';
-import { mountMain } from './main.js';
-import { mountSettings } from './settings.js';
-import { mountGithub } from './github.js';
-import {mountCollaboration} from './collaboration.js';
-import {mountSearch} from './search.js';
-import { mount as mountProject } from './project.js';
 import { api, esc, showToast, skeleton } from './lib.js';
 
 const main = document.getElementById('main');
@@ -112,45 +104,56 @@ async function route() {
       main.classList.add('main--workspace');
       setHeader(workspaceHeader());
       setTitle('');
-      await mountMain(view, ctx);
+      const {mountMain}=await import('./main.js');
+      if(!signal.aborted)await mountMain(view,ctx);
     } else if (parsed.name === 'idea') {
       main.classList.add('main--idea');
       setHeader(simpleHeader('#/', '想法'));
       setTitle('想法');
-      if(ctx.params.get('view')==='details'||ctx.params.has('analyze'))await mountIdea(view,ctx);
-      else await mountIdeaConversation(view,ctx);
+      if(ctx.params.get('view')==='details'||ctx.params.has('analyze')){
+        const {mountIdea}=await import('./ideas.js');
+        if(!signal.aborted)await mountIdea(view,ctx);
+      }else{
+        const {mountIdeaConversation}=await import('./idea-agent.js');
+        if(!signal.aborted)await mountIdeaConversation(view,ctx);
+      }
     } else if (parsed.name === 'settings') {
       main.classList.add('main--settings');
       setHeader(simpleHeader('#/', '设置'));
       setTitle('设置');
-      await mountSettings(view, ctx);
+      const {mountSettings}=await import('./settings.js');
+      if(!signal.aborted)await mountSettings(view,ctx);
     } else if (parsed.name === 'github') {
       main.classList.add('main--workspace');
       setHeader(workspaceHeader());
       setTitle('从 GitHub 导入');
-      await mountGithub(view, ctx);
+      const {mountGithub}=await import('./github.js');
+      if(!signal.aborted)await mountGithub(view,ctx);
     } else if(parsed.name==='collaboration'){
       main.classList.add('main--workspace');
       setHeader(simpleHeader('#/','协作总览'));
       setTitle('协作总览');
-      await mountCollaboration(view,ctx);
+      const {mountCollaboration}=await import('./collaboration.js');
+      if(!signal.aborted)await mountCollaboration(view,ctx);
     } else if(parsed.name==='search'){
       main.classList.add('main--workspace');
       setHeader(simpleHeader('#/','搜索'));
       setTitle('搜索');
-      await mountSearch(view,ctx);
+      const {mountSearch}=await import('./search.js');
+      if(!signal.aborted)await mountSearch(view,ctx);
     } else {
       main.classList.add('main--project');
       setHeader(simpleHeader('#/', ''));
       setTitle('');
-      await mountProject(view, ctx);
+      const {mount}=await import('./project.js');
+      if(!signal.aborted)await mount(view,ctx);
     }
   } catch (err) {
     if (!signal.aborted) {
       setHeader(workspaceHeader());
       view.innerHTML = '<div class="pane"><p class="empty-line">页面加载失败。</p><p class="inline-error" role="alert">' +
         esc(err?.message || '未知错误') + '</p><button class="btn" type="button">重新加载</button></div>';
-      view.querySelector('button').addEventListener('click', route);
+      view.querySelector('button').addEventListener('click',()=>location.reload());
     }
   }
   if (!signal.aborted && !view.contains(document.activeElement) && !header.contains(document.activeElement)) {
