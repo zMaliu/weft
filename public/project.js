@@ -50,7 +50,7 @@ export async function mount(root, ctx) {
     runtime: ctx.params?.get('view') === 'runtime',
     runtimeState: {},
     board: ctx.params?.get('view') === 'board',
-    boardState: {},
+    boardState: {selected:ctx.params?.get('task')||'',planOpen:ctx.params?.has('plan'),planKey:ctx.params?.get('plan')||''},
     overview: !ctx.params?.has('step') || ctx.params?.get('view') === 'overview',
     agent: { reply: '', suggestions: [], proposal: null, busy: false },
     settings: null,
@@ -83,7 +83,10 @@ export async function mount(root, ctx) {
   function syncUrl() {
     if (!S.step) return;
     if (S.board && !S.panel) {
-      history.replaceState(null,'','#/p/'+encodeURIComponent(id)+'?view=board');
+      const params=new URLSearchParams({view:'board'});
+      if(S.boardState.selected&&S.boardState.selected!=='new')params.set('task',S.boardState.selected);
+      if(S.boardState.planKey)params.set('plan',S.boardState.planKey);
+      history.replaceState(null,'','#/p/'+encodeURIComponent(id)+'?'+params);
       return;
     }
     if (S.runtime && !S.panel) {
@@ -365,7 +368,7 @@ export async function mount(root, ctx) {
       });
     }
     if(S.board&&!S.panel){
-      bindBoard(root.querySelector('#board-root'),S.data,S.boardState,{paint,save:data=>{S.data=data;S.error=null;if(S.boardState.selected==='new')S.boardState.selected='';paint();},error:message=>showToast(message,'bad')});
+      bindBoard(root.querySelector('#board-root'),S.data,S.boardState,{paint:()=>{syncUrl();paint();},save:data=>{S.data=data;S.error=null;if(S.boardState.selected==='new')S.boardState.selected='';syncUrl();paint();},error:message=>showToast(message,'bad')});
       return;
     }
     if (S.runtime && !S.panel) {

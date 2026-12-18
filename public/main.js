@@ -87,6 +87,7 @@ export async function mountMain(root, ctx) {
       <div class="work-heading">
         <h1>工作台</h1>
         <div class="work-actions">
+          <a class="btn" href="#/collaboration">协作总览</a>
           ${workspaceAdmin ? '<a class="btn" href="#/github" data-import-link>从 GitHub 导入</a>' : ''}
           <button class="btn btn--primary" type="button" data-compose><span aria-hidden="true">＋ </span>从想法开始</button>
         </div>

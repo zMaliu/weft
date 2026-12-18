@@ -73,3 +73,22 @@ export function patchArtifact(doc,key,body,access){
   }
   if(Object.keys(edits).length)applyEdits(doc,edits);
 }
+
+export function patchDesignChange(doc,updates,access){
+  if(access.role!=='owner')throw v2Error(403,'只有项目负责人可以同步修改多类产物');
+  const order=['requirements','framework','interfaces','architecture','scenarios','tasks'];
+  if(!Array.isArray(updates)||updates.length<2||updates.length>order.length||
+    updates.some(u=>!u||typeof u!=='object'||Array.isArray(u)||!order.includes(u.artifact)||
+      !Number.isSafeInteger(u.expectedRev)||Object.keys(u).some(k=>!['artifact','expectedRev','value'].includes(k)))||
+    new Set(updates.map(u=>u.artifact)).size!==updates.length)throw v2Error(422,'请选择至少两类不同的产物，并填写各自的当前版本');
+  const rows=updates.slice().sort((a,b)=>order.indexOf(a.artifact)-order.indexOf(b.artifact));
+  for(const row of rows){
+    const state=artifact(doc,row.artifact);
+    if(row.expectedRev!==state.rev)throw v2Error(409,'产物版本已变化，请重新核对变更',{artifact:row.artifact,currentRev:state.rev});
+  }
+  // Stage the complete change before copying any updated artifacts into the project.
+  const draft=structuredClone(doc);
+  for(const row of rows)patchArtifact(draft,row.artifact,row,access);
+  Object.assign(doc,draft);
+  return rows.map(row=>row.artifact);
+}

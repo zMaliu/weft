@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {appendFile,readFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {AGENT_DIR,createProject,readProject} from '../src/v2/store.mjs';
+import {AGENT_DIR,createProject,readProject,updateProject} from '../src/v2/store.mjs';
+import {artifact} from '../server/artifacts.mjs';
 import {cancel,ensureThread,get,list,put,resume,snapshotThread,start} from '../server/agent/engine.mjs';
 import {append,events} from '../server/agent/storage.mjs';
 
@@ -54,9 +55,18 @@ test('暂停预算后继续同一运行，事件尾损伤不使事件读取失�
   await new Promise(r=>setTimeout(r,20));
   assert.equal((await resume(thread,run.id,{},services)).run.id,run.id);
   assert.equal((await wait(thread,'completed')).step,25);
+  // The terminal run record is saved before the matching timeline event.
+  let finalEvent;
+  for(let i=0;i<200;i++){
+    finalEvent=(await events(thread.id)).at(-1);
+    if(finalEvent?.type==='run.ended')break;
+    await new Promise(r=>setTimeout(r,5));
+  }
+  assert.equal(finalEvent?.type,'run.ended');
   const file=join(AGENT_DIR,'events',thread.id+'.jsonl');
   await appendFile(file,'{"seq":');
   const prev=(await events(thread.id)).at(-1);
+  assert.equal(prev.seq,finalEvent.seq);
   const entry=await append(thread,null,'system.notice',{kind:'system'},{message:'恢复后可读'});
   assert.equal(entry.seq,prev.seq+1);
   assert.equal((await events(thread.id)).at(-1).seq,entry.seq);
@@ -88,6 +98,50 @@ test('智能体读取并更新项目交付计划，旧版本写入被拒绝',asy
   const trail=await events(thread.id);
   assert.equal(trail.filter(e=>e.type==='board.updated').length,1);
   assert.ok(trail.some(e=>e.type==='tool.result'&&e.data.ok===false));
+});
+
+test('智能体批量同步需求、接口与验收任务，失败时保留原有设计',async()=>{
+  let step=0,updates;
+  const {thread,services,doc}=await fixture(async()=>[
+    call('apply_design_change',{updates:updates.map(row=>row.artifact==='tasks'?{...row,value:{tasks:[{id:'T1',dependsOn:['T1']}]}}:row)}),
+    call('apply_design_change',{updates}),
+    call('apply_design_change',{updates:updates.map(row=>row.artifact==='requirements'?{...row,value:{goal:'旧编辑不得覆盖'}}:row)}),
+    reply('已同步需求、接口与验收任务'),
+  ][step++]);
+  services.names=()=>['apply_design_change'];
+  const before=await updateProject(doc.project.id,d=>{
+    d.clarify.summary={goal:'提供公开注册'};
+    d.clarify.status='confirmed';
+    d.framework.modules=[{id:'M1',name:'访问控制'}];
+    d.framework.interfaces=[{id:'I1',module:'M1',name:'注册',method:'POST',path:'/register'}];
+    d.framework.status='confirmed';
+    d.framework.tasks=[{id:'T1',module:'M1',title:'注册',status:'doing',
+      pull:{repo:'fixture/repo',number:5,state:'open',sha:'a'.repeat(40)}}];
+    d.architecture.status='confirmed';
+    d.architecture.folders=[{path:'src',purpose:'后端代码'}];
+  });
+  assert.ok(before.delivery.baseline);
+  updates=[
+    ['tasks',{tasks:[{id:'T1',title:'受邀注册',acceptance:['没有邀请码时返回 403']}]}],
+    ['interfaces',[{id:'I1',auth:'要求有效邀请'}]],
+    ['requirements',{goal:'仅限受邀成员注册'}],
+  ].map(([key,value])=>({artifact:key,expectedRev:artifact(before,key).rev,value}));
+  await start(thread,{message:'只让受邀成员注册，同时同步相关设计和任务'},services);
+  await wait(thread,'completed');
+  const next=await readProject(doc.project.id);
+  assert.equal(next.delivery.rev,before.delivery.rev+1);
+  assert.equal(next.clarify.summary.goal,'仅限受邀成员注册');
+  assert.equal(next.framework.interfaces[0].auth,'要求有效邀请');
+  assert.deepEqual(next.framework.tasks[0].acceptance,['没有邀请码时返回 403']);
+  assert.equal(next.framework.tasks[0].pull.number,5);
+  assert.equal(next.framework.tasks[0].status,'doing');
+  assert.equal(next.delivery.baseline,null);
+  assert.equal(next.delivery.stale,true);
+  const trail=await events(thread.id);
+  const writes=trail.filter(e=>e.type==='artifact.updated');
+  assert.equal(writes.length,3);
+  assert.deepEqual([...new Set(writes.map(e=>e.data.changeRev))],[next.delivery.rev]);
+  assert.equal(trail.filter(e=>e.type==='tool.result'&&e.data.ok===false).length,2);
 });
 
 test('取消等待中的工具后，不执行同批次剩余修改',async()=>{

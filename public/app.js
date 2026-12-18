@@ -4,6 +4,7 @@ import { mountIdea } from './ideas.js';
 import { mountMain } from './main.js';
 import { mountSettings } from './settings.js';
 import { mountGithub } from './github.js';
+import {mountCollaboration} from './collaboration.js';
 import { mount as mountProject } from './project.js';
 import { api, esc, showToast, skeleton } from './lib.js';
 
@@ -21,6 +22,7 @@ function parseHash() {
   if (segs[0] === 'ideas' && segs[1]) return { name: 'idea', id: decodeURIComponent(segs[1]), params };
   if (segs[0] === 'settings') return { name: 'settings', params };
   if (segs[0] === 'github') return { name: 'github', params };
+  if (segs[0] === 'collaboration') return { name: 'collaboration', params };
   return { name: 'home', params };
 }
 
@@ -126,6 +128,11 @@ async function route() {
       setHeader(workspaceHeader());
       setTitle('从 GitHub 导入');
       await mountGithub(view, ctx);
+    } else if(parsed.name==='collaboration'){
+      main.classList.add('main--workspace');
+      setHeader(simpleHeader('#/','协作总览'));
+      setTitle('协作总览');
+      await mountCollaboration(view,ctx);
     } else {
       main.classList.add('main--project');
       setHeader(simpleHeader('#/', ''));

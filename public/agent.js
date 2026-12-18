@@ -4,6 +4,7 @@ const base='/api/v2/agent';
 const live=['running','cancelling','waiting_user','waiting_approval','paused_budget','interrupted'];
 const labels={running:'执行中',cancelling:'停止中',waiting_user:'等你回答',waiting_approval:'待负责人批准',paused_budget:'预算暂停',interrupted:'服务重启后可继续',completed:'已完成',failed:'运行失败',cancelled:'已停止'};
 const tools={update_requirements:'更新需求',update_framework:'更新功能设计',update_interfaces:'更新接口',update_architecture:'更新架构',update_tasks:'调整任务',implement_task:'实现任务',review_pr:'独立审核',run_checks:'运行检查',request_baseline:'确认基线',merge_pr:'合并 PR',delete_repo:'删除 GitHub 仓库',delete_project:'删除 Weft 项目',close_pr:'关闭 PR',scaffold_project:'生成框架'};
+Object.assign(tools,{apply_design_change:'同步修改相关产物',get_delivery_plan:'读取交付计划',update_delivery_plan:'更新交付计划'});
 
 export function agentHTML(state,data){
   const a=state.snapshot||{};

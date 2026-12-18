@@ -2107,6 +2107,27 @@ html[data-theme="dark"] .btn--primary:hover:not(:disabled) {
 .board-delivery :is(h4,p) { margin:0; }
 .board-roadmap { display:grid; gap:10px; padding-left:20px; }
 .board-roadmap li { padding:8px 0; overflow-wrap:anywhere; }
+.collab-view { max-width:1040px; margin:0 auto; display:grid; gap:20px; }
+.collab-header h1 { margin:6px 0; }
+.collab-header p,.collab-empty { color:var(--muted); margin:0; }
+.collab-stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:8px; margin:0; }
+.collab-stats div { border:1px solid var(--line); background:var(--surface); border-radius:10px; padding:12px; }
+.collab-stats dt { color:var(--muted); font-size:12px; }
+.collab-stats dd { margin:3px 0 0; font-size:24px; font-variant-numeric:tabular-nums; }
+.collab-panel { border:1px solid var(--line); border-radius:14px; background:var(--surface); padding:clamp(10px,3vw,22px); min-width:0; }
+.collab-panel .work-views { flex-wrap:wrap; }
+.collab-filter { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:14px 0; }
+.collab-filter select { max-width:100%; border:1px solid var(--line); border-radius:8px; padding:7px; color:var(--ink); background:var(--paper); }
+.collab-list { list-style:none; padding:0; margin:0; }
+.collab-list li { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:12px 0; border-top:1px solid var(--line); overflow-wrap:anywhere; }
+.collab-row-main { flex:1 1 220px; min-width:0; }
+.collab-row-main a { color:var(--ink); font-weight:650; }
+.collab-row-main p,.collab-note { color:var(--muted); font-size:13px; margin:4px 0 0; }
+.collab-note { width:100%; }
+.collab-badge,.collab-progress { padding:4px 8px; background:var(--paper-2); border-radius:6px; color:var(--ink-soft); font-size:12px; }
+.collab-badge.is-warn { color:var(--ink); border:1px solid currentColor; }
+.collab-progress { display:flex; align-items:center; gap:8px; }
+.collab-progress progress { width:75px; accent-color:var(--teal); }
 dialog { max-width:min(92vw,780px); max-height:85vh; border:1px solid var(--line); background:var(--paper); color:var(--ink); border-radius:12px; }
 dialog pre { max-height:58vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
 @media (max-width:820px) { .board-columns { grid-template-columns:repeat(2,minmax(0,1fr)); } }

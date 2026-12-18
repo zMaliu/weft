@@ -1,14 +1,33 @@
 import {safeText} from './redact.mjs';
 
-export function setTaskPull(task,repo,pr) {
+export function setTaskPull(task,repo,pr,baseline) {
+  const samePull=task.pull?.repo===repo&&task.pull.number===pr.number;
+  const baselineRevs=samePull?task.pull.baselineRevs:baseline?.revs;
   task.pull={
     repo,number:pr.number,branch:pr.head,base:pr.base,sha:pr.headSha,
     state:pr.merged?'merged':pr.state==='closed'?'closed':'open',
     mergeCommit:pr.merged?pr.mergeCommit:'',
+    ...(baselineRevs?{baselineRevs:{...baselineRevs}}:{}),
   };
   if(pr.merged)task.status='done';
   else if(pr.state==='open'&&task.status==='todo')task.status='doing';
   return task.pull;
+}
+
+export function taskEvidence(doc,task) {
+  const pull=task.pull||null;
+  const current=doc.delivery?.baseline?.revs;
+  const keys=['requirements','framework','interfaces','architecture'];
+  const baseline=pull?.baselineRevs?{
+    revs:pull.baselineRevs,
+    current:Boolean(current&&keys.every(key=>current[key]===pull.baselineRevs[key])),
+  }:null;
+  const checks=(doc.checks||[]).filter(c=>c.taskId===task.id||(pull?.sha&&pull.repo===doc.github?.fullName&&c.commit===pull.sha))
+    .slice(0,10).map(c=>({id:c.id,at:c.at,status:c.status,phase:c.phase,commit:c.commit||'',
+      current:Boolean(pull?.sha&&pull.repo===doc.github?.fullName&&c.commit===pull.sha)}));
+  const reviews=pull?.sha&&pull.repo===doc.github?.fullName?(doc.reviews||[]).filter(r=>r.pr===pull.number&&r.commit===pull.sha).slice(0,5)
+    .map(r=>({id:r.id,verdict:r.verdict,status:r.status,human:r.human?.approved===true,at:r.at,mergeCommit:r.mergeCommit||''})):[];
+  return {pull,baseline,checks,reviews};
 }
 
 export function taskHandoff(doc,task) {

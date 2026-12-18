@@ -11,7 +11,8 @@ import * as agent from './agent/engine.mjs';
 import {append as appendAgent,safeText} from './agent/storage.mjs';
 import {getSnapshot,backup} from '../src/v2/history.mjs';
 import {updateBoard} from '../src/v2/planning.mjs';
-import {setTaskPull,taskHandoff} from '../src/v2/handoff.mjs';
+import {collaborationOverview,readMentionsThrough} from '../src/v2/collaboration.mjs';
+import {setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
 import {checkBranch,runSnapshot} from '../src/v2/checks.mjs';
 import {isSensitivePreviewPath} from '../src/v2/preview.mjs';
 import { deliveryContext } from '../src/v2/delivery.mjs';
@@ -69,6 +70,7 @@ import {
   deleteProject as deleteV2Project,
   findProjectByGithub as findV2ProjectByGithub,
   listIdeas as listV2Ideas,
+  listProjectDocuments,
   listProjects as listV2Projects,
   markIdeaTransferred as markV2IdeaTransferred,
   projectPayload as v2Payload,
@@ -139,7 +141,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const fsRoot = () => process.env.LOOM_FS_ROOT || homedir();
 
 function isInsideRoot(target, root) {
@@ -1032,7 +1034,10 @@ async function handleApi(req, res, url) {
     const key=body.task||url.searchParams.get('task');
     const task=doc.framework.tasks.find(t=>t.id===key);
     if(!task)throw httpError(404,'工作项不存在');
-    if(method==='GET')return sendJson(res,200,{markdown:taskHandoff(doc,task),baseline:doc.baseline.revs});
+    if(method==='GET'){
+      if(url.searchParams.get('view')==='evidence')return sendJson(res,200,taskEvidence(doc,task));
+      return sendJson(res,200,{markdown:taskHandoff(doc,task),baseline:doc.baseline.revs});
+    }
     if(doc.project.archived||!doc.github)throw httpError(409,'请先关联仓库并确认项目处于活跃状态');
     if(access.role!=='owner'&&!access.editTasks.includes(task.module))throw httpError(403,'需要此工作项的编辑权限');
     if(!Number.isSafeInteger(body.pr)||body.pr<1)throw httpError(422,'请输入有效的 PR 编号');
@@ -1045,7 +1050,7 @@ async function handleApi(req, res, url) {
       if(permission.role!=='owner'&&!permission.editTasks.includes(row.module))throw httpError(403,'需要此工作项的编辑权限');
       if(row.pull&&(row.pull.repo!==repo||row.pull.number!==pr.number)&&permission.role!=='owner')throw httpError(403,'只有负责人可以替换已关联的 PR');
       if(row.pull&&JSON.stringify(row.pull)!==JSON.stringify(task.pull))throw httpError(409,'PR 关联已更新，请刷新工作项');
-      setTaskPull(row,repo,pr);
+      setTaskPull(row,repo,pr,current.delivery?.baseline);
       if(pr.state==='open'&&!current.github.pulls.some(item=>item.number===pr.number)){
         current.github.pulls.unshift({number:pr.number,title:pr.title,user:pr.user,url:pr.url,state:pr.state,head:pr.head,base:pr.base});
       }
@@ -1350,6 +1355,29 @@ async function handleApi(req, res, url) {
   }
 
   // ── v4 工作台：澄清 → 框架 → 架构 → 进度 ─────────────────────────
+  if(path==='/api/v2/workspace/collaboration'&&method==='GET'){
+    const docs=await listProjectDocuments({actor:req.actor,includeUnassigned:req.workspaceAdmin});
+    const entries=await Promise.all(docs.map(async doc=>{
+      const access=projectAccess(doc,req);
+      const attention=await agent.projectAttention(doc,access);
+      return {doc,access,attention};
+    }));
+    return sendJson(res,200,{...collaborationOverview(entries,undefined,url.searchParams.get('project')||''),personal:Boolean(req.actor)});
+  }
+
+  if(path==='/api/v2/workspace/collaboration/read'&&method==='POST'){
+    const {project,event}=await readBody(req);
+    if(typeof event!=='string'||event.length>80)throw httpError(422,'提醒编号无效');
+    const {doc}=await requireProject(req,project);
+    await updateV2Project(doc.project.id,current=>{
+      if(current.project.archived)throw httpError(409,'归档项目只读');
+      const read=readMentionsThrough(current,projectAccess(current,req),event);
+      if(read===null)throw httpError(404,'提醒不存在');
+      return read;
+    });
+    return sendJson(res,200,{ok:true});
+  }
+
   if (path === '/api/v2/home' && method === 'GET') {
     const includeArchived = url.searchParams.get('archived') === '1';
     return sendJson(res, 200, { projects: await listV2Projects({ includeArchived, actor: req.actor, includeUnassigned: req.workspaceAdmin }) });
@@ -2023,7 +2051,7 @@ async function handleApi(req, res, url) {
       await updateV2Project(doc.project.id,latest=>{
         const task=latest.framework.tasks.find(item=>item.id===current.id);
         if(!task||latest.github?.fullName!==fresh.github.fullName)throw httpError(409,'PR 已创建，但对应任务或仓库已变化：'+pr.url);
-        setTaskPull(task,fresh.github.fullName,{...pr,head:branch,base:baseBranch,headSha:commit.sha});
+        setTaskPull(task,fresh.github.fullName,{...pr,head:branch,base:baseBranch,headSha:commit.sha},fresh.delivery?.baseline);
         task.aiRun=evidence;
       });
       return { taskId: current.id, aiRun:evidence, testCommand: implementation.testCommand, check, attempts, files: implementation.files.map((file) => file.path) };

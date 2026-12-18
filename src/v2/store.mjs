@@ -262,6 +262,8 @@ function normalizeFramework(raw) {
       repo:str(t.pull.repo),number:t.pull.number,branch:str(t.pull.branch),base:str(t.pull.base),
       sha:str(t.pull.sha).slice(0,40),state:['open','closed','merged'].includes(t.pull.state)?t.pull.state:'open',
       mergeCommit:str(t.pull.mergeCommit).slice(0,40),
+      ...(t.pull.baselineRevs&&['requirements','framework','interfaces','architecture'].every(k=>Number.isSafeInteger(t.pull.baselineRevs[k])&&t.pull.baselineRevs[k]>0)?
+        {baselineRevs:Object.fromEntries(['requirements','framework','interfaces','architecture'].map(k=>[k,t.pull.baselineRevs[k]]))}:{}),
     }}:{}),
     aiRun: t.aiRun && typeof t.aiRun === 'object' ? {
       ...(t.aiRun.repo?{repo:str(t.aiRun.repo)}:{}),
@@ -690,7 +692,7 @@ export async function saveGithub(doc, github) {
   return saveProject(doc);
 }
 
-export async function listProjects({ includeArchived = false, actor = null, includeUnassigned = false } = {}) {
+export async function listProjectDocuments({ includeArchived = false, actor = null, includeUnassigned = false } = {}) {
   let names = [];
   try {
     names = (await readdir(V2_DIR)).filter((n) => n.endsWith('.json'));
@@ -706,31 +708,36 @@ export async function listProjects({ includeArchived = false, actor = null, incl
         const owner = projectOwnerLogin(doc);
         if (!isProjectOwner(doc, actor) && !projectMember(doc, actor) && !(includeUnassigned && !owner)) continue;
       }
-      out.push({
-        id: doc.project.id,
-        name: doc.project.name,
-        idea: doc.project.idea,
-        step: doc.project.step,
-        archived: doc.project.archived,
-        canArchive: !actor || isProjectOwner(doc, actor),
-        updatedAt: doc.project.updatedAt,
-        stats: projectStats(doc),
-        github: doc.github ? {
-          fullName: doc.github.fullName,
-          syncedAt: doc.github.syncedAt,
-          syncError: doc.github.syncError,
-          webhookId: doc.github.webhookId,
-          lastCommit: doc.github.commits[0] || null,
-          branchCount: (doc.github.branches || []).length,
-          latestBranch: (doc.github.branches || [])[0] || null,
-        } : null,
-      });
+      out.push(doc);
     } catch {
       /* 跳过坏文件 */
     }
   }
-  out.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  out.sort((a, b) => String(b.project.updatedAt).localeCompare(String(a.project.updatedAt)));
   return out;
+}
+
+export async function listProjects(options = {}) {
+  const {actor,includeUnassigned}=options;
+  return (await listProjectDocuments(options)).map(doc => ({
+    id: doc.project.id,
+    name: doc.project.name,
+    idea: doc.project.idea,
+    step: doc.project.step,
+    archived: doc.project.archived,
+    canArchive: !actor || isProjectOwner(doc, actor) || Boolean(includeUnassigned&&!projectOwnerLogin(doc)),
+    updatedAt: doc.project.updatedAt,
+    stats: projectStats(doc),
+    github: doc.github ? {
+      fullName: doc.github.fullName,
+      syncedAt: doc.github.syncedAt,
+      syncError: doc.github.syncError,
+      webhookId: doc.github.webhookId,
+      lastCommit: doc.github.commits[0] || null,
+      branchCount: (doc.github.branches || []).length,
+      latestBranch: (doc.github.branches || [])[0] || null,
+    } : null,
+  }));
 }
 
 export function projectOwnerLogin(doc) {

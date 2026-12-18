@@ -45,6 +45,7 @@ export function boardHTML(data,s){
     (selected.pull?'<p>'+(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(selected.pull.repo)?'<a href="https://github.com/'+esc(selected.pull.repo)+'/pull/'+Number(selected.pull.number)+'" target="_blank" rel="noopener">PR #'+Number(selected.pull.number)+' ↗</a>':'PR #'+Number(selected.pull.number))+
       ' · '+esc(({open:'待审核',merged:'已合并',closed:'已关闭'})[selected.pull.state])+' · '+esc(selected.pull.sha.slice(0,7))+
       (selected.pull.repo!==data.github?.fullName?' · 原仓库 '+esc(selected.pull.repo):'')+'</p>':'')+
+    '<details data-task-evidence><summary>交付证据</summary><div data-evidence-result role="status"></div></details>'+
     (canEdit(selected)&&data.github?.fullName?'<form data-bind-pull><label>GitHub PR 编号 <input name="pr" type="number" min="1" required value="'+(Number(selected.pull?.number)||'')+'"></label><button class="btn">关联或刷新 PR</button></form>':'')+
     (canPlan?'<div class="board-rank">'+(selectedIndex>0?'<button class="btn" data-board-rank="'+esc(tasks[selectedIndex-1].id)+'">上移</button>':'')+
       (selectedIndex<tasks.length-1?'<button class="btn" data-board-rank="'+esc(tasks[selectedIndex+2]?.id||'')+'">下移</button>':'')+
@@ -121,6 +122,27 @@ export function bindBoard(root,data,s,{paint,save,error}){
   root.querySelector('[data-handoff]')?.addEventListener('click',async()=>{
     try{const q=new URLSearchParams({project:data.project.id,task:s.selected});const res=await api(delivery+'?'+q);downloadText(s.selected+'-开发说明.md',res.markdown,'text/markdown');}
     catch(e){error(e.message);}
+  });
+  const evidence=root.querySelector('[data-task-evidence]');
+  evidence?.addEventListener('toggle',async()=>{
+    if(!evidence.open||evidence.dataset.loaded)return;
+    const result=evidence.querySelector('[data-evidence-result]');
+    result.textContent='正在读取当前工作项的证据…';
+    evidence.dataset.loaded='1';
+    try{
+      const q=new URLSearchParams({project:data.project.id,task:s.selected,view:'evidence'});
+      const e=await api(delivery+'?'+q);
+      if(!evidence.isConnected)return;
+      const checks={passed:'通过',failed:'失败',not_run:'未运行'};
+      const labels={requirements:'需求',framework:'功能',interfaces:'接口',architecture:'架构'};
+      result.innerHTML=(e.baseline?'<p>'+Object.entries(e.baseline.revs).map(([key,rev])=>labels[key]+' v'+Number(rev)).join(' · ')+
+        (e.baseline.current?' · 当前基线':' · 基线已变化，请重新核对')+'</p>':'<p>这条 PR 尚无基线记录。</p>')+
+        (e.pull?.mergeCommit?'<p>合并提交 <code>'+esc(e.pull.mergeCommit.slice(0,12))+'</code></p>':'')+
+        '<h5>Weft 隔离检查</h5>'+(e.checks.length?'<ul>'+e.checks.map(c=>'<li>'+esc(checks[c.status]||c.status)+' · '+
+          (c.current?'当前 PR 提交':c.commit?'提交 '+esc(c.commit.slice(0,12)):'候选改动')+'</li>').join('')+'</ul>':'<p>暂无 Weft 检查记录。</p>')+
+        '<h5>当前 PR 审核</h5>'+(e.reviews.length?'<ul>'+e.reviews.map(r=>'<li>AI '+esc(({pass:'通过',warn:'待核对',fail:'未通过'})[r.verdict]||r.verdict)+
+          ' · '+(r.human?'负责人已批准':'负责人尚未批准')+'</li>').join('')+'</ul>':'<p>暂无匹配当前 PR 提交的审核记录。</p>');
+    }catch(e){result.textContent=e.message;delete evidence.dataset.loaded;}
   });
   root.querySelector('[data-bind-pull]')?.addEventListener('submit',async e=>{
     e.preventDefault();

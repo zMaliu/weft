@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {updateBoard,trackBoard} from '../src/v2/planning.mjs';
-import {setTaskPull,taskHandoff} from '../src/v2/handoff.mjs';
+import {setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
 import {createProject,updateProject,readProject,saveFramework,saveTasks} from '../src/v2/store.mjs';
 import {syncTaskPulls} from '../src/v2/sync.mjs';
 import {once} from 'node:events';
@@ -35,17 +35,26 @@ test('开发交接绑定已确认基线，远端 PR 状态回写保留任务证�
   const task={id:'T1',title:'验证 Web',module:'M1',status:'todo',acceptance:['打开页面']};
   doc.framework.tasks.push(task);
   assert.throws(()=>taskHandoff(doc,task),e=>e.status===409);
-  doc.baseline={revs:{requirements:3}};
-  doc.delivery={baseline:{}};
+  doc.baseline={revs:{requirements:3,framework:4,interfaces:2,architecture:7}};
+  doc.delivery={baseline:doc.baseline};
   doc.github={fullName:'example/repo',defaultBranch:'main'};
   assert.match(taskHandoff(doc,task),/requirements.*3/);
   assert.match(taskHandoff(doc,task),/打开页面/);
   const pull={number:6,state:'open',head:'feature',base:'main',headSha:'a'.repeat(40)};
-  setTaskPull(task,doc.github.fullName,pull);
+  setTaskPull(task,doc.github.fullName,pull,doc.baseline);
   assert.equal(task.status,'doing');
   setTaskPull(task,doc.github.fullName,{...pull,state:'closed',merged:true,mergeCommit:'b'.repeat(40)});
   assert.equal(task.status,'done');
   assert.equal(task.pull.mergeCommit.length,40);
+  doc.checks=[{id:'check1',taskId:'T1',status:'passed',commit:pull.headSha},{id:'check2',taskId:'T1',status:'failed',commit:'d'.repeat(40)}];
+  doc.reviews=[{id:'latest',pr:6,commit:pull.headSha,verdict:'pass',human:{approved:true}},{id:'older',pr:6,commit:'d'.repeat(40),verdict:'pass'}];
+  const evidence=taskEvidence(doc,task);
+  assert.equal(evidence.baseline.current,true);
+  assert.deepEqual(evidence.checks.map(c=>c.current),[true,false]);
+  assert.deepEqual(evidence.reviews.map(r=>r.id),['latest']);
+  doc.delivery.baseline=null;
+  assert.equal(taskEvidence(doc,task).baseline.current,false);
+  assert.equal(taskEvidence({...doc,github:{fullName:'other/repo'}},task).reviews.length,0);
 });
 
 test('计划接口拒绝旧版本并保持已录入的发布说明',async()=>{
