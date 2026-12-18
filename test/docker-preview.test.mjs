@@ -76,8 +76,8 @@ test('更新 Git 分支后重启 Docker 预览，提交号与页面同时更新'
     const base='http://127.0.0.1:'+server.address().port;
     await updateProject(project.id,doc=>{doc.workspace.enabled=true;doc.workspace.branch='main';});
     const previewPath='/api/v2/project/workspace/preview';
-    async function start(){
-      const response=await fetch(base+previewPath,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project:project.id})});
+    async function start(options={}){
+      const response=await fetch(base+previewPath,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project:project.id,...options})});
       assert.equal(response.status,200);
       return (await response.json()).preview;
     }
@@ -86,10 +86,12 @@ test('更新 Git 分支后重启 Docker 预览，提交号与页面同时更新'
     assert.equal(await fetch(base+preview.url).then(r=>r.text()),'First revision');
     const latest=await commit('Second revision');
     assert.equal(await fetch(base+preview.url).then(r=>r.text()),'First revision');
-    await stopWorkspacePreview(project.id);
-    const updated=await start();
+    const updated=await start({replace:true});
     assert.equal(updated.commit,latest);
     assert.equal(await fetch(base+updated.url).then(r=>r.text()),'Second revision');
+    assert.equal((await fetch(base+preview.url)).status,403);
+    assert.equal((await fetch(base+'/api/v2/project/archive',{method:'POST',body:JSON.stringify({id:project.id})})).status,200);
+    assert.equal((await fetch(base+updated.url)).status,404);
   }finally{
     if(savedToken===undefined)delete process.env.GITHUB_TOKEN;else process.env.GITHUB_TOKEN=savedToken;
     await stopWorkspacePreview(project.id);

@@ -5,7 +5,7 @@ import { createFrameworkStep } from './framework.js';
 import { createArchitectureStep } from './architecture.js';
 import { createProgressStep } from './progress.js';
 import { createTeamPanel } from './team.js';
-import { runtimeHTML } from './runtime.js';
+import { runtimeHTML,runtimeTargets } from './runtime.js';
 import {bindCheckForm,checkHistoryHTML} from './checks.js';
 import {bindDeliveryJobs,deliveryStageLabel} from './delivery-jobs.js';
 import {agentHTML,agentView,bindAgent,connectAgent,paintAgentProgress} from './agent.js';
@@ -136,9 +136,13 @@ export async function mount(root, ctx) {
     startAgentConnection();
   }
 
-  function goRuntime() {
+  function goRuntime(target) {
     if (destroyed || S.job || S.runtimeState.busy) return;
     stopAgentConnection();
+    if(target?.pr){
+      S.runtimeState.requested={number:target.pr,head:target.branch,headSha:target.commit};
+      S.runtimeState.selection='pr:'+target.pr+':'+target.commit;
+    }
     S.board = false;
     S.runtime = true;
     S.panel = '';
@@ -153,9 +157,12 @@ export async function mount(root, ctx) {
   async function runtimeAction(action) {
     const state = S.runtimeState;
     if (state.busy) return;
-    const selected=root.querySelector('[data-runtime-branch]')?.value;
-    if(selected&&['start','restart'].includes(action))state.branch=selected;
+    const selection=runtimeTargets(S.data,state);
+    const key=root.querySelector('[data-runtime-target]')?.value||selection.selected;
+    const target=selection.targets.get(key);
+    if(key&&['start','restart'].includes(action))state.selection=key;
     state.busy = true;
+    state.activity=action==='restart'||action==='start'?'正在准备 Web 预览…':'';
     state.error = '';
     paint();
     const path = '/api/v2/project/workspace/preview';
@@ -165,21 +172,26 @@ export async function mount(root, ctx) {
         const result = await api('/api/v2/project/workspace'+(action==='sync'?'/sync':''), { method: 'POST', body: { project: id }, timeout: 120000 });
         S.data.workspace = result.workspace;
         showToast(action==='sync'?'工作区同步已完成':'工作区已启用');
-      } else if(action==='restart'){
-        const branch=state.branch||state.preview?.branch||S.data.workspace?.branch||S.data.github?.defaultBranch;
-        state.preview=(await api(path+query,{method:'DELETE'})).preview;
-        state.preview=(await api(path,{method:'POST',body:{project:id,branch},timeout:240000})).preview;
+      } else if(action==='restart'||action==='start'){
+        const {job}=await api(path,{method:'POST',signal:ctx.signal,body:{project:id,branch:target?.branch,pr:target?.pr,commit:target?.commit,
+          replace:action==='restart',background:true}});
+        await pollJob(job.id,{signal:ctx.signal,timeout:540000});
+        state.preview=(await api(path+query,{signal:ctx.signal})).preview;
+        initialDeliveryJobs=null;
       } else {
-        const result = action === 'start' ? await api(path, { method: 'POST', body: { project: id, branch: state.branch || S.data.scaffold?.branch || S.data.workspace?.branch || S.data.github?.defaultBranch || '' }, timeout: 240000 })
-          : await api(path + query, { method: action === 'stop' ? 'DELETE' : 'GET' });
+        const result = await api(path + query, { method: action === 'stop' ? 'DELETE' : 'GET' });
         state.preview = result.preview;
-        if(action==='refresh'&&result.preview?.branch&&!state.branch)state.branch=result.preview.branch;
       }
     } catch (error) {
       state.error = error.message;
+      if(action==='restart'){
+        try{state.preview=(await api(path+query,{signal:ctx.signal})).preview;}catch{}
+      }
+      if(action==='start'||action==='restart')initialDeliveryJobs=null;
     } finally {
       state.busy = false;
-      paint();
+      state.activity='';
+      if(!destroyed)paint();
     }
   }
 
@@ -212,6 +224,7 @@ export async function mount(root, ctx) {
         paint();
       },
       goStep,
+      openPreview:goRuntime,
       runJob: async ({ label, start, timeout = 360000 }) => {
         if (S.job) return null;
         S.job = { label, elapsed: 0 };
@@ -406,14 +419,18 @@ export async function mount(root, ctx) {
         refresh:data=>{S.data=data;initialDeliveryJobs=null;},
       });
       const panel=root.querySelector('[data-runtime-checks]');
-      const branch=root.querySelector('[data-runtime-branch]');
+      const picker=root.querySelector('[data-runtime-target]');
+      const targets=runtimeTargets(S.data,S.runtimeState);
+      const target=()=>targets.targets.get(picker?.value)||{};
       let historyRequest=0;
       const refreshChecks=async()=>{
         if(!panel)return;
         const request=++historyRequest;
         const history=panel.querySelector('[data-check-history]');
         const query=new URLSearchParams({project:id,limit:'10'});
-        if(branch?.value)query.set('branch',branch.value);
+        const {branch,commit}=target();
+        if(commit)query.set('commit',commit);
+        else if(branch)query.set('branch',branch);
         const owner=S.data.access.role==='owner';
         history.textContent='正在读取检查记录…';
         try{
@@ -423,12 +440,12 @@ export async function mount(root, ctx) {
       };
       if(panel){
         void refreshChecks();
-        bindCheckForm(panel,{project:id,target:()=>({branch:branch?.value||undefined}),signal:ctx.signal,refresh:refreshChecks});
+        bindCheckForm(panel,{project:id,target:()=>{const {branch,commit,pr}=target();return {branch,commit,pr};},signal:ctx.signal,refresh:refreshChecks});
       }
-      branch?.addEventListener('change',event=>{
-        S.runtimeState.branch=event.target.value;
+      picker?.addEventListener('change',event=>{
+        S.runtimeState.selection=event.target.value;
         const restart=root.querySelector('[data-runtime-action="restart"]');
-        if(restart)restart.textContent=S.runtimeState.preview?.branch===event.target.value?'运行最新代码':'切换分支并运行';
+        if(restart)restart.textContent=targets.current!==event.target.value?'切换版本并运行':target().pr?'重新运行此提交':'运行最新代码';
         void refreshChecks();
       });
       root.querySelectorAll('[data-runtime-action]').forEach(button => {

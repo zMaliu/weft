@@ -1068,7 +1068,9 @@ export function createProgressStep(ctx) {
             (data.assessment?.reasons?.length?'<p>'+esc(data.assessment.reasons.join('。'))+'。</p>':'')+
             (latest&&latest.commit!==data.sha?'<p role="status">刚完成的检查属于此前的提交。请对当前提交重新运行。</p>':'')+
             (data.checking?'<p role="status">此项目已有隔离检查正在运行。</p>':'')+
-            (canCheck?checkFormHTML(command||'npm test'):owner&&!project.workspace?.enabled?'<p>在「Web 运行」启用工作区后，可以检查这个 PR。</p>':'');
+            (canCheck?'<button type="button" class="btn" data-preview-current-pr>在 Web 运行预览此提交</button>'+
+              checkFormHTML(command||'npm test'):owner&&!project.workspace?.enabled?'<p>在「Web 运行」启用工作区后，可以检查和预览这个 PR。</p>':'');
+          result.querySelector('[data-preview-current-pr]')?.addEventListener('click',()=>ctx.openPreview({pr,commit:data.sha,branch:data.branch}));
           if(canCheck)bindCheckForm(result,{project:ctx.id,target:()=>({pr,commit:data.sha}),signal:ctx.signal,refresh:load});
         }catch(e){if(result.isConnected)result.textContent=e.message;}
       };

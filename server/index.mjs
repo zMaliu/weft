@@ -446,11 +446,12 @@ async function requireV2Idea(id) {
 }
 
 // ── 应答工具 ──────────────────────────────────────────────────────
-function send(res, status, body, type) {
+function send(res, status, body, type, headers = {}) {
   res.writeHead(status, {
     'Content-Type': type || 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    ...headers,
   });
   res.end(body);
 }
@@ -920,7 +921,6 @@ function agentServices(req,actor,importRepo){
       if(name==='archive_project'||name==='unarchive_project'){
         const archived=name==='archive_project';
         const result=await invoke(p+'/archive','POST',{id:project,archived});
-        if(archived)await stopWorkspacePreview(project);
         thread.archived=archived;
         return result;
       }
@@ -1286,7 +1286,7 @@ async function handleApi(req, res, url) {
     if(log===null)throw httpError(404,'没有可用的检查日志');
     const {doc:live}=await requireProject(req,project,'owner');
     if(live.github?.fullName!==doc.github?.fullName)throw httpError(409,'项目仓库已变化');
-    return send(res,200,log,'text/plain; charset=utf-8');
+    return send(res,200,log,'text/plain; charset=utf-8',{'Content-Disposition':'attachment; filename="weft-'+checkLogRoute[1]+'.log"'});
   }
   if(path==='/api/v2/project/delivery-jobs'&&method==='GET'){
     const {doc,access}=req.projectContext||await requireProject(req,url.searchParams.get('project'));
@@ -1621,6 +1621,7 @@ async function handleApi(req, res, url) {
   if (path === '/api/v2/project/archive' && method === 'POST') {
     const body = await readBody(req);
     const doc = await archiveV2Project(body.id, body.archived !== false);
+    if(doc.project.archived)await stopWorkspacePreview(doc.project.id);
     return sendJson(res, 200, { ok: true, id: doc.project.id, archived: doc.project.archived });
   }
 
@@ -1927,6 +1928,7 @@ async function handleApi(req, res, url) {
       }
       current.github = repo;
     });
+    if(doc.github?.fullName!==repo.fullName)await stopWorkspacePreview(doc.project.id);
     await syncProjectTeam(next).catch(() => {});
     return sendJson(res, 200, { ok: true, github: next.github });
   }
@@ -2022,15 +2024,48 @@ async function handleApi(req, res, url) {
     const id = url.searchParams.get('id');
     const { doc } = await requireProject(req, id);
     if (!doc.workspace?.enabled) throw httpError(409, '请先启用项目工作区');
-    return sendJson(res, 200, { ok: true, preview: await getWorkspacePreview(doc.project.id) });
+    const preview=doc.project.archived?{running:false,url:''}:await getWorkspacePreview(doc.project.id,{repo:doc.github?.fullName});
+    const {doc:live}=await requireProject(req,doc.project.id);
+    if(live.project.archived||live.github?.fullName!==doc.github?.fullName)return sendJson(res,200,{ok:true,preview:{running:false,url:''}});
+    return sendJson(res, 200, { ok: true, preview });
   }
 
   if (path === '/api/v2/project/workspace/preview' && method === 'POST') {
     const body = await readBody(req);
     const { doc } = await requireProject(req, body.project, 'owner');
     if (doc.project.archived||!doc.workspace?.enabled) throw httpError(409, '请在未归档项目中启用工作区');
-    const branch=body.branch||doc.workspace.branch||doc.github?.defaultBranch||'';
-    return sendJson(res, 200, { ok: true, preview: await startWorkspacePreview(doc.project.id, branch) });
+    if(body.commit!==undefined&&(typeof body.commit!=='string'||!/^[a-f0-9]{40}$/.test(body.commit)))throw httpError(422,'请输入完整的提交 SHA');
+    if(body.pr!==undefined&&(!doc.github||!Number.isSafeInteger(body.pr)||body.pr<1||!body.commit))throw httpError(422,'PR 预览需要有效的 PR 编号和完整提交 SHA');
+    if((body.replace!==undefined&&typeof body.replace!=='boolean')||(body.background!==undefined&&typeof body.background!=='boolean')){
+      throw httpError(422,'预览选项无效');
+    }
+    const repo=doc.github?.fullName;
+    let target={branch:body.branch||doc.workspace.branch||doc.github?.defaultBranch||'',commit:body.commit};
+    if(body.pr){
+      const pr=await getGithubPullRequest(repo,body.pr);
+      if(pr.state!=='open'||pr.headSha!==body.commit)throw httpError(409,'PR 已更新或关闭，请回到代码审核重新选择提交');
+      target={branch:pr.head,commit:pr.headSha,pr:body.pr};
+    }
+    const authorize=async()=>{
+      const {doc:live}=await requireProject(req,doc.project.id,'owner');
+      if(live.project.archived||!live.workspace.enabled||live.github?.fullName!==repo)throw httpError(409,'项目或仓库已变化');
+      req.agentSignal?.throwIfAborted();
+    };
+    const launch=async()=>{
+      await authorize();
+      return startWorkspacePreview(doc.project.id,target.branch,{...target,repo,replace:body.replace,authorize});
+    };
+    if(body.background){
+      const job=startExclusiveJob('v2:preview',doc.project.id+':preview',async journal=>{
+        await journal.checkpoint('preparing',target);
+        const {running,branch,pr,commit}=await launch();
+        await journal.checkpoint('saved',{branch,pr,commit});
+        return {running,branch,pr,commit};
+      },{project:doc.project.id,repo,pr:target.pr});
+      return sendJson(res,202,{ok:true,job:readJob(job.id)});
+    }
+    const preview=await launch();
+    return sendJson(res,200,{ok:true,preview});
   }
 
   if (path === '/api/v2/project/workspace/preview' && method === 'DELETE') {

@@ -12,13 +12,17 @@ test('PR 检查使用真实 PR ref，持续校验提交、检查日志权限与�
   const dir=await mkdtemp(join(tmpdir(),'weft-check-pr-test-'));
   const repo='owner/project', remote=join(dir,'remote'), docker=join(dir,'fake-docker');
   const owner={id:1,login:'owner'},member={id:2,login:'collaborator'},stranger={id:3,login:'stranger'};
+  const dockerEnabled=process.env.DOCKER_TEST==='1';
+  const actualDocker=process.env.LOOM_DOCKER_BIN||'docker';
   const fixtureToken='fixture-redaction-case';
   const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
   await mkdir(remote);
   git(remote,'init','--initial-branch=main');
+  await writeFile(join(remote,'package.json'),'{"scripts":{"start":"node app.mjs"}}');
+  await writeFile(join(remote,'app.mjs'),"import {createServer} from 'node:http';import {readFileSync} from 'node:fs';const label=readFileSync('fixture.txt');createServer((_,res)=>res.end(label)).listen(Number(process.env.PORT),process.env.HOST);");
   async function revision(label){
     await writeFile(join(remote,'fixture.txt'),label);
-    git(remote,'add','fixture.txt');
+    git(remote,'add','.');
     git(remote,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m',label);
     return git(remote,'rev-parse','HEAD');
   }
@@ -53,8 +57,10 @@ test('PR 检查使用真实 PR ref，持续校验提交、检查日志权限与�
   const previous=Object.fromEntries(Object.keys(env).map(key=>[key,process.env[key]]));
   Object.assign(process.env,env);
   let app;
+  let disposePreview;
   const close=async server=>{server.closeAllConnections();await new Promise(r=>server.close(r));};
   t.after(async()=>{
+    await disposePreview?.();
     if(app)await close(app);
     await close(mock);
     await rm(dir,{recursive:true,force:true});
@@ -75,6 +81,7 @@ if(a[0]==='run'){
   const {createProject,readProject,updateProject,AGENT_DIR}=await import('../src/v2/store.mjs');
   const {githubSessionCookie}=await import('../src/v2/auth.mjs');
   const {startServer}=await import('../server/index.mjs');
+  const {stopWorkspacePreview}=await import('../src/v2/preview.mjs');
   const {project:{id}}=await createProject({idea:'核对 PR 对应的真实快照',actor:owner});
   const {project:{id:another}}=await createProject({idea:'检查跨项目的日志隔离',actor:owner});
   await updateProject(id,d=>{
@@ -95,6 +102,9 @@ if(a[0]==='run'){
     ...(body?{body:JSON.stringify(body)}:{})});
   const routes='/api/v2/project';
   const target={project:id,pr:7,commit:headSha,command:'npm test'};
+  const previewPath=routes+'/workspace/preview';
+  assert.equal((await request(member,previewPath,target)).status,403);
+  assert.equal((await request(owner,previewPath,{...target,commit:'short'})).status,422);
   assert.equal((await request(member,routes+'/checks',target)).status,403);
   assert.equal((await request(owner,routes+'/checks',{...target,commit:'short'})).status,422);
   async function until(read){
@@ -114,6 +124,40 @@ if(a[0]==='run'){
       return live.status==='running'?null:live;
     });
   };
+  if(dockerEnabled){
+    process.env.LOOM_DOCKER_BIN=actualDocker;
+    disposePreview=async()=>{
+      const bin=process.env.LOOM_DOCKER_BIN;
+      process.env.LOOM_DOCKER_BIN=actualDocker;
+      try{await stopWorkspacePreview(id);}finally{process.env.LOOM_DOCKER_BIN=bin;}
+    };
+    const savedPreview=()=>request(owner,previewPath+'?id='+id).then(r=>r.json()).then(data=>data.preview);
+    const queued=await request(owner,previewPath,{...target,background:true});
+    assert.equal(queued.status,202);
+    const {job}=await queued.json();
+    assert.equal((await request(member,'/api/ai/jobs/'+job.id)).status,404);
+    let done;
+    for(let i=0;i<200;i++){
+      done=await request(owner,'/api/ai/jobs/'+job.id).then(r=>r.json()).then(data=>data.job);
+      if(done.status!=='running')break;
+      await delay(150);
+    }
+    assert.equal(done.status,'done',done.error?.message);
+    assert.deepEqual(done.result,{running:true,branch:'feature',pr:7,commit:headSha});
+    const {jobs}=await request(owner,routes+'/delivery-jobs?project='+id).then(r=>r.json());
+    assert.deepEqual(jobs.map(({kind,stage,pr,commit})=>({kind,stage,pr,commit})),[{kind:'v2:preview',stage:'saved',pr:7,commit:headSha}]);
+    const preview=await savedPreview();
+    assert.equal(preview.commit,headSha);
+    const previewBody=await fetch(base+preview.url).then(r=>r.text());
+    assert.equal(previewBody,'PR snapshot');
+    git(remote,'update-ref','refs/pull/7/head',newer);
+    assert.equal((await request(owner,previewPath,{...target,replace:true})).status,409);
+    assert.equal((await savedPreview()).commit,headSha);
+    assert.equal(await fetch(base+preview.url).then(r=>r.text()),'PR snapshot');
+    git(remote,'update-ref','refs/pull/7/head',headSha);
+    await disposePreview();
+    process.env.LOOM_DOCKER_BIN=docker;
+  }
   const first=await check({...target,branch:'main'});
   assert.equal(first.status,'done',first.error?.message);
   const failed=first.result.check;
@@ -131,6 +175,7 @@ if(a[0]==='run'){
   const log=await request(owner,path+id);
   assert.equal(log.status,200);
   assert.match(log.headers.get('content-type'),/^text\/plain/);
+  assert.equal(log.headers.get('content-disposition'),'attachment; filename="weft-'+failed.id+'.log"');
   const output=await log.text();
   assert.match(output,/PR snapshot[\s\S]*已隐藏/);
   assert.doesNotMatch(output,new RegExp(fixtureToken));

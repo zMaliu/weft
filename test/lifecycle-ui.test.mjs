@@ -2,7 +2,7 @@ import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { overviewHTML } from '../public/overview.js';
-import { runtimeHTML } from '../public/runtime.js';
+import { runtimeHTML,runtimeTargets } from '../public/runtime.js';
 import { createClarifyStep } from '../public/clarify.js';
 import {agentHTML} from '../public/agent.js';
 import {issueImportHTML} from '../public/issue-import.js';
@@ -21,17 +21,32 @@ test('项目会话优先，仍提供手动进入阶段的入口', () => {
 
 test('Web 运行提供分支配置、沙箱内嵌与角色限制', () => {
   const data = { access: { role: 'owner' }, github: { defaultBranch: 'main', branches: [{ name: 'feature/web' }] }, workspace: { enabled: true } };
-  assert.match(runtimeHTML(data, { branch: 'feature/web' }), /value="feature\/web" selected/);
+  assert.match(runtimeHTML(data, { selection: 'branch:feature/web' }), /value="branch:feature\/web" selected/);
   assert.match(runtimeHTML(data), /data-runtime-action="start"/);
   const preview = { running: true, url: '/p/p_demo/' + 'x'.repeat(43) + '/', branch: 'feature/web' };
   const html = runtimeHTML(data, { preview });
   assert.match(html, /data-runtime-action="stop"/);
-  assert.match(html, /data-runtime-branch/);
-  assert.match(runtimeHTML(data,{preview,branch:'main'}),/切换分支并运行/);
+  assert.match(html, /data-runtime-target/);
+  assert.match(runtimeHTML(data,{preview,selection:'branch:main'}),/切换版本并运行/);
   assert.match(html, /<iframe[^>]+sandbox="allow-scripts"[^>]+referrerpolicy="no-referrer"/);
   assert.doesNotMatch(runtimeHTML({ ...data, access: { role: 'member' } }, { preview }), /data-runtime-action="stop"/);
   assert.doesNotMatch(runtimeHTML(data, { preview: { ...preview, url: 'https://example.com/' } }), /<iframe/);
   assert.match(runtimeHTML(data, { error: '<script>error</script>' }), /&lt;script&gt;/);
+});
+
+test('Web 运行区分同名分支和 PR，当前提交与新提交都明确标记',()=>{
+  const previous='a'.repeat(40), next='b'.repeat(40);
+  const data={access:{role:'owner'},workspace:{enabled:true},github:{defaultBranch:'main',branches:[{name:'feature'}],
+    pulls:[{number:7,state:'open',head:'feature',headSha:next}]}};
+  const preview={running:true,url:'/p/p_demo/'+'x'.repeat(43)+'/',branch:'feature',commit:previous,pr:7};
+  const state={preview,requested:{number:7,head:'feature',headSha:next},selection:'pr:7:'+next};
+  const {targets,selected}=runtimeTargets(data,state);
+  assert.equal(targets.get('branch:feature').commit,undefined);
+  assert.equal(targets.get(selected).commit,next);
+  const html=runtimeHTML(data,state);
+  assert.match(html,/PR #7 · feature · bbbbbbbb/);
+  assert.match(html,/PR #7 · feature<\/strong> <code>aaaaaaaaaaaa/);
+  assert.match(html,/GitHub 有较新的提交/);
 });
 
 test('隔离检查展示退出码和输出，负责人可运行与下载日志',()=>{

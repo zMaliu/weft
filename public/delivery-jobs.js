@@ -1,6 +1,6 @@
 import {api,esc,fmtWhen,showToast} from './lib.js';
 
-const types={'v2:ai-task':'AI 编码','v2:scaffold':'生成框架','v2:review':'独立代码审核','v2:check':'隔离检查'};
+const types={'v2:ai-task':'AI 编码','v2:scaffold':'生成框架','v2:review':'独立代码审核','v2:check':'隔离检查','v2:preview':'启动 Web 预览'};
 const states={running:'运行中',done:'已完成',error:'未完成',interrupted:'服务重启，操作未确认'};
 const stages={queued:'等待执行',preparing:'准备产物',checking:'隔离检查',branch_prepared:'已记录计划分支',branch_created:'已创建分支',
   commit_created:'已创建提交',pull_created:'已创建 PR',saved:'已保存到项目'};
@@ -14,7 +14,7 @@ const branchLink=row=>validRepo(row.repo)&&row.branch?
 export function jobsHTML(rows,canRecover){
   if(!rows.length)return '<p class="overview-empty">还没有交付作业。</p>';
   return '<ul class="delivery-jobs-list">'+rows.map(row=>{
-    const receipt=[pullLink(row),branchLink(row),row.commit?'<code>'+esc(row.commit.slice(0,12))+'</code>':''].filter(Boolean).join(' · ');
+    const receipt=[pullLink(row),row.pr&&row.branch?esc(row.branch):branchLink(row),row.commit?'<code>'+esc(row.commit.slice(0,12))+'</code>':''].filter(Boolean).join(' · ');
     const recover=canRecover&&['error','interrupted'].includes(row.status)&&row.stage!=='saved'&&row.branch&&['v2:ai-task','v2:scaffold'].includes(row.kind);
     return '<li><strong>'+esc(types[row.kind]||'交付作业')+'</strong> · '+esc(states[row.status]||row.status)+
       ' · '+esc(stages[row.stage]||row.stage)+' <small>'+esc(fmtWhen(new Date(row.updatedAt).toISOString()))+'</small>'+
