@@ -315,7 +315,8 @@ async function useTool(name,args,ctx){
     const question=name==='ask_user';
     if(name==='request_approval'&&(!args.title?.trim()||!args.summary?.trim()))throw v2Error(422,'请填写审批标题和用途');
     const kind=question?'question':approvedKind(name,args,policyOf(doc));
-    const guard=name==='merge_pr'?await services.guard?.(doc,args):undefined;
+    const guard=name==='merge_pr'?ctx.initialMergeGuard||await services.guard?.(doc,args):undefined;
+    if(guard?.merged)return {merged:guard.merged,pr:guard.pr,base:guard.baseBranch};
     const {artifactRevs,...baselineDetails}=baseline||{};
     const isDelete=['delete_repo','delete_project'].includes(name);
     if(isDelete&&!deleteTarget(name,doc))throw v2Error(409,'没有可删除的目标');
@@ -333,7 +334,7 @@ async function useTool(name,args,ctx){
     run.pending={type:question?'question':'approval',id:pending.id};
     await put('pending',pending);
     await put('runs',run);
-    await append(thread,run.id,question?'question.asked':'approval.requested',modelActor,question?
+    await append(thread,run.id,question?'question.asked':'approval.requested',run.fixedTool?run.actor:modelActor,question?
       {questionId:pending.id,questions:pending.questions,allowSkip:pending.allowSkip}:{approvalId:pending.id,kind,title:pending.title,summary:pending.summary});
     return null;
   }
@@ -440,6 +441,9 @@ function addResult(messages,call,result){
 function toolSuccess(call,result,approved=false){
   const check=result?.check;
   const base={callId:call.id,name:call.function.name,ok:true,summary:approved?'审批操作完成':'操作完成'};
+  if(call.function.name==='merge_pr'&&result?.merged?.merged){
+    return {...base,summary:'PR 已合并',data:{merged:{pr:result.pr,commit:result.merged.sha,base:result.base}}};
+  }
   if(Array.isArray(result?.artifacts)&&Number.isSafeInteger(result.changeRev)){
     const artifacts=result.artifacts.map(({artifact,rev})=>({name:artifact,rev}));
     return {...base,summary:artifacts.length?'已保存项目产物变更':'没有需要保存的产物变更',artifacts,
@@ -541,9 +545,14 @@ function launch(thread,run,messages,services,resume){
             const error=e.status<500?safeText(e.message,500):'批准后的操作未完成，请核对项目状态';
             addResult(messages,call,{ok:false,error});
             await event('tool.result',{callId:call.id,name:call.function.name,ok:false,summary:error});
+            if(run.fixedTool)throw e;
           }
         }
         if(!await processCalls(run.callIndex+1))return;
+        if(run.fixedTool){
+          run.status='completed';run.stopReason='final';
+          return;
+        }
       }
       if(resume?.message)messages.push({role:'user',content:resume.message});
       const segment={step:run.step,toolCalls:run.toolCalls,tokens:run.usage.totalTokens};
@@ -618,6 +627,14 @@ function launch(thread,run,messages,services,resume){
 }
 
 export function start(thread,body,services,requestedBy=services.actor){
+  return startTurn(thread,body,services,requestedBy);
+}
+
+export function startMergeApproval(thread,args,services){
+  return startTurn(thread,{message:'请求合并 PR #'+args.pr},services,services.actor,{name:'merge_pr',args});
+}
+
+function startTurn(thread,body,services,requestedBy,fixedTool){
   return serialize('run:'+thread.id,async()=>{
     const saved=await get('threads',thread.id);
     const old=saved?.activeRunId?await get('runs',saved.activeRunId):null;
@@ -635,13 +652,23 @@ export function start(thread,body,services,requestedBy=services.actor){
         await append(thread,old.id,'run.ended',system,{status:'failed',error:old.error});
       }
     }
-    if(old&&(active.has(old.id)||waiting.slice(0,3).includes(old.status)||(old.status==='running'&&!body.resumeOf)))throw v2Error(409,'请先完成或取消当前运行');
+    if(old&&(active.has(old.id)||waiting.slice(0,3).includes(old.status)||(old.status==='running'&&!body.resumeOf))){
+      if(fixedTool&&old.status==='waiting_approval'&&old.pending&&!active.has(old.id)){
+        const pending=await get('pending',old.pending.id);
+        if(pending?.status==='pending'&&pending.kind==='merge'&&pending.details.guard?.review===fixedTool.args.reviewId){
+          const {doc,access}=await services.current(thread);
+          if(access.role==='owner'&&!thread.archived&&!doc.project?.archived&&sameApprovalVersion(doc,pending))return old;
+        }
+      }
+      throw v2Error(409,fixedTool?'项目会话正在处理其他操作，请先在智能体工作台完成或停止该操作':'请先完成或取消当前运行');
+    }
     const {doc,access}=await services.current(thread);
     if(thread.archived||doc.project?.archived||doc.archived)throw v2Error(409,'归档会话只读');
     const raw=typeof body.message==='string'?body.message.trim():'';
     const message=safeText(raw);
     if(!message||raw.length>20000)throw v2Error(422,'请输入 1 至 20000 个有效字符');
     if(body.resumeOf){
+      if(old?.fixedTool)throw v2Error(409,'合并审批已中断，请检查 GitHub 和审核记录后重新发起');
       if(!old||!sameActor(old.actor,services.actor)||!['running','interrupted'].includes(old.status))throw v2Error(409,'只可继续中断的当前运行');
       runAccess(old,access);
       old.status='interrupted';old.stopReason='interrupted';old.endedAt=now();
@@ -653,6 +680,39 @@ export function start(thread,body,services,requestedBy=services.actor){
       status:'running',stopReason:null,step:0,toolCalls:0,usage:{promptTokens:0,completionTokens:0,totalTokens:0,calls:0},
       mode:body.discuss===true||old?.mode==='discuss'&&body.resumeOf?'discuss':'execute',verifyFirst:Boolean(body.resumeOf),
       plan:[],pending:null,clientKey:safeText(body.idempotencyKey,100),resumeOf:body.resumeOf||null};
+    if(fixedTool){
+      if(thread.kind!=='project'||access.role!=='owner')throw v2Error(403,'只有项目负责人可以发起合并审批');
+      const guard=await services.guard(doc,fixedTool.args);
+      if(!guard)throw v2Error(409,'请先完成针对当前 PR 的独立审核');
+      if(guard.merged)return {merged:guard.merged};
+      if(guard.blocked)throw v2Error(409,guard.blocked);
+      const call={id:id('call'),type:'function',function:{name:fixedTool.name,arguments:JSON.stringify(fixedTool.args)}};
+      const messages=[{role:'assistant',content:null,tool_calls:[call]}];
+      run.fixedTool=fixedTool.name;
+      run.callIndex=0;
+      run.toolCalls=1;
+      try{
+        await checkpoint(run,messages);
+        await pointThread(thread,{activeRunId:run.id,lastMessagePreview:body.message});
+        await append(thread,run.id,'user.message',requestedBy,{text:body.message,mode:'send'});
+        await append(thread,run.id,'tool.call',requestedBy,{callId:call.id,name:fixedTool.name,risk:'high'});
+        await useTool(fixedTool.name,fixedTool.args,{thread,run,services,
+          signal:AbortSignal.timeout(15000),initialMergeGuard:guard});
+      }catch(error){
+        if(run.pending){
+          const pending=await get('pending',run.pending.id).catch(()=>null);
+          if(pending?.status==='pending')await put('pending',{...pending,status:'cancelled'}).catch(()=>{});
+        }
+        run.status='failed';run.pending=null;run.endedAt=now();run.stopReason='error';
+        const saved=await put('runs',run).then(()=>true,()=>false);
+        if(saved){
+          await removeReplay(run).catch(()=>{});
+          await append(thread,run.id,'run.ended',system,{status:run.status}).catch(()=>{});
+        }
+        throw error;
+      }
+      return run;
+    }
     const history=(await events(thread.id)).filter(e=>['assistant.message','user.message'].includes(e.type)).slice(-20)
       .map(e=>({role:e.type==='user.message'?'user':'assistant',content:safeText(e.data.text,2000)}));
     const prompt=['你是 Weft 项目 Lead Agent。沿软件生命周期推进工作。先核对状态、按需读取产物，再制定计划或执行用户明确要求的修改。',
@@ -679,6 +739,13 @@ export function resume(thread,runId,body,services,pendingId){
     if(!run||run.threadId!==thread.id)throw v2Error(404,'运行不存在');
     allowed(run,services,access);
     if(thread.archived||liveDoc.project?.archived||liveDoc.archived)throw v2Error(409,'归档会话只读');
+    if(pendingId&&body.idempotencyKey){
+      const resolved=await get('pending',pendingId);
+      if(resolved?.runId===runId&&resolved.threadId===thread.id&&resolved.decisionKey===body.idempotencyKey&&
+        resolved.status===body.decision&&['approved','rejected'].includes(body.decision)&&access.role==='owner'&&sameActor(resolved.resolvedBy,services.actor)){
+        return {run,idempotent:true};
+      }
+    }
     const inFlight=active.get(run.id);
     if(inFlight){
       if(!waiting.slice(0,3).includes(run.status))throw v2Error(409,'运行正在处理，请重试');
@@ -687,6 +754,7 @@ export function resume(thread,runId,body,services,pendingId){
     const execution=await executionServices(thread,run,services);
     if(run.status==='running'||run.status==='interrupted'){
       if(pendingId)throw v2Error(409,'请求已处理');
+      if(run.fixedTool)throw v2Error(409,'合并审批已中断，请检查 GitHub 和审核记录后重新发起');
       return {restart:true,run,execution};
     }
     let resolution;
@@ -722,7 +790,8 @@ export function resume(thread,runId,body,services,pendingId){
           }
           if(pending.kind==='merge'){
             const guard=await services.guard(doc,JSON.parse(pending.details.args));
-            if(!guard||guard.head!==pending.details.guard.head||guard.base!==pending.details.guard.base||guard.review!==pending.details.guard.review)throw v2Error(409,'PR 或审核已更新');
+            if(!guard||guard.merged||guard.head!==pending.details.guard.head||guard.base!==pending.details.guard.base||guard.review!==pending.details.guard.review||
+              guard.baseBranch!==pending.details.guard.baseBranch)throw v2Error(409,'PR 或审核已更新');
             if(pending.details.guard.humanAt!==undefined&&guard.humanAt!==pending.details.guard.humanAt)throw v2Error(409,'已有更新的人工复核，请重新发起审批');
             if(guard.blocked)throw v2Error(409,guard.blocked);
             if(guard.needsNote&&!note)throw v2Error(422,(guard.reasons||[]).join('。')+'。请说明批准理由。');
@@ -734,7 +803,7 @@ export function resume(thread,runId,body,services,pendingId){
           note:body.decision==='approved'&&['delete_repo','delete_project'].includes(pending.kind)?'':note};
       }
       pending.resolvedAt=now();pending.resolvedBy=services.actor;
-      if(resolution.message&&body.idempotencyKey)pending.decisionKey=safeText(body.idempotencyKey,100);
+      if((resolution.message||pending.kind!=='question')&&body.idempotencyKey)pending.decisionKey=safeText(body.idempotencyKey,100);
       await put('pending',pending);
       if(resolution.message){
         await append(thread,run.id,'user.message',services.actor,{text:resolution.message,mode:'send'});

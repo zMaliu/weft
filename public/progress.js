@@ -297,13 +297,13 @@ function humanReviewHTML(review) {
   } else if (approved) {
     actions = '<span class="review-note">人工复核已通过' +
       (review.human && review.human.by ? ' · ' + esc(review.human.by) : '') +
-      (review.human && review.human.at ? ' · ' + esc(fmtWhen(review.human.at)) : '') + '</span>' +
-      '<button type="button" class="btn btn--text" data-action="merge-review" data-review="' + reviewId + '" title="使用 merge commit 合并">合并到 ' + esc(review.base || 'main') + '（merge commit）</button>';
+      (review.human && review.human.at ? ' · ' + esc(fmtWhen(review.human.at)) : '') + '</span>';
   } else {
     actions = (review.human?.approved===false?'<span class="review-note">负责人已退回</span>':'') +
-      '<button type="button" class="btn" data-action="approve-review" data-review="' + reviewId + '">负责人通过</button>' +
+      '<button type="button" class="btn" data-action="approve-review" data-review="' + reviewId + '">记录复核通过</button>' +
       '<button type="button" class="btn btn--text" data-action="reject-review" data-review="' + reviewId + '">退回</button>';
   }
+  if(!merged&&review.pr)actions+='<button type="button" class="btn btn--primary" data-action="merge-review" data-review="' + reviewId + '">发起合并审批</button>';
   const hint = !merged && (review.verdict !== 'pass' || review.stats?.partial)
     ? '<p class="review-hint">' + (review.stats?.partial ? 'AI 仅查看了部分差异。' : '') + '负责人可在检查代码后说明理由并通过。</p>'
     : '';
@@ -1144,20 +1144,11 @@ export function createProgressStep(ctx) {
         if (btn.disabled) return;
         const reviewId = btn.getAttribute('data-review');
         if (!reviewId) return;
-        if (!window.confirm('确认将此 PR 合并到默认分支？')) return;
         btn.disabled = true;
         try {
-          const review=ctx.data().reviews.find(item=>item.id===reviewId);
-          const checks=await api('/api/v2/project/review/checks?'+new URLSearchParams({id:ctx.id,pr:review.pr}));
-          if(checks.assessment?.blocked)throw new Error(checks.assessment.blocked);
-          if(checks.assessment?.needsNote&&!review.human?.note){
-            const note=window.prompt(checks.assessment.reasons.join('。')+'。\n请说明你决定继续合并的理由。')?.trim()||'';
-            if(!note)return;
-            await api('/api/v2/project/review/human',{method:'POST',body:{project:ctx.id,review:reviewId,approved:true,note}});
-          }
-          await api('/api/v2/project/review/merge', { method: 'POST', body: { project: ctx.id, review: reviewId } });
-          showToast('PR 已合并');
-          await ctx.refresh();
+          const result=await api('/api/v2/project/review/merge',{method:'POST',body:{project:ctx.id,review:reviewId},signal:ctx.signal});
+          if(result.merged){showToast('PR 已合并');await ctx.refresh();}
+          else ctx.openApproval(result.approvalId);
         } catch (err) {
           ctx.showError(err);
         } finally {

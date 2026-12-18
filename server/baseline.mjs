@@ -1,5 +1,5 @@
 import {designKeys} from '../src/v2/delivery.mjs';
-import {pullBaseline} from '../src/v2/delivery-review.mjs';
+import {pullBaseline,reviewFreshness} from '../src/v2/delivery-review.mjs';
 import {v2Error} from '../src/v2/store.mjs';
 
 const complete={
@@ -48,6 +48,12 @@ export function baselineProposal(doc,keys,mode){
 
 export function sameApprovalVersion(doc,pending){
   if(pending.details.repo!==doc.github?.fullName)return false;
+  const guard=pending.kind==='merge'?pending.details.guard:null;
+  if(guard?.scope){
+    const review=doc.reviews.find(row=>row.pr===guard.pr);
+    return Boolean(review&&review.id===guard.review&&review.scopeHash===guard.scope&&reviewFreshness(doc,review)==='current'&&
+      review.commit===guard.head&&review.baseCommit===guard.base&&review.base===guard.baseBranch&&doc.github?.defaultBranch===guard.baseBranch);
+  }
   if(pending.kind!=='baseline'||!pending.artifactRevs)return pending.details.rev===doc.delivery?.rev;
   return sameDesignVersion(doc,pending.artifactRevs,pending.details.confirmedRevs);
 }

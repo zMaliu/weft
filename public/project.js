@@ -56,7 +56,7 @@ export async function mount(root, ctx) {
     boardState: {selected:ctx.params?.get('task')||'',planOpen:ctx.params?.has('plan'),planKey:ctx.params?.get('plan')||'',
       affected:ctx.params?.get('affected')==='1'},
     overview: !ctx.params?.has('step') || ctx.params?.get('view') === 'overview',
-    agent: { reply: '', suggestions: [], proposal: null, busy: false },
+    agent: { reply: '', suggestions: [], proposal: null, busy: false,focusApproval:ctx.params?.get('approval')||'' },
     settings: null,
     step: null,
     job: null,
@@ -100,7 +100,9 @@ export async function mount(root, ctx) {
       return;
     }
     if (S.overview && !S.panel) {
-      try { history.replaceState(null, '', '#/p/' + encodeURIComponent(id) + '?view=overview'); } catch { /* ignore */ }
+      const params=new URLSearchParams({view:'overview'});
+      if(S.agent.focusApproval)params.set('approval',S.agent.focusApproval);
+      try { history.replaceState(null, '', '#/p/' + encodeURIComponent(id) + '?'+params); } catch { /* ignore */ }
       return;
     }
     const next = '#/p/' + encodeURIComponent(id) + '?step=' + S.step +
@@ -238,6 +240,7 @@ export async function mount(root, ctx) {
       },
       goStep,
       goOverview,
+      openApproval:approvalId=>{S.agent.focusApproval=approvalId;goOverview();},
       openPreview:goRuntime,
       runJob: async ({ label, start, timeout = 360000 }) => {
         if (S.job) return null;
@@ -592,6 +595,13 @@ export async function mount(root, ctx) {
           String(S.agent.snapshot.project.project.updatedAt)>=String(S.data.project.updatedAt))S.data=S.agent.snapshot.project;
         const start=typing?active.selectionStart:null,end=typing?active.selectionEnd:null;
         paint();
+        if(S.agent.focusApproval&&S.agent.focusApproval===S.agent.snapshot?.pending?.approvals?.[0]?.id){
+          const card=root.querySelector('[data-approval-card]');
+          card?.focus({preventScroll:true});
+          card?.scrollIntoView({block:'nearest'});
+          S.agent.focusApproval='';
+          syncUrl();
+        }
         if(typing&&active.name==='message'){
           const field=root.querySelector('[data-agent-send] textarea');
           field?.focus({preventScroll:true});if(start!=null)field?.setSelectionRange(start,end);

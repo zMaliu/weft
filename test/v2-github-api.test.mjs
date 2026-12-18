@@ -3,7 +3,7 @@ import './helpers/env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -19,7 +19,8 @@ let moveBaseDuringCheck = false;
 let includeAutomaticFixture = false;
 let reviewVerdict='needs_work';
 let reviewState='open';
-let mergedHead;
+let mergedHead,reportedMerge='',refuseMerge=false,mergeCalls=0,onMerge;
+const mergeSha='f'.repeat(40);
 let externalIssueState='open',beforeIssueDetail;
 const externalIssue={number:21,state:'open',title:'接入交付日报',body:'显示当天已完成的任务'};
 const recoveryHead='e'.repeat(40);
@@ -31,7 +32,8 @@ const gh = createServer((req, res) => {
     return send(200, [{ login: 'tester', id: 7 }, ...(includeCollaborator ? [{ login: 'colleague', id: 8 }] : [])]);
   }
   if (req.url === '/repos/tester/review-demo/pulls/7') {
-    return send(200, { number: 7, state: reviewState, title: '更新测试', changed_files: 1,
+    return send(200, { number: 7, state: reportedMerge?'closed':reviewState, title: '更新测试', changed_files: 1,
+      merged:Boolean(reportedMerge),merge_commit_sha:reportedMerge,
       head: { ref: 'feature', sha: reviewHead }, base: { ref: 'main', sha: reviewBase } });
   }
   const url=new URL(req.url,'http://127.0.0.1');
@@ -89,11 +91,15 @@ const gh = createServer((req, res) => {
   if (String(req.url).match(/^\/repos\/tester\/([^/?]+)\/pulls\/\d+\/merge$/)) {
     let raw = '';
     req.on('data', (d) => { raw += d; });
-    req.on('end', () => {
+    req.on('end', async () => {
       const body = raw ? JSON.parse(raw) : {};
       if (req.url === '/repos/tester/review-demo/pulls/7/merge') {
-        mergedHead = body.sha;
+        mergeCalls++;
         if (body.sha !== reviewHead) return send(409, { message: 'head changed' });
+        if (refuseMerge) return send(405,{message:'Branch protection'});
+        try{await onMerge?.();}catch{return send(500,{message:'Fixture could not set up failure'});}
+        mergedHead = body.sha;
+        return send(200,{merged:true,sha:mergeSha});
       }
       send(200, { merged: true, sha: 'merge123', message: 'merged ' + (body.merge_method || '') });
     });
@@ -412,7 +418,7 @@ test('提交文件与分支对比（Git Data / compare）', async () => {
 
 test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定合并', async () => {
   const savedFetch = globalThis.fetch;
-  let nextTool,beforeReviewReply,reviewPrompt;
+  let nextTool,beforeReviewReply,reviewPrompt,agentModelCalls=0;
   const env = { LOOM_GITHUB_OAUTH_CLIENT_ID: 'test-client', LOOM_GITHUB_OAUTH_CLIENT_SECRET: 'test-secret', DEEPSEEK_API_KEY: 'test-ai-key' };
   const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   Object.assign(process.env, env);
@@ -426,6 +432,7 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
     }
     if (String(url).endsWith('/chat/completions')) {
       if(JSON.parse(options.body).stream){
+        agentModelCalls++;
         const delta=nextTool?{tool_calls:[{index:0,id:'fixture-merge',function:{name:'merge_pr',arguments:JSON.stringify(nextTool)}}]}:{content:'已记录负责人决定'};
         nextTool=null;
         return new Response('data: '+JSON.stringify({choices:[{delta,finish_reason:delta.tool_calls?'tool_calls':'stop'}]})+'\n\ndata: [DONE]\n\n');
@@ -595,6 +602,13 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
       const waiting=await agentSnapshot(s=>s.run?.id===turn.body.runId&&s.pending?.approvals?.length);
       return {path:'/api/v2/agent/approvals/'+waiting.pending.approvals[0].id,runId:turn.body.runId};
     }
+    async function requestMergeFromReview(reviewId){
+      const started=await act(owner,merge,{project:id,review:reviewId});
+      assert.equal(started.status,202,JSON.stringify(started.body.error));
+      const waiting=await agentSnapshot(s=>s.run?.id===started.body.runId&&s.pending.approvals[0]?.id===started.body.approvalId);
+      return {path:'/api/v2/agent/approvals/'+started.body.approvalId,runId:started.body.runId,
+        guard:waiting.pending.approvals[0].details.guard};
+    }
     async function rejectMerge(pending){
       const result=await act(owner,pending.path,{decision:'rejected',note:'负责人要求进一步验证'});
       assert.equal(result.status,202);
@@ -607,7 +621,10 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
     assert.equal(rejected.status,'ai_review');
     assert.deepEqual([rejected.human.approved,rejected.human.by,rejected.human.via,rejected.human.note],
       [false,'tester','approval','负责人要求进一步验证']);
-    assert.equal((await act(owner,merge,{project:id,review})).status,409);
+    const afterRejection=await requestMergeFromReview(review);
+    assert.equal(mergedHead,undefined);
+    assert.equal((await act(owner,afterRejection.path,{decision:'approved'})).status,422);
+    await rejectMerge(afterRejection);
     const staleRequest=await requestMerge(review);
     assert.equal((await act(owner,approval,{project:id,review,approved:true,note:'较新的人工复核'})).status,200);
     assert.equal((await act(owner,staleRequest.path,{decision:'approved',note:'较早的审批'})).status,409);
@@ -638,7 +655,7 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
     await agentSnapshot(s=>s.events?.some(e=>e.runId===finalRequest.runId&&e.type==='run.ended'));
     const merged=(await act(owner,read)).body;
     assert.equal(merged.reviews.find(r=>r.id===review).human.via,'approval');
-    assert.deepEqual(merged.reviewAudit.map(entry => entry.action), ['approved','rejected','approved','approved','merged']);
+    assert.deepEqual(merged.reviewAudit.map(entry => entry.action), ['approved','rejected','rejected','approved','approved','merged']);
     assert.equal(mergedHead, reviewHead);
 
     reviewVerdict='pass';
@@ -658,11 +675,50 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
     reviewCheck='success';
     assert.equal((await act(owner,approval,decision)).status,200);
     reviewCheck='';
-    const missing=await act(owner,merge,{project:id,review:newReview});
-    assert.equal(missing.status,400);
-    assert.match(missing.body.error,/没有通过的检查证据/);
-    assert.equal((await act(owner,approval,{...decision,note:'已在预览环境核对验收场景'})).status,200);
-    assert.equal((await act(owner,merge,{project:id,review:newReview})).status,200);
+    const calls=agentModelCalls;
+    const refused=await requestMergeFromReview(newReview);
+    refuseMerge=true;
+    try{
+      const before=mergeCalls;
+      const decision={decision:'approved',note:'人工验证',idempotencyKey:'refused-approval'};
+      const attempts=await Promise.all([act(owner,refused.path,decision),act(owner,refused.path,decision)]);
+      assert.deepEqual(attempts.map(r=>r.status),[202,202]);
+      assert.equal(attempts.filter(r=>r.body.idempotent).length,1);
+      const stopped=await agentSnapshot(s=>s.events.some(e=>e.runId===refused.runId&&e.type==='run.ended'));
+      assert.equal(stopped.run.status,'failed');
+      assert.match(stopped.run.error.message,/GitHub 拒绝合并/);
+      const current=(await act(owner,read)).body.reviews.find(r=>r.id===newReview);
+      assert.equal(current.human.approvalId,refused.path.split('/').at(-1));
+      assert.equal(current.status,'approved');
+      assert.equal(current.mergeCommit,null);
+      assert.equal(mergeCalls,before+1);
+    }finally{refuseMerge=false;}
+    const missing=await requestMergeFromReview(newReview);
+    assert.equal((await requestMergeFromReview(newReview)).path,missing.path);
+    assert.equal(missing.guard.needsNote,true);
+    assert.match(missing.guard.reasons.join('。'),/没有通过的检查证据/);
+    assert.equal(missing.guard.verdict,'pass');
+    assert.equal(missing.guard.head,reviewHead);
+    assert.equal(missing.guard.base,reviewBase);
+    assert.equal((await act(owner,missing.path,{decision:'approved'})).status,422);
+    assert.equal((await act(member,missing.path,{decision:'approved',note:'核对验收'})).status,403);
+    const approvalDecision={decision:'approved',note:'已在预览环境核对验收场景',idempotencyKey:'review-approval-retry'};
+    const before=mergeCalls;
+    const attempts=await Promise.all([act(owner,missing.path,approvalDecision),act(owner,missing.path,approvalDecision)]);
+    assert.deepEqual(attempts.map(r=>r.status),[202,202]);
+    assert.equal(attempts.filter(r=>r.body.idempotent).length,1);
+    const finished=await agentSnapshot(s=>s.events?.some(e=>e.runId===missing.runId&&e.type==='run.ended'));
+    assert.equal(finished.events.find(e=>e.runId===missing.runId&&e.type==='tool.result').data.summary,'PR 已合并');
+    assert.equal((await act(owner,missing.path,approvalDecision)).body.idempotent,true);
+    assert.equal((await act(owner,missing.path,{...approvalDecision,idempotencyKey:'another-key'})).status,409);
+    reportedMerge=mergeSha;
+    try{
+      const again=await act(owner,merge,{project:id,review:newReview});
+      assert.equal(again.status,200);
+      assert.deepEqual(again.body.merged,{merged:true,sha:mergeSha});
+    }finally{reportedMerge='';}
+    assert.equal(mergeCalls,before+1);
+    assert.equal(agentModelCalls,calls);
 
     const {createDeliveryJournal}=await import('../server/delivery-jobs.mjs');
     const {AGENT_DIR,updateProject}=await import('../src/v2/store.mjs');
@@ -756,10 +812,48 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
     assert.equal((await human(latest)).status,400);
     const verified=await act(owner,approval,{project:id,review:latest,approved:true,note:'已按新版需求验证 PR 和验收标准'});
     assert.equal(verified.status,200);
-    const delivered=await act(owner,merge,{project:id,review:latest});
-    assert.equal(delivered.status,200,JSON.stringify(delivered.body.error));
+    const finalApproval=await requestMergeFromReview(latest);
+    assert.equal(finalApproval.guard.githubChecks[0].conclusion,'success');
+    assert.equal(finalApproval.guard.preview.running,false);
+    await criteria('T1',['允许按日期过滤','再次修改验收']);
+    assert.equal((await act(owner,finalApproval.path,{decision:'approved',note:'确认旧范围'})).status,409);
+    await rejectMerge(finalApproval);
+    const updatedReview=(await aiReview()).result.review.id;
+    const deliveryApproval=await requestMergeFromReview(updatedReview);
+    await updateProject(id,d=>{d.framework.tasks.push({id:'T4',title:'独立工作项',module:'M1'});});
+    assert.equal((await act(owner,deliveryApproval.path,{decision:'approved',note:'已按新版验收范围核对'})).status,202);
+    await agentSnapshot(s=>s.events?.some(e=>e.runId===deliveryApproval.runId&&e.type==='run.ended'));
+    const delivered=await act(owner,read);
     assert.deepEqual(delivered.body.framework.tasks.find(t=>t.id==='T1').pull.baselineRevs,original);
     assert.equal(delivered.body.framework.tasks.find(t=>t.id==='T1').pull.state,'merged');
+    assert.equal(delivered.body.reviews.find(r=>r.id===updatedReview).human.approvalId,deliveryApproval.path.split('/').at(-1));
+
+    // Force the project write to fail after the mock confirms the remote merge.
+    await updateProject(id,d=>{d.framework.tasks.find(t=>t.id==='T1').status='doing';});
+    const partialReview=(await aiReview()).result.review.id;
+    const partial=await requestMergeFromReview(partialReview);
+    const history=join(AGENT_DIR,'history',id);
+    const previousHistory=history+'-fixture';
+    let moved=false;
+    onMerge=async()=>{
+      await rename(history,previousHistory);
+      moved=true;
+      await writeFile(history,'fixture blocks history directory');
+    };
+    try{
+      const calls=mergeCalls;
+      assert.equal((await act(owner,partial.path,{decision:'approved',note:'核对验收'})).status,202);
+      const failed=await agentSnapshot(s=>s.events.some(e=>e.runId===partial.runId&&e.type==='run.ended'));
+      assert.equal(failed.run.status,'failed');
+      assert.match(failed.run.error.message,new RegExp('GitHub 已合并 PR #7.*'+mergeSha+'.*Weft 保存结果失败'));
+      const current=(await act(owner,read)).body.reviews.find(r=>r.id===partialReview);
+      assert.equal(current.human.approvalId,partial.path.split('/').at(-1));
+      assert.equal(current.status,'approved');
+      assert.equal(mergeCalls,calls+1);
+    }finally{
+      onMerge=null;
+      if(moved){await rm(history,{force:true});await rename(previousHistory,history);}
+    }
 
     await updateProject(id,d=>{d.framework.tasks.push({id:'T3',title:'验证交付作业找回',module:'M1'});});
     const journal=createDeliveryJournal(join(AGENT_DIR,'jobs'));

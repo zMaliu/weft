@@ -2095,6 +2095,9 @@ html[data-theme="dark"] .btn--primary:hover:not(:disabled) {
 .agent-chat .agent-tool { color:var(--muted); padding:5px 10px; font:12px var(--mono); }
 .agent-chat .agent-pending { border-color:var(--work-accent); }
 .agent-pending form, .agent-pending fieldset { display:grid; gap:8px; }
+.agent-pending .merge-approval-evidence { display:grid; gap:8px; border-top:1px solid var(--line); padding-top:10px; }
+.merge-approval-evidence :is(h3,p) { margin:0; font-size:13px; overflow-wrap:anywhere; }
+.merge-approval-evidence .btn { margin:0 6px 4px 0; }
 .agent-pending input:not([type=radio]):not([type=checkbox]), .board input, .board textarea, .board select {
   box-sizing:border-box; min-width:0; width:100%; border:1px solid var(--line); border-radius:8px; padding:8px 10px; background:var(--paper); color:var(--ink); font:inherit;
 }

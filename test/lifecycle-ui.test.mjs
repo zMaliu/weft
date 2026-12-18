@@ -47,7 +47,10 @@ test('过期基线在总览、看板和审核中可见，旧审核无法从界�
   assert.match(render(),/重新 AI 审核[\s\S]*关联工作项的审核范围已变化/);
   assert.doesNotMatch(render(),/data-action="merge-review"/);
   data.reviews[0].freshness='current';
-  assert.match(render(),/data-action="merge-review"/);
+  assert.match(render(),/data-action="merge-review"[^>]*>发起合并审批/);
+  data.access.canReview=false;
+  assert.doesNotMatch(render(),/data-action="merge-review"/);
+  data.access.canReview=true;
   data.github.pulls[0].baseSha='c'.repeat(40);
   assert.doesNotMatch(render(),/data-action="merge-review"/);
 });
@@ -189,6 +192,26 @@ test('会话列出已保存产物、具体交付证据与待确认的版本',()=
   assert.match(html,/确认修正后的接口[\s\S]*接口 · v2[\s\S]*v1 → v2[\s\S]*当前 4 个工作项[\s\S]*&lt;受影响的交付&gt;[\s\S]*data-baseline-snapshot/);
   assert.match(html,/value="approved"[^>]*>确认接口/);
   assert.doesNotMatch(view('member'),/data-agent-approval/);
+});
+
+test('合并审批展示提交、检查和预览，只有负责人可以提交决定',()=>{
+  const snapshot={thread:{},run:{status:'waiting_approval',fixedTool:'merge_pr'},pending:{approvals:[
+    {kind:'merge',details:{tool:'merge_pr',guard:{pr:7,branch:'feature',baseBranch:'main',head:'a'.repeat(40),
+      base:'b'.repeat(40),title:'<完成查询>',verdict:'needs_work',partial:true,findingsCount:2,reviewSummary:'<需核对>',
+      githubChecks:[{name:'<CI>',status:'completed',conclusion:'success'}],preview:{running:true,current:true},
+      needsNote:true,reasons:['AI 建议返修']}}}
+  ]}};
+  const view=role=>agentHTML({snapshot},{project:{step:'progress'},access:{role},workspace:{enabled:true}});
+  const html=view('owner');
+  assert.match(html,/PR #7 · &lt;完成查询&gt;[\s\S]*源提交 <code>aaaaaaaaaaaa<\/code>[\s\S]*目标提交 <code>bbbbbbbbbbbb<\/code>/);
+  assert.match(html,/AI 建议返修<\/strong> · 2 条发现 · 仅覆盖部分变更 · &lt;需核对&gt;/);
+  assert.match(html,/&lt;CI&gt; · 通过[\s\S]*此 PR 提交正在预览[\s\S]*data-evidence-review="7"[\s\S]*data-approval-preview/);
+  assert.match(html,/value="approved" disabled>通过并合并/);
+  assert.doesNotMatch(view('member'),/data-agent-approval|通过并合并/);
+  snapshot.run.status='interrupted';
+  snapshot.pending.approvals=[];
+  assert.match(view('owner'),/合并审批已中断[\s\S]*data-agent-run="cancel"/);
+  assert.doesNotMatch(view('owner'),/data-agent-run="continue"/);
 });
 
 test('版本比较局限于所选产物并按字段展开，保留未填写与 HTML 转义',()=>{

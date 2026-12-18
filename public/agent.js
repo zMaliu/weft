@@ -20,9 +20,9 @@ const canManageRun=(run,access)=>access.role==='owner'||Boolean(run?.actor&&(
 function evidenceHTML(event,data,projectView){
   const result=event.data;
   if(!result.ok)return '';
-  const {review,pull,preview,beforeRev,changeRev,baselineState}=result.data||{};
-  const target=pull||preview||review;
-  const number=pull?.number||preview?.pr||review?.pr;
+  const {review,pull,preview,merged,beforeRev,changeRev,baselineState}=result.data||{};
+  const target=pull||preview||review||merged;
+  const number=pull?.number||target?.pr;
   const labels=(result.artifacts||[]).flatMap(({name,rev})=>designNames([name])?[{name,rev}]:[]);
   const labelsHTML=labels.map(({name,rev})=>'<li>'+esc(designNames([name]))+' · v'+Number(rev)+'</li>').join('');
   if(labels.length)return '<article class="agent-evidence"><strong>'+esc(result.summary)+'</strong><ul>'+labelsHTML+'</ul>'+
@@ -36,12 +36,33 @@ function evidenceHTML(event,data,projectView){
     (pull?'<p>'+esc(pull.branch)+(pull.base?' → '+esc(pull.base):'')+'</p>'+
       '<p>'+(pull.check?'隔离检查'+esc(checkStatus(pull.check)):'检查尚未记录')+
       (Number.isInteger(pull.check?.exitCode)?' · 退出码 '+pull.check.exitCode:'')+'</p>':
-      review?'<p>'+(review.verdict==='pass'?'AI 审核通过':'AI 建议返修')+(review.summary?' · '+esc(review.summary):'')+'</p>':'')+
+      review?'<p>'+(review.verdict==='pass'?'AI 审核通过':'AI 建议返修')+(review.summary?' · '+esc(review.summary):'')+'</p>':
+        merged?'<p>已合并到 '+esc(merged.base)+'</p>':'')+
     (projectView&&pull?.taskId?'<button type="button" class="btn" data-evidence-task="'+esc(pull.taskId)+'">查看工作项</button>':'')+
     (projectView&&(pull||review)&&data.project.step==='progress'?'<button type="button" class="btn" data-evidence-review="'+Number(number)+'">打开代码审核</button>':'')+
     (projectView&&data.workspace?.enabled&&preview?'<button type="button" class="btn" data-evidence-preview="'+Number(event.seq)+'">打开 Web 运行</button>':'')+
     (projectView&&data.workspace?.enabled&&pull&&pin?'<button type="button" class="btn" data-evidence-preview="'+Number(event.seq)+'">在 Web 运行中选中此提交</button>':'')+
     '</article>';
+}
+
+function mergeApprovalHTML(guard,data){
+  const {pr,head,base,branch,baseBranch,title,verdict,reviewSummary,findingsCount,partial,checks,githubChecks,githubCheckCount,preview}=guard;
+  const githubStatus=item=>item.status!=='completed'?'待完成':
+    ({success:'通过',neutral:'中性',skipped:'已跳过',failure:'未通过',cancelled:'已取消',timed_out:'超时'})[item.conclusion]||'未通过';
+  const owner=data.access.role==='owner';
+  return '<section class="merge-approval-evidence" aria-label="合并依据"><h3>PR #'+Number(pr)+(title?' · '+esc(title):'')+'</h3>'+
+    '<p>'+esc(branch)+' → '+esc(baseBranch)+'</p><p>源提交 <code>'+esc(head?.slice(0,12))+'</code>'+
+    ' · 目标提交 <code>'+esc(base?.slice(0,12))+'</code></p>'+
+    (verdict?'<p><strong>'+(verdict==='pass'?'AI 审核通过':'AI 建议返修')+'</strong> · '+Number(findingsCount||0)+' 条发现'+
+      (partial?' · 仅覆盖部分变更':'')+(reviewSummary?' · '+esc(reviewSummary):'')+'</p>':'')+
+    (checks?.length?'<details><summary>Weft 隔离检查 · '+checks.length+'</summary>'+
+      checks.map(check=>checkRecordHTML(check,data.project.id,owner)).join('')+'</details>':'<p>当前提交没有 Weft 隔离检查。</p>')+
+    (githubChecks?.length?'<details><summary>GitHub 检查 · '+Number(githubCheckCount||githubChecks.length)+'</summary><ul>'+
+      githubChecks.map(item=>'<li>'+esc(item.name)+' · '+githubStatus(item)+'</li>').join('')+'</ul></details>':'')+
+    (preview?'<p>'+(preview.current?'此 PR 提交正在预览':preview.running?'预览正在运行其他版本':'此提交未启动预览')+'</p>':'')+
+    '<div>'+(data.project.step==='progress'?'<button type="button" class="btn" data-evidence-review="'+Number(pr)+'">查看审核与代码</button>':'')+
+    (data.workspace?.enabled?'<button type="button" class="btn" data-approval-preview>在 Web 运行中选中此提交</button>':'')+
+    '</div></section>';
 }
 
 function baselineApprovalHTML({details,summary}){
@@ -111,9 +132,9 @@ export function agentHTML(state,data){
   const deleting=typedDelete(approval),target=targetOf(approval),guard=approval?.details?.guard;
   const baseline=approval?.kind==='baseline'?approval.details?.artifacts:null;
   const approveLabel=deleting?'确认删除':baseline?.length===1?baselineLabel[baseline[0].name]||'确认所列版本':
-    baseline?.length?'确认所列版本':'批准';
+    baseline?.length?'确认所列版本':approval?.kind==='merge'?'通过并合并':'批准';
   return '<section class="desk-chat agent-chat"><header><div><span class="eyebrow">'+(state.ideaId?'想法验证':'项目执行台')+'</span><h2>Weft 智能体</h2></div><small>'+
-    esc(labels[run?.status]||'准备就绪')+'</small></header>'+
+    esc(run?.status==='interrupted'&&run.fixedTool?'合并审批已中断':labels[run?.status]||'准备就绪')+'</small></header>'+
     '<div class="agent-controls">'+(state.older?'<button class="btn btn--text" data-agent-older>加载更早消息</button>':'')+
     (run?.usage?'<span>本次运行 '+amount(run.usage.totalTokens)+' Token</span>':'')+
     usageHTML(a.modelUsage,state.ideaId?'想法':'项目')+
@@ -123,19 +144,19 @@ export function agentHTML(state,data){
       '<h3>下一步想推进什么？</h3><p>可以请我梳理需求、同步修改接口和任务，或为选定任务准备 PR。</p><button data-agent-prompt>先核对项目现状，给出下一步计划</button>'))+
     (run?.plan?.length?'<article><strong>执行计划</strong><ol>'+run.plan.map(p=>'<li>'+esc(p.title)+' · '+esc(({done:'完成',in_progress:'进行中',pending:'待处理',blocked:'阻塞',skipped:'跳过'})[p.status])+'</li>').join('')+'</ol></article>':'')+
     (run?.error?'<p role="alert">'+esc(run.error.message)+'</p>':'')+
+    (run?.status==='interrupted'&&run.fixedTool?'<p role="alert">请在 GitHub 核对 PR 状态。确认后可结束这次运行，再发起新的审批。</p>':'')+
     '<article data-agent-preview aria-live="off" aria-hidden="true" '+(!preview?'hidden':'')+'><strong>Weft · 正在回复</strong><p>'+esc(preview)+'</p></article>'+
     '<p data-agent-progress role="status">'+(run?.status==='running'?'正在处理…':'')+'</p>'+
-    (approval?'<article class="agent-pending"><strong>负责人审批</strong><p>'+esc(approval.details?.tool==='request_approval'?approval.title:labelOf(approval.details?.tool)||approval.title)+'</p>'+
+    (approval?'<article class="agent-pending" data-approval-card tabindex="-1"><strong>负责人审批</strong><p>'+esc(approval.details?.tool==='request_approval'?approval.title:labelOf(approval.details?.tool)||approval.title)+'</p>'+
     (run?.actor?.login?'<p>发起人 '+esc(run.actor.login)+'</p>':'')+
     (approval.details?.tool==='request_approval'?'<p>'+esc(approval.summary||'')+'</p><p>批准会把决定交还智能体，后续操作仍按发起人的权限执行。</p>':
-      '<p>批准仅适用于这项操作。后续操作仍按发起人的权限执行。</p>')+
-    (guard?.pr?'<p>PR #'+Number(guard.pr)+' · '+esc(guard.branch)+' → '+esc(guard.baseBranch)+' · <code>'+esc(guard.head?.slice(0,12))+'</code></p>'+
-      (guard.checks?.length?'<details><summary>当前提交的 Weft 检查</summary>'+
-        guard.checks.map(check=>checkRecordHTML(check,data.project.id,data.access.role==='owner')).join('')+'</details>':''):'')+
+      approval.kind==='merge'?'<p>批准后，Weft 会复核当前提交和检查状态，再向 GitHub 请求合并。</p>':
+        '<p>批准仅适用于这项操作。后续操作仍按发起人的权限执行。</p>')+
+    (guard?.pr?mergeApprovalHTML(guard,data):'')+
     (guard?.needsNote?'<p class="review-hint">'+esc(guard.reasons?.join('。')||'需要说明批准理由')+'。</p>':'')+
     (approval.kind==='baseline'&&approval.details?.artifacts?.length?baselineApprovalHTML(approval):deleting?'<p><strong>'+esc(target||'删除目标已失效，请拒绝后重新发起')+'</strong></p>'+
       (approval.details?.effects?.length?'<ul>'+approval.details.effects.map(effect=>'<li>'+esc(effect)+'</li>').join('')+'</ul>':'')+
-      '<p>删除无法在 Weft 撤销。</p>':'<details><summary>审批参数</summary><pre>'+esc(approval.details?.args||'')+'</pre></details>')+
+      '<p>删除无法在 Weft 撤销。</p>':guard?.pr?'':'<details><summary>审批参数</summary><pre>'+esc(approval.details?.args||'')+'</pre></details>')+
     (data.access.role==='owner'?'<form data-agent-approval>'+
       (deleting?'<label>输入完整名称以确认删除<input name="note" autocomplete="off" spellcheck="false" maxlength="2000"></label>':
         '<textarea name="note" maxlength="2000" aria-label="审批理由" placeholder="审批理由"></textarea>')+
@@ -151,7 +172,7 @@ export function agentHTML(state,data){
       question.questions.map(q=>'<p>'+esc(q.question)+'</p>').join(''))+'</article>':'')+'</div>'+
     '<form data-agent-send><textarea name="message" maxlength="20000" rows="3" aria-label="项目消息" placeholder="'+(canReply?'直接在这里回答，继续当前运行。':'描述你要做的事，或让智能体同步改动相关产物。')+'">'+esc(state.draft||'')+'</textarea>'+
     '<footer><label class="agent-mode">本次 <select name="action" '+(canReply?'disabled':'')+'><option value="execute">执行</option><option value="discuss" '+(state.discuss?'selected':'')+'>只讨论</option></select></label><small data-agent-count>'+String((state.draft||'').length)+'/20000</small>'+
-    (busy&&canAct?(['paused_budget','interrupted'].includes(run.status)?'<button type="button" class="btn" data-agent-run="continue">继续</button>':'')+'<button type="button" class="btn" data-agent-run="cancel">停止</button>':'')+
+    (busy&&canAct?(['paused_budget','interrupted'].includes(run.status)&&!run.fixedTool?'<button type="button" class="btn" data-agent-run="continue">继续</button>':'')+'<button type="button" class="btn" data-agent-run="cancel">停止</button>':'')+
     '<button class="btn btn--primary" '+(busy&&!canReply||state.sending||readonly||!a.thread?'disabled':'')+'>'+(canReply?'发送回答':'发送')+'</button></footer></form></section>';
 }
 
@@ -229,6 +250,10 @@ export function bindAgent(root,state,data,actions){
     const evidence=state.snapshot?.events?.find(e=>e.seq===Number(button.dataset.evidencePreview))?.data?.data;
     if(evidence?.preview||evidence?.pull)actions.openPreview?.(evidence.preview||{...evidence.pull,pr:evidence.pull.number});
   });
+  root.querySelector('[data-approval-preview]')?.addEventListener('click',()=>{
+    const guard=pending.approvals[0].details.guard;
+    actions.openPreview?.({pr:guard.pr,commit:guard.head,branch:guard.branch});
+  });
   root.querySelector('[data-baseline-snapshot]')?.addEventListener('click',()=>{
     const {rev,artifacts}=pending.approvals[0].details;
     openChangeHistory({project:data.project.id,rev,names:artifacts.map(row=>row.name),signal:actions.signal});
@@ -246,7 +271,10 @@ export function bindAgent(root,state,data,actions){
       if(!decision||(decision==='approved'&&!valid())||state.sending)return;
       for(const button of approvalForm.querySelectorAll('button'))button.disabled=true;
       note.readOnly=true;
-      action(()=>send('/approvals/'+approval.id,{decision,note:deleting&&decision==='rejected'?'':note.value})).finally(()=>{
+      const value=deleting&&decision==='rejected'?'':note.value;
+      const key=JSON.stringify([approval.id,decision,value]);
+      if(state.approvalAttempt?.key!==key)state.approvalAttempt={key,id:crypto.randomUUID()};
+      action(()=>send('/approvals/'+approval.id,{decision,note:value,idempotencyKey:state.approvalAttempt.id})).finally(()=>{
         if(approvalForm.isConnected){confirm.disabled=!valid();approvalForm.querySelector('[value="rejected"]').disabled=false;note.readOnly=false;}
       });
     });

@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {AGENT_DIR,createProject,readProject,updateProject} from '../src/v2/store.mjs';
 import {artifact,patchArtifact} from '../server/artifacts.mjs';
 import {getSnapshot} from '../src/v2/history.mjs';
-import {cancel,ensureThread,get,list,put,resume,snapshotThread,start} from '../server/agent/engine.mjs';
+import {cancel,ensureThread,get,list,put,resume,snapshotThread,start,startMergeApproval} from '../server/agent/engine.mjs';
 import {append,events} from '../server/agent/storage.mjs';
 
 const wait=async(thread,status)=>{
@@ -25,6 +25,27 @@ const fixture=async(model)=>{
   return {thread,doc,services:{actor:{kind:'user',login:'tester'},current:async()=>({doc:await readProject(doc.project.id),access}),
     access:()=>access,model,names:()=>['get_project_state','ask_user','update_requirements','update_plan']}};
 };
+test('合并审批过期后需要重新发起，处理中断后不会恢复远端写入',async()=>{
+  const {thread,services}=await fixture(()=>assert.fail('审核页的审批不应调用模型'));
+  services.names=()=>['merge_pr'];
+  services.guard=async()=>({pr:7,review:'rv_fixture'});
+  services.execute=()=>assert.fail('过期或中断的合并审批不应执行');
+  const request=()=>startMergeApproval(thread,{pr:7,reviewId:'rv_fixture'},services);
+  const first=await request();
+  const pending=await get('pending',first.pending.id);
+  await put('pending',{...pending,expiresAt:'2000-01-01T00:00:00.000Z'});
+  await assert.rejects(resume(thread,first.id,{decision:'approved'},services,pending.id),/过期/);
+  const second=await request();
+  assert.notEqual(first.id,second.id);
+  assert.equal((await get('pending',pending.id)).status,'expired');
+  await put('pending',{...await get('pending',second.pending.id),status:'approved'});
+  await put('runs',{...second,status:'running',pending:null});
+  assert.equal((await snapshotThread(await get('threads',thread.id))).run.status,'interrupted');
+  await assert.rejects(resume(thread,second.id,{},services),/合并审批已中断/);
+  await cancel(thread,second.id,services);
+  assert.notEqual((await request()).id,second.id);
+});
+
 test('恢复中断运行会记录原运行，先读取状态，禁止直接重放写操作',async()=>{
   let cursor=0;
   const {thread,services,doc}=await fixture(async()=>[

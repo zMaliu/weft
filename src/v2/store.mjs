@@ -168,6 +168,7 @@ function normalizeDoc(raw) {
     } : null,
     scaffold: raw.scaffold && ['pr_open', 'merged','closed'].includes(raw.scaffold.status) ? {
       status: raw.scaffold.status,
+      ...(raw.scaffold.mergedAt?{mergedAt:str(raw.scaffold.mergedAt)}:{}),
       at: raw.scaffold.at || nowIso(),
       branch: str(raw.scaffold.branch) || 'main',
       pr: Number(raw.scaffold.pr) || 0,
