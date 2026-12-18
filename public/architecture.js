@@ -183,12 +183,11 @@ function scaffoldHTML(data, busy) {
   const scaffold = data.scaffold;
   if (!github) return '';
   const status = scaffold ? scaffold.status : '';
-  const originKind = data.project && data.project.origin ? data.project.origin.kind : '';
-  const empty = scaffold ? status === 'empty' : originKind !== 'github';
-  if (!empty && !['generated', 'pr_open', 'merged'].includes(status)) return '';
-  if (empty) {
+  const canGenerate = data.access?.role === 'owner' && !data.project?.archived && data.delivery?.baseline;
+  if (!scaffold) {
+    if (!canGenerate) return '';
     return '<div class="scaffold-line">' +
-      '<span class="scaffold-info mono">空仓库 · 还没有初版代码框架</span>' +
+      '<span class="scaffold-info mono">按确认的开发基线创建框架 PR</span>' +
       '<button type="button" class="btn btn--text" data-action="scaffold"' + (busy ? ' disabled' : '') + '>' +
         (busy ? '正在生成代码框架…' : '生成初版代码框架') +
       '</button>' +
@@ -201,6 +200,7 @@ function scaffoldHTML(data, busy) {
   const prHref = scaffold.prUrl || ((github.url || '') + '/pull/' + prNumber);
   let detail = '初版框架已生成 · ' + files + ' 个文件';
   if (status === 'merged') detail = '初版框架已合并 · ' + files + ' 个文件';
+  if (status === 'closed') detail = '初版框架 PR 已关闭';
   if (prNumber) {
     detail += ' · PR <a href="' + esc(prHref) + '" target="_blank" rel="noopener">#' + prNumber + ' ↗</a>';
   }
@@ -214,9 +214,9 @@ function scaffoldHTML(data, busy) {
     '<span class="scaffold-info mono">' + detail + ' · ' + esc(scaffold.testCommand || '暂无测试命令') + '</span>' +
     '<div class="scaffold-actions">' +
       ((status === 'pr_open' || status === 'merged') ? '<button type="button" class="btn btn--text" data-action="scaffold-files">查看初版代码</button>' : '') +
-      '<button type="button" class="btn btn--text" data-action="scaffold" data-force="1"' + (busy ? ' disabled' : '') + '>' +
+      (canGenerate && status !== 'pr_open' ? '<button type="button" class="btn btn--text" data-action="scaffold" data-force="1"' + (busy ? ' disabled' : '') + '>' +
         (busy ? '正在生成代码框架…' : '重新生成') +
-      '</button>' +
+      '</button>' : '') +
     '</div>' +
   '</div>' + scaffoldFilesHTML(data, scaffold, github);
 }
@@ -459,18 +459,19 @@ export function createArchitectureStep(ctx) {
     async function scaffold() {
       const btn = root.querySelector('[data-action="scaffold"]');
       const force = Boolean(btn && btn.getAttribute('data-force') === '1');
-      if (force && !window.confirm('重新生成会覆盖现有初版代码框架，继续？')) return;
+      const confirmed = window.confirm(force
+        ? '重新生成的框架可能替换现有文件，变更会提交到新的 PR，由负责人审核。是否继续？'
+        : 'Weft 会生成待审核的框架 PR。如果仓库还没有提交，会先用一份固定的 README 初始化默认分支。是否继续？');
+      if (!confirmed) return;
       const result = await ctx.runJob({
         label: '正在生成代码框架',
-        start: () => api('/api/v2/project/scaffold', { method: 'POST', body: { project: ctx.id, force } }),
+        start: () => api('/api/v2/project/scaffold', { method: 'POST', body: { project: ctx.id, force, confirmForce: force } }),
       });
       if (!result) return;
       await ctx.refresh();
       const latest = (ctx.data() && ctx.data().scaffold) || (result.scaffold || result) || {};
       const count = scaffoldFileCount(latest);
-      if (latest.status === 'pr_open' && Number(latest.pr)) showToast('已生成 ' + count + ' 个文件并推送 PR #' + Number(latest.pr));
-      else if (latest.status === 'merged') showToast('已生成并合并 ' + count + ' 个文件');
-      else showToast('已生成 ' + count + ' 个文件并推送到 main');
+      showToast('初版框架 PR #' + Number(latest.pr) + ' 已创建，可审核 ' + count + ' 个生成文件');
     }
 
     const actions = { scaffold, generate, refine, confirm, save };

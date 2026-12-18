@@ -2,7 +2,7 @@ import {api,esc,fmtWhen,showToast} from './lib.js';
 
 const types={'v2:ai-task':'AI 编码','v2:scaffold':'生成框架','v2:review':'独立代码审核','v2:check':'隔离检查','v2:preview':'启动 Web 预览'};
 const states={running:'运行中',done:'已完成',error:'未完成',interrupted:'服务重启，操作未确认'};
-const stages={queued:'等待执行',preparing:'准备产物',checking:'隔离检查',branch_prepared:'已记录计划分支',branch_created:'已创建分支',
+const stages={queued:'等待执行',preparing:'准备产物',checking:'隔离检查',initializing:'初始化空仓库',branch_prepared:'已记录计划分支',branch_created:'已创建分支',
   commit_created:'已创建提交',pull_created:'已创建 PR',saved:'已保存到项目'};
 export const deliveryStageLabel=stage=>stages[stage]||'';
 const validRepo=repo=>typeof repo==='string'&&/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(repo);

@@ -63,11 +63,15 @@ export function overviewHTML(data, agentState = {}, agentMarkup = '') {
     ...blocked.map((task) => ({ title: task.title, detail: task.blocker || '任务需要处理', kind: 'blocked' })),
     ...(syncIssue ? [{ title: '仓库同步需要关注', detail: data.github?.syncError || data.workspace?.message || '检查 GitHub 连接', kind: 'sync' }] : []),
   ];
-  const scaffoldReady = data.access?.role === 'owner' && !project.archived && data.github?.fullName && data.delivery?.baseline;
+  const scaffoldHint = project.archived ? '恢复项目后可以生成框架。'
+    : !data.github?.fullName ? '先在团队与仓库中关联 GitHub。'
+    : !data.delivery?.baseline ? '先确认需求、功能、接口和架构，建立开发基线。' : '';
   const scaffoldAction = data.scaffold?.prUrl
       ? '<a class="btn" href="' + esc(data.scaffold.prUrl) + '" target="_blank" rel="noopener">查看初始框架 PR #' + Number(data.scaffold.pr || 0) + '</a>'
     : data.access?.role === 'owner'
-      ? '<button type="button" class="btn" data-generate-scaffold' + (scaffoldReady && !agentState.busy ? '' : ' disabled') + '>按需求生成初步框架</button>' : '';
+      ? '<button type="button" class="btn" data-generate-scaffold' + (scaffoldHint || agentState.busy ? ' disabled' : '') +
+        (scaffoldHint ? ' aria-describedby="scaffold-hint"' : '') + '>按需求生成初版框架</button>' +
+        (scaffoldHint ? '<small id="scaffold-hint">' + esc(scaffoldHint) + '</small>' : '') : '';
   const teamNudge = data.access?.role === 'owner' && data.access?.login && !data.access?.teamReviewed
     ? '<section class="overview-team-nudge"><div><strong>确认项目团队</strong><p>已从 GitHub 预填仓库负责人和协作者，可稍后补充分工与模块权限。</p></div><button type="button" class="btn" data-team-review>检查团队</button></section>' : '';
   const owner=data.access?.role==='owner';

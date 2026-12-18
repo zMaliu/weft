@@ -121,7 +121,7 @@ import {
   syncTaskPulls,
   syncProjectTeam,
 } from '../src/v2/sync.mjs';
-import { deleteWorkspace, listWorkspaceFiles, readWorkspaceFile, readWorkspaceBranchContext, syncWorkspace } from '../src/v2/workspace.mjs';
+import { deleteWorkspace, initializeEmptyRepository, listWorkspaceFiles, readWorkspaceFile, readWorkspaceBranchContext, syncWorkspace } from '../src/v2/workspace.mjs';
 import { getWorkspacePreview, proxyWorkspacePreview, startWorkspacePreview, stopWorkspacePreview } from '../src/v2/preview.mjs';
 import {
   clearGithubToken,
@@ -141,6 +141,8 @@ import {
   getReadme as getGithubReadme,
   getRepoExtras as getGithubRepoExtras,
   getRepoTree as getGithubRepoTree,
+  scaffoldBase,
+  scaffoldBaseHasCode,
   githubError,
   githubStatus,
   getRepo as getGithubRepo,
@@ -2204,19 +2206,25 @@ async function handleApi(req, res, url) {
     const job = startExclusiveJob('v2:scaffold',doc.project.id+':scaffold', async journal => {
       const {doc:fresh}=await requireProject(req,doc.project.id,'owner');
       if(fresh.project.archived||fresh.github?.fullName!==doc.github.fullName||!fresh.delivery?.baseline)throw httpError(409,'项目、仓库或基线已变化');
+      if(fresh.scaffold&&!body.force)throw httpError(409,'项目已有初版框架，请先核对交付记录');
       if(fresh.scaffold?.pr&&fresh.scaffold.status==='pr_open'){
         const current=await getGithubPullRequest(fresh.github.fullName,fresh.scaffold.pr).catch(e=>{if(e.status===404)return null;throw e;});
         if(current?.state==='open')throw httpError(409,'初版框架仍有待审核 PR，请先审核或关闭');
       }
-      const base = fresh.github.defaultBranch || 'main';
+      const repo = fresh.github.fullName, base = fresh.github.defaultBranch || 'main';
+      const matches = live => !live.project.archived && live.github?.fullName === repo && live.github.defaultBranch === base &&
+        live.delivery?.baseline && live.delivery.rev === fresh.delivery.rev && JSON.stringify(live.scaffold) === JSON.stringify(fresh.scaffold);
+      const revalidate=async()=>{
+        const {doc:live}=await requireProject(req,doc.project.id,'owner');
+        if(!matches(live))throw httpError(409,'项目基线、仓库或框架记录已更新');
+        req.agentSignal?.throwIfAborted();
+      };
       await journal.checkpoint('preparing',{base,baseline:fresh.delivery.baseline.revs});
-      const baseSha = await getGithubBranchSha(fresh.github.fullName,base);
-      const tree = await getGithubRepoTree(fresh.github.fullName,baseSha);
-      const allowed = new Set(['README.md', 'readme.md', 'LICENSE', 'LICENSE.md', '.gitignore']);
-      const existing = tree.filter((x) => x.type === 'blob' && !allowed.has(x.path));
-      if (existing.length && !body.force) {
-        throw httpError(409, '仓库里已经有代码文件，不能自动生成初版框架');
+      let baseSha = await scaffoldBase(repo,base);
+      if (baseSha && !body.force && await scaffoldBaseHasCode(repo,baseSha)) {
+        throw httpError(409, '仓库已包含项目文件。可以在现有代码上实现工作项。若要重建框架，请在会话中明确提出并确认变更');
       }
+      await revalidate();
       const res = await ai.generateScaffold({
         idea: fresh.project.idea,
         summary: fresh.clarify.summary,
@@ -2225,28 +2233,35 @@ async function handleApi(req, res, url) {
         constraints: [fresh.techConstraints,String(body.instruction||'').slice(0,4000)].filter(Boolean).join('\n'),
         signal:req.agentSignal,
       });
-      const revalidate=async()=>{
-        const {doc:live}=await requireProject(req,doc.project.id,'owner');
-        if(live.project.archived||live.delivery?.rev!==fresh.delivery?.rev||live.github?.fullName!==fresh.github.fullName)throw httpError(409,'项目基线或仓库已更新');
-        req.agentSignal?.throwIfAborted();
-      };
       for(const f of res.scaffold.files)assertCandidatePath(f.path);
-      if(await getGithubBranchSha(fresh.github.fullName,base)!==baseSha)throw httpError(409,'生成期间默认分支已更新，请重试');
+      if (!baseSha) {
+        await revalidate();
+        await journal.checkpoint('initializing');
+        baseSha = await initializeEmptyRepository(repo,base,{
+          beforePush:async()=>{
+            if(await scaffoldBase(repo,base)!==null)throw httpError(409,'生成期间默认分支已更新，请同步后重试');
+            await revalidate();
+          },
+          readHead:()=>getGithubBranchSha(repo,base),
+        });
+      }
+      if(await getGithubBranchSha(repo,base)!==baseSha)throw httpError(409,'生成期间默认分支已更新，请重试');
       const branch = 'weft/scaffold-' + randomBytes(4).toString('hex');
       await journal.checkpoint('branch_prepared',{branch,base});
       await revalidate();
-      await createGithubBranch(fresh.github.fullName, branch, baseSha);
+      await createGithubBranch(repo, branch, baseSha);
       await journal.checkpoint('branch_created',{branch,base});
       const commit = await commitGithubFiles(
-        fresh.github.fullName,
+        repo,
         res.scaffold.files,
         'chore: initial scaffold from Weft',
         branch,
         {beforeWrite:revalidate,expectedBase:baseSha}
       );
       await journal.checkpoint('commit_created',{commit:commit.sha});
+      if(await getGithubBranchSha(repo,base)!==baseSha)throw httpError(409,'提交期间默认分支已更新，请核对交付分支后重试');
       await revalidate();
-      const pr = await createGithubPullRequest(fresh.github.fullName, {
+      const pr = await createGithubPullRequest(repo, {
         title: 'chore: initial scaffold from Weft',
         body: '由 Weft 根据框架与架构生成的初版代码骨架。\n\n- 文件数：' + res.scaffold.files.length + '\n- 测试命令：' + res.scaffold.testCommand + '\n\n' + res.scaffold.notes,
         head: branch,
@@ -2267,8 +2282,7 @@ async function handleApi(req, res, url) {
         fileMap: res.scaffold.files.map((f) => ({ path: f.path, content: f.content })),
       };
       await updateV2Project(doc.project.id,current=>{
-        if(current.project.archived||current.github?.fullName!==fresh.github.fullName||projectAccess(current,req).role!=='owner'||
-          current.delivery?.rev!==fresh.delivery?.rev||JSON.stringify(current.scaffold)!==JSON.stringify(fresh.scaffold)){
+        if(!matches(current)||projectAccess(current,req).role!=='owner'){
           throw httpError(409,'PR 已创建，但项目、框架记录或权限已变化，请核对交付记录');
         }
         current.scaffold=scaffold;

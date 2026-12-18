@@ -6,7 +6,7 @@ import {safeText} from '../src/v2/redact.mjs';
 const idPattern=/^job_[a-f0-9]{32}$/;
 const projectPattern=/^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const resultLifetime=14*86400000;
-const stages=['queued','preparing','checking','branch_prepared','branch_created','commit_created','pull_created','saved'];
+const stages=['queued','preparing','checking','initializing','branch_prepared','branch_created','commit_created','pull_created','saved'];
 const branchName=value=>typeof value==='string'&&value.length>0&&value.length<=240&&
   !/[\x00-\x20\\~^:?*\[]/.test(value)&&safeText(value)===value;
 const safeField=value=>typeof value==='string'&&safeText(value)===value;

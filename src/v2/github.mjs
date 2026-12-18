@@ -377,6 +377,44 @@ export async function getBranchSha(fullName, branch) {
   return ref.object.sha;
 }
 
+const emptyRepository = error => error.upstreamStatus === 409 &&
+  /^(?:the )?git repository is empty\.?$/i.test(error.message);
+
+export async function scaffoldBase(fullName, branch) {
+  try {
+    const sha = await getBranchSha(fullName, branch);
+    if (!/^[a-f0-9]{40}$/i.test(sha)) throw githubError(502, 'GitHub 未返回有效的默认分支提交');
+    return sha;
+  } catch (error) {
+    if (error.upstreamStatus !== 404 && !emptyRepository(error)) throw error;
+  }
+  const path = '/repos/' + fullName;
+  const repo = await ghFetch(path);
+  if (repo?.full_name?.toLowerCase() !== fullName.toLowerCase() || repo.default_branch !== branch ||
+    repo.archived !== false || repo.disabled === true) {
+    throw githubError(409, 'GitHub 仓库或默认分支已变化，请同步仓库后重试');
+  }
+  const {data: branches, hasNext} = await ghFetch(path + '/branches?per_page=1', {page:true});
+  if (!Array.isArray(branches)) throw githubError(502, 'GitHub 未返回可核对的分支列表');
+  if (branches.length || hasNext) throw githubError(409, '默认分支不可用，仓库已有其他分支或刚完成初始化，请同步仓库后重试');
+  try {
+    await ghFetch(path + '/commits?per_page=1');
+  } catch (error) {
+    if (emptyRepository(error)) return null;
+    throw error;
+  }
+  throw githubError(409, 'GitHub 未确认仓库为空，未创建初始提交');
+}
+
+export async function scaffoldBaseHasCode(fullName, sha) {
+  const tree = await ghFetch('/repos/' + fullName + '/git/trees/' + sha);
+  if (!Array.isArray(tree?.tree) || tree.truncated === true) {
+    throw githubError(502, 'GitHub 未返回完整的仓库根目录，无法确认生成范围');
+  }
+  const allowed = new Set(['README.md', 'readme.md', 'LICENSE', 'LICENSE.md', '.gitignore']);
+  return tree.tree.some(item => !allowed.has(item?.path) || item.type !== 'blob' || item.mode !== '100644');
+}
+
 export async function createBranchRef(fullName, branch, sha) {
   const token = await githubToken();
   if (!token) throw githubError(400, '还没有连接 GitHub');
@@ -600,14 +638,17 @@ async function fetchCommits(fullName) {
       url: c.html_url || '',
     }));
   } catch (err) {
-    if (err.status === 404 || err.status === 409) return []; // 空仓库
+    if (err.upstreamStatus === 404 || emptyRepository(err)) return [];
     throw err;
   }
 }
 
 async function fetchPulls(fullName) {
   const token = await githubToken();
-  const list = await ghFetch('/repos/' + fullName + '/pulls?state=open&per_page=10', { token });
+  const list = await ghFetch('/repos/' + fullName + '/pulls?state=open&per_page=10', { token }).catch(error => {
+    if (emptyRepository(error)) return [];
+    throw error;
+  });
   return (Array.isArray(list) ? list : []).map((p) => ({
     number: p.number,
     title: String(p.title || ''),

@@ -502,7 +502,7 @@ export async function mount(root, ctx) {
       });
       overviewRoot.querySelector('[data-generate-scaffold]')?.addEventListener('click', async (event) => {
         if (event.currentTarget.disabled) return;
-        const proceed = window.confirm('Weft 将依据已确认的功能和接口生成初版 Web 框架，并在 GitHub 创建分支和 PR。继续吗？');
+        const proceed = window.confirm('Weft 将按开发基线生成初版 Web 框架，并创建待审核的 GitHub PR。如果仓库还没有提交，Weft 会先用一份固定的 README 初始化默认分支。是否继续？');
         if (!proceed) return;
         const c = stepCtx();
         const result = await c.runJob({ label: 'AI 正在生成初步框架并创建 PR', start: () =>

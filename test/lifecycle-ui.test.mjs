@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { overviewHTML } from '../public/overview.js';
 import { runtimeHTML,runtimeTargets } from '../public/runtime.js';
 import { createClarifyStep } from '../public/clarify.js';
+import { createArchitectureStep } from '../public/architecture.js';
 import {agentHTML,bindAgent} from '../public/agent.js';
 import {boardHTML} from '../public/board.js';
 import {createProgressStep,pullSyncNotice} from '../public/progress.js';
@@ -20,6 +21,24 @@ test('项目会话优先，仍提供手动进入阶段的入口', () => {
   assert.match(html, /data-open-stage="progress" disabled/);
   assert.match(html, /data-dialogue-send disabled/);
   assert.match(createClarifyStep({ data: () => ({ clarify: { status: 'asking' } }) }).html(), /手动填写需求/);
+});
+
+test('总览说明框架生成的前置条件，负责人可从接口阶段为导入仓库创建框架 PR',()=>{
+  const data={project:{step:'architecture',origin:{kind:'github'}},access:{role:'owner'}};
+  assert.match(overviewHTML(data),/data-generate-scaffold disabled[\s\S]*先在团队与仓库中关联 GitHub/);
+  data.github={fullName:'fixture/web-app'};
+  assert.match(overviewHTML(data),/data-generate-scaffold disabled[\s\S]*确认需求、功能、接口和架构/);
+  data.delivery={baseline:{}};
+  const architecture=()=>createArchitectureStep({job:()=>null,data:()=>data}).html();
+  assert.match(overviewHTML(data),/data-generate-scaffold>按需求生成初版框架/);
+  assert.match(architecture(),/data-action="scaffold">生成初版代码框架/);
+  data.scaffold={status:'pr_open',pr:5,prUrl:'https://github.com/fixture/web-app/pull/5'};
+  assert.match(overviewHTML(data),/查看初始框架 PR #5/);
+  assert.doesNotMatch(architecture(),/data-force/);
+  data.scaffold.status='closed';
+  assert.match(architecture(),/初版框架 PR 已关闭[\s\S]*data-force="1"/);
+  data.access.role='member';
+  assert.doesNotMatch(architecture(),/data-force/);
 });
 
 test('过期基线在总览、看板和审核中可见，旧审核无法从界面批准',()=>{

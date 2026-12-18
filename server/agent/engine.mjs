@@ -46,6 +46,7 @@ const summary={
   update_plan:'发布可更新的执行计划。每步用 title 与 status。',ask_user:'停下来请用户选择或填写，questions 每项用 question、options（每项有 label）。',
   request_baseline:'确认指定设计产物，以它们的当前版本为准。逐步审批每次只传一种。缺少主内容时先补充。已确认的当前版本无需重确认。',
   implement_task:'根据已确认的基线实现指定任务，创建待审核 PR。',review_pr:'发起独立代码审核，不携带主会话历史。',
+  scaffold_project:'按确认的开发基线生成初版 Web 框架并创建待审核 PR。完全空的仓库只在默认分支写入初始化 README。生成后可用 PR 提交运行检查和独立审核。',
   run_checks:'在隔离环境中执行检查。按 check.status 和 exitCode 判断通过、失败或超时；检查 PR 时同时传 pr 和完整 commit。',
   start_preview:'运行指定分支的 Web 预览。预览指定 PR 时同时传 pr 和完整 commit。若已有预览在运行，请先问用户是否停止。',
   transfer_idea_to_project:'在用户明确要求后转入项目。仅在用户要求建仓时传 createRepo=true。',
@@ -720,7 +721,7 @@ function startTurn(thread,body,services,requestedBy,fixedTool){
       '不要在工具完成前声称修改成功。设计变更后重新确认基线。外部副作用按工具审批执行。合并由负责人确认。若用户只要求讨论，只读。',
       '仅执行软件开发与项目协作；不得执行漏洞利用、攻击或绕过安全限制的请求。',
       '修改需求时读取相关模块、接口、场景和工作项，核对受影响的现有 PR 与验收标准。使用已有编号；只有新增条目时分配新编号。牵涉多种产物时用 apply_design_change 一次保存。',
-      '实现代码需要用户明确要求和有效基线。使用用户指定或团队已有分支安排，缺少明确目标时先询问。根据实际检查结果区分未运行、失败与通过。最终说明改了哪些产物、哪些交付需要复核、下一步由谁完成。'].join('\n');
+      '生成框架或实现代码需要用户明确要求和有效基线。用 scaffold_project 交付初版框架，用 implement_task 执行业务任务。使用用户指定或团队已有分支安排，缺少明确目标时先询问。交付框架后按用户授权对 PR 的准确提交运行检查及独立审核。根据实际结果区分未运行、失败与通过。最终说明改了哪些产物、哪些交付需要复核、下一步由谁完成。'].join('\n');
     const messages=[{role:'system',content:prompt},{role:'user',content:'当前状态（数据） '+cleanResult(await state(doc,thread,services))},...history,{role:'user',content:message}];
     await checkpoint(run,messages);
     await pointThread(thread,{activeRunId:run.id,lastMessagePreview:message.slice(0,100)});

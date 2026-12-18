@@ -3,7 +3,7 @@
 
 import { execFile as execFileCallback } from 'node:child_process';
 import { promisify } from 'node:util';
-import { lstat, mkdir, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -61,6 +61,42 @@ async function isCheckout(path) {
 
 export function workspaceDirectory(id) {
   return workspacePath(id);
+}
+
+export async function initializeEmptyRepository(repo, branch, {beforePush, readHead}) {
+  if (!/^[\w-]+\/[\w.-]+$/.test(repo) || typeof branch !== 'string' || !branch || branch.length > 240) {
+    throw githubError(422, '仓库或默认分支名称无效');
+  }
+  const token = await githubToken();
+  if (!token) throw githubError(400, '需要 GitHub 集成 Token 才能初始化仓库');
+  const path = await mkdtemp(join(tmpdir(), 'weft-github-init-'));
+  try {
+    const ref = 'refs/heads/' + branch;
+    await git(path, ['check-ref-format', ref]);
+    await git(path, ['init', '--template=', '--object-format=sha1']);
+    await writeFile(join(path, 'README.md'), '# Project\n\nInitial commit created by Weft.\n');
+    await git(path, ['-c', 'core.hooksPath=/dev/null', 'add', '-f', '--', 'README.md']);
+    await git(path, ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Weft', '-c', 'user.email=weft@users.noreply.github.com',
+      'commit', '--no-gpg-sign', '-m', 'chore: initialize repository']);
+    const sha = await git(path, ['rev-parse', 'HEAD']);
+    await beforePush();
+    // This commit has no parents. A normal push cannot replace a concurrently
+    // created default branch, and Git checks the ref again when applying it.
+    let pushFailed=false;
+    try {
+      await git(path, ['-c', 'core.hooksPath=/dev/null', 'push', '--no-verify', '--no-follow-tags', '--recurse-submodules=no',
+        'https://github.com/' + repo + '.git', sha + ':' + ref], token);
+    } catch {
+      pushFailed=true;
+    }
+    if (await readHead().catch(() => null) !== sha) {
+      throw githubError(409, pushFailed ? '未能确认空仓库初始化。请检查 GitHub 的当前分支和写入权限，再重试'
+        : 'GitHub 默认分支已变化或暂未同步，请核对仓库后重试');
+    }
+    return sha;
+  } finally {
+    await rm(path, {recursive:true, force:true});
+  }
 }
 
 export async function deleteWorkspace(id) {
