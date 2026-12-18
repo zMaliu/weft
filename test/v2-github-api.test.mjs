@@ -12,6 +12,7 @@ let demoIssueState = 'open';
 let demo2Missing = false;
 let webhookRegistered = false;
 let includeCollaborator = true;
+let reviewCheck = 'success';
 let reviewHead = 'a'.repeat(40);
 let mergedHead;
 const gh = createServer((req, res) => {
@@ -24,6 +25,12 @@ const gh = createServer((req, res) => {
   if (req.url === '/repos/tester/review-demo/pulls/7') {
     return send(200, { number: 7, state: 'open', title: '更新测试', changed_files: 1,
       head: { ref: 'feature', sha: reviewHead }, base: { ref: 'main', sha: 'b'.repeat(40) } });
+  }
+  if (req.url === '/repos/tester/review-demo/commits/' + reviewHead + '/check-runs?filter=latest&per_page=50') {
+    return send(200, { total_count: 1, check_runs: [{ name: 'Tests', status: 'completed', conclusion: reviewCheck }] });
+  }
+  if (req.url === '/repos/tester/review-demo/commits/' + reviewHead + '/status?per_page=50') {
+    return send(200, { total_count: 0, statuses: [] });
   }
   if (req.url.startsWith('/repos/tester/review-demo/pulls/7/files?')) {
     return send(200, [{ filename: 'src/example.js', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' }]);
@@ -439,7 +446,17 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
     assert.equal((await act(owner, merge, { project: id, review })).status, 409);
     assert.equal(mergedHead, undefined);
     reviewHead = 'a'.repeat(40);
-    assert.equal((await act(owner, merge, { project: id, review })).status, 200);
+    reviewCheck = 'failure';
+    try {
+      const checks = await act(member, '/api/v2/project/review/checks?id=' + id + '&pr=7');
+      assert.equal(checks.status, 200);
+      assert.equal(checks.body.sha, reviewHead);
+      assert.equal(checks.body.items[0].conclusion, 'failure');
+      assert.equal((await act(owner, merge, { project: id, review })).status, 409);
+    } finally { reviewCheck = 'success'; }
+    const merged = await act(owner, merge, { project: id, review });
+    assert.equal(merged.status, 200);
+    assert.deepEqual(merged.body.reviewAudit.map(entry => entry.action), ['approved','merged']);
     assert.equal(mergedHead, reviewHead);
 
     includeCollaborator = false;

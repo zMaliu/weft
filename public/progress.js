@@ -54,6 +54,11 @@ function taskRow(task, github, editable, assignable, members) {
     (editable ? '<div class="task-ai-work"><div class="task-ai-field"><textarea class="line-input task-ai-instruction" data-task-ai-instruction rows="2" maxlength="4000" aria-label="AI 编码要求" placeholder="描述这项任务希望实现的改动…"></textarea>' +
       '<small class="task-ai-hint"><span>输入修改要求，AI 会创建待审核 PR</span><span data-task-ai-count>0/4000</span></small></div>' +
       '<button type="button" class="btn btn--text" data-action="ai-task" disabled>AI 实现</button></div>' : '') +
+    '<details class="task-tools"><summary>' + esc(task.priority || 'P1') + ' · 验收标准（' + (task.acceptance || []).length + '）</summary>' +
+    (editable ? '<label>优先级 <select data-task-priority>' + ['P0','P1','P2'].map(priority =>
+      '<option' + (priority === (task.priority || 'P1') ? ' selected' : '') + '>' + priority + '</option>').join('') +
+      '</select></label><label>验收标准（每行一条）<textarea class="line-input" rows="3" data-task-acceptance>' + esc((task.acceptance || []).join('\n')) + '</textarea></label>'
+      : '<ul>' + (task.acceptance || []).map(line => '<li>' + esc(line) + '</li>').join('') + '</ul>') + '</details>' +
     (task.aiRun ? '<div class="task-ai-result"><a href="' + esc(task.aiRun.prUrl || '#') + '" target="_blank" rel="noopener">AI PR #' + Number(task.aiRun.pr || 0) + ' · ' + esc(task.aiRun.branch || '') + ' ↗</a>' +
       (task.aiRun.summary ? '<p>' + esc(task.aiRun.summary) + '</p>' : '') +
       (task.aiRun.notes ? '<p class="review-hint">' + esc(task.aiRun.notes) + '</p>' : '') + '</div>' : '') +
@@ -316,6 +321,7 @@ function prReviewHTML(pr, review, related, canReview, busy) {
     '<div class="pr-head">' +
       '<a class="pr-title" href="' + esc(pr.url || '#') + '" target="_blank" rel="noopener">#' + Number(pr.number) + ' ' + esc(pr.title || '未命名 PR') + ' <span aria-hidden="true">↗</span></a>' +
       '<span class="pr-branch mono">' + esc(pr.head || '—') + ' → ' + esc(pr.base || '—') + '</span>' +
+      '<details class="pr-checks" data-pr-checks="' + Number(pr.number) + '"><summary>GitHub 检查结果</summary><p data-check-result role="status"></p></details>' +
       (canReview ? '<button type="button" class="btn" data-action="view-diff" data-pr="' + Number(pr.number) + '">查看代码变更</button>' +
       '<button type="button" class="btn btn--primary" data-action="review-pr" data-pr="' + Number(pr.number) + '"' + (busy ? ' disabled' : '') + '>' +
         (busy ? '审核中…' : 'AI 审核') +
@@ -879,6 +885,14 @@ export function createProgressStep(ctx) {
           markDirty(task, 'branch');
         });
       }
+      row.querySelector('[data-task-priority]')?.addEventListener('change', event => {
+        task.priority = event.target.value;
+        markDirty(task, 'priority');
+      });
+      row.querySelector('[data-task-acceptance]')?.addEventListener('input', event => {
+        task.acceptance = event.target.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        markDirty(task, 'acceptance');
+      });
       const aiButton = row.querySelector('[data-action="ai-task"]');
       if (aiButton && task) {
         const instructionField = row.querySelector('[data-task-ai-instruction]');
@@ -1033,6 +1047,19 @@ export function createProgressStep(ctx) {
     bindGithubActions(root);
     updateDirtyUI();
 
+    root.querySelectorAll('[data-pr-checks]').forEach(details => {
+      const result = details.querySelector('[data-check-result]');
+      details.addEventListener('toggle', async () => {
+        if (!details.open) return;
+        result.textContent = '正在读取提交的检查结果…';
+        try {
+          const checks = await api('/api/v2/project/review/checks?' + new URLSearchParams({ id: ctx.id, pr: details.dataset.prChecks }));
+          result.textContent = '提交 ' + checks.sha.slice(0,8) + ' · ' +
+            (checks.items.map(item => item.name + '：' + (item.conclusion || item.status)).join('；') || 'GitHub 未报告检查') +
+            (checks.partial ? '（仅显示部分结果）' : '');
+        } catch (error) { result.textContent = error.message; }
+      });
+    });
     root.querySelectorAll('[data-action="view-diff"]').forEach((button) => {
       button.addEventListener('click', () => openDiff(root, ctx.id, Number(button.dataset.pr)));
     });

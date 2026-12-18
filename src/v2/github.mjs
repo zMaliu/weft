@@ -260,6 +260,24 @@ export async function getPullRequest(fullName, number) {
   };
 }
 
+export async function getCommitChecks(fullName, sha) {
+  if (!/^[a-f0-9]{40}$/i.test(sha)) throw githubError(422, '无效的提交 SHA');
+  const base = '/repos/' + fullName + '/commits/' + sha;
+  const [checks, statuses] = await Promise.all([
+    ghFetch(base + '/check-runs?filter=latest&per_page=50'),
+    ghFetch(base + '/status?per_page=50'),
+  ]);
+  const items = (Array.isArray(checks?.check_runs) ? checks.check_runs : []).map(item => ({
+    name: String(item.name || '').slice(0,200), status: String(item.status || ''),
+    conclusion: String(item.conclusion || ''),
+  }));
+  for (const item of Array.isArray(statuses?.statuses) ? statuses.statuses : []) {
+    items.push({ name: String(item.context || '').slice(0,200), status: item.state === 'pending' ? 'in_progress' : 'completed',
+      conclusion: item.state === 'error' ? 'failure' : String(item.state || '') });
+  }
+  return { sha, items, partial: Number(checks?.total_count) > 50 || Number(statuses?.total_count) > 50 };
+}
+
 export async function getPullRequestFiles(fullName, number, { page = 1, perPage = 30 } = {}) {
   const files = await ghFetch('/repos/' + fullName + '/pulls/' + number + '/files?per_page=' + perPage + '&page=' + page);
   if (!Array.isArray(files)) throw githubError(502, 'GitHub 未返回 PR 文件');

@@ -319,10 +319,13 @@ test('OAuth 开启时 /p/ 可达，且新旧预览路由都拒绝写请求', asy
     const rawFetch = globalThis.__weftTestRawFetch;
     const preview = await rawFetch(base + path);
     assert.equal(preview.status, 404, '没有运行中的预览，应进入预览路由而不是 OAuth 登录拦截');
-    const write = await rawFetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-    assert.equal(write.status, 405);
-    const oldWrite = await rawFetch(base + '/api/v2/project/workspace/preview/p_preview/' + token + '/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-    assert.equal(oldWrite.status, 405);
+    const oldPath = '/api/v2/project/workspace/preview/p_preview/' + token + '/';
+    for (const route of [path, oldPath]) {
+      for (const method of ['POST','PUT','PATCH','DELETE']) {
+        const response = await rawFetch(base + route, { method, headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        assert.equal(response.status,405);
+      }
+    }
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
@@ -353,4 +356,18 @@ test('重新编辑已确认需求：下游重新待确认，保留任务与设�
   assert.equal((await write('project/reopen-stage', { stage: 'clarify' })).status, 409);
   assert.equal((await write('project/reopen-stage', { stage: 'progress' })).status, 400);
   assert.equal((await get('/api/v2/project/workspace/preview?id=' + project)).status, 409);
+});
+
+test('任务优先级与验收标准支持手动编辑，刷新后保留', async () => {
+  const created = await post('/api/v2/projects', { idea: '为开发团队提供发布验收工具' });
+  const project = created.body.project.id;
+  await post('/api/v2/framework/save', { project, framework: { modules: [{ id:'M1', name:'导出' }],
+    tasks: [{ id:'T1', module:'M1', title:'导出 CSV' }] } });
+  const path = '/api/v2/project/tasks';
+  const result = await post(path, {project, tasks:[{id:'T1',priority:'P0',acceptance:['下载的 CSV 包含最近一周记录']}]});
+  assert.equal(result.status, 200);
+  const projectRead = await get('/api/v2/project?id=' + project);
+  assert.equal(projectRead.body.framework.tasks[0].priority,'P0');
+  assert.deepEqual(projectRead.body.framework.tasks[0].acceptance,['下载的 CSV 包含最近一周记录']);
+  assert.equal((await post(path,{project,tasks:[{id:'T1',priority:'P9'}]})).status,400);
 });

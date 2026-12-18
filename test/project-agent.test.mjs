@@ -170,3 +170,40 @@ test('关注阶段传给模型，任务安排保留执行状态且不重开已�
   assert.equal(saved.architecture.status, 'confirmed');
   assert.equal(saved.project.step, 'progress');
 });
+
+test('智能体可先读取产物并安排计划，再返回待批准的变更，运行记录保留', async () => {
+  const id = await project();
+  let step = 0;
+  const output = [ {tool:'get_artifact',name:'tasks'}, {tool:'update_plan',steps:['明确范围','修改需求']},
+    {reply:'请审阅',edits:{summary:{goal:'可追踪的开发计划'}}} ];
+  const { id: entry, runId } = await turn(await readProject(id), {
+    message:'计划并修改目标', mode:'review', actor:'owner', authorize:owner,
+    generate:async ({messages}) => {
+      if (step===1) assert.deepEqual(JSON.parse(messages.at(-1).content), {toolResult:'[]'});
+      return { content:JSON.stringify(output[step++]), usage:{totalTokens:100} };
+    },
+  });
+  const before = await readProject(id);
+  assert.equal(before.agentRuns.at(-1).id, runId);
+  assert.equal(before.agentRuns.at(-1).usage, 300);
+  assert.equal(before.agentRuns.at(-1).status, 'waiting_approval');
+  assert.deepEqual(before.agentRuns.at(-1).steps.map(item => item.tool), ['get_artifact','update_plan']);
+  assert.equal(before.clarify.summary, null);
+  await decide(id,entry,true,owner);
+  const after = await readProject(id);
+  assert.equal(after.agentRuns.at(-1).status, 'completed');
+  assert.equal(after.clarify.summary.goal, '可追踪的开发计划');
+  assert.ok(after.delivery.versions.requirements.rev > before.delivery.versions.requirements.rev);
+});
+
+test('工具环耗尽不写入产物，并保留失败状态', async () => {
+  const id = await project();
+  await assert.rejects(turn(await readProject(id), {
+    message:'看任务', mode:'review', actor:'owner', authorize:owner,
+    generate:async () => ({content:'{"tool":"get_artifact","name":"tasks"}'}),
+  }), {status:422});
+  const saved = await readProject(id);
+  assert.equal(saved.agentRuns.at(-1).steps.length,5);
+  assert.equal(saved.agentRuns.at(-1).status,'failed');
+  assert.equal(saved.dialogue,undefined);
+});

@@ -80,6 +80,8 @@ export function overviewHTML(data, agentState = {}) {
       <p class="desk-request">${esc(item.message)}</p><strong>Weft</strong>
       <p>${esc(item.reply)}</p>
       ${item.changed?.length?'<b>已写入 · '+esc(item.changed.join('、'))+'</b>':esc(item.decision||'')}
+      ${item.plan?.length ? '<ol>' + item.plan.map(step => '<li>' + esc(step) + '</li>').join('') + '</ol>' : ''}
+      ${item.question ? '<b>等待回答</b><p>' + esc(item.question) + '</p>' : ''}
       ${item.pending?`<details open><summary>待审阅的变更</summary><pre>${esc(JSON.stringify(item.pending.edits,null,2))}</pre></details>
         ${owner?`<button class="btn" data-decision="approve" data-id="${esc(item.id)}">批准写入</button>
         <button class="btn btn--text" data-decision="reject" data-id="${esc(item.id)}">放弃</button>`:''}`:''}
@@ -105,6 +107,10 @@ export function overviewHTML(data, agentState = {}) {
     teamNudge +
     '<header class="lifecycle-heading"><span class="eyebrow">产物与进度</span><h2>软件生命周期</h2><p>打开阶段可查看产物，并按项目权限手动编辑。Web 运行可用于查看实际页面。</p></header>' +
     '<section class="overview-stages" aria-label="项目阶段进度">' + stageTiles + '</section>' +
+    (data.delivery ? '<details class="lifecycle-metrics"><summary>版本与变更记录 · ' +
+      (data.delivery.baseline ? '已建立基线' : '待确认基线') + '</summary><ul>' +
+      (data.delivery.audit || []).slice(-8).reverse().map(entry => '<li>版本 ' + Number(entry.rev) + ' · ' +
+        esc(entry.actor) + ' · ' + esc(entry.artifacts.join('、')) + '</li>').join('') + '</ul></details>' : '') +
     '<details class="lifecycle-metrics"><summary>项目概况与分工</summary><section class="overview-grid">' +
       '<article class="overview-card overview-requirements"><header><div><span class="eyebrow">已确认的方向</span><h3>需求摘要</h3></div><span class="overview-status">' + (data.clarify?.status === 'confirmed' ? '已确认' : '待完善') + '</span></header>' +
         '<div class="requirement-facts"><div><small>目标用户</small><p>' + esc(summary.users || '待补充') + '</p></div><div><small>核心目标</small><p>' + esc(summary.goal || project.idea || '待讨论') + '</p></div></div>' +

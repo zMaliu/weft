@@ -6,7 +6,7 @@ import './env.mjs';
 
 import { createServer } from 'node:http';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { deliveryContext } from '../src/v2/delivery.mjs';
 import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 
@@ -105,6 +105,7 @@ import {
   createPullRequest as createGithubPullRequest,
   getBranchSha as getGithubBranchSha,
   getPullRequest as getGithubPullRequest,
+  getCommitChecks,
   getPullRequestFiles as getGithubPullRequestFiles,
   mergePullRequest as mergeGithubPullRequest,
   getReadme as getGithubReadme,
@@ -125,7 +126,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '1.8.0';
+const VERSION = '1.9.0';
 const fsRoot = () => process.env.LOOM_FS_ROOT || homedir();
 
 function isInsideRoot(target, root) {
@@ -200,7 +201,7 @@ const JOB_TTL = 60 * 60 * 1000;
 // AI 生成可能超过 Cloudflare 的 100 秒响应上限，所以走「后台任务 + 轮询」：
 // POST 立即返回 job id，生成在服务端继续跑，客户端短请求轮询结果。
 const jobs = new Map();
-const requestContext = new AsyncLocalStorage();
+const requestContext = deliveryContext;
 const seenWebhookDeliveries = new Set();
 
 function startJob(kind, task) {
@@ -348,19 +349,19 @@ async function requireProject(req, id, permission = 'view') {
   return { doc, access };
 }
 
-function isWorkspacePreviewProxyPath(path) {
-  return /^\/api\/v2\/project\/workspace\/preview\/[a-z0-9][a-z0-9_-]{0,63}\/[a-z0-9_-]{40,50}(?:\/|$)/i.test(path) ||
-    /^\/p\/[a-z0-9][a-z0-9_-]{0,63}\/[a-z0-9_-]{40,50}(?:\/|$)/i.test(path);
-}
-
 function previewRoute(path) {
-  return path.match(/^\/p\/([a-z0-9][a-z0-9_-]{0,63})\/([a-z0-9_-]{40,50})(\/.*)?$/i);
+  return path.match(/^(?:\/p|\/api\/v2\/project\/workspace\/preview)\/([a-z0-9][a-z0-9_-]{0,63})\/([a-z0-9_-]{40,50})(\/.*)?$/i);
 }
 
 function safeLogPath(path) {
   return String(path || '')
     .replace(/(\/p\/[a-z0-9][a-z0-9_-]{0,63}\/)[a-z0-9_-]{40,50}/ig, '$1[redacted]')
     .replace(/(\/api\/v2\/project\/workspace\/preview\/[a-z0-9][a-z0-9_-]{0,63}\/)[a-z0-9_-]{40,50}/ig, '$1[redacted]');
+}
+
+function appendReviewAudit(doc, req, review, action) {
+  doc.reviewAudit = [...(doc.reviewAudit || []), { at: new Date().toISOString(), actor: req.actor?.login || '本地用户',
+    review: review.id, pr: review.pr, commit: review.commit, action }].slice(-100);
 }
 
 function projectPayloadFor(doc, access) {
@@ -625,8 +626,7 @@ function normalizePlannedTasks(fresh, rawTasks) {
 async function handleApi(req, res, url) {
   const path = url.pathname;
   const method = req.method;
-  const previewProxyPath = isWorkspacePreviewProxyPath(path);
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && path !== '/api/github/webhook' && !previewProxyPath) {
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && path !== '/api/github/webhook') {
     const origin = String(req.headers.origin || '');
     if (!origin) {
       if (req.headers['x-weft-csrf'] !== '1') throw httpError(403, '缺少请求来源校验，请从 Weft 页面重试');
@@ -672,7 +672,7 @@ async function handleApi(req, res, url) {
     return res.end();
   }
 
-  if (githubOAuthRequired() && path !== '/api/github/webhook' && !previewProxyPath) {
+  if (githubOAuthRequired() && path !== '/api/github/webhook') {
     if (!githubOAuthConfigured()) throw httpError(503, 'GitHub OAuth 尚未配置');
     req.actor = githubSession(req);
     if (!req.actor) throw httpError(401, '请先使用 GitHub 账号登录 Weft');
@@ -1272,7 +1272,7 @@ async function handleApi(req, res, url) {
       const editableModules = new Set(permission.editModules || []);
       const editableTasks = new Set(permission.editTasks || []);
       if (edits.modules && edits.modules.some(item => !editableModules.has(item.id) || !current.framework.modules.some(module => module.id === item.id))) return false;
-      if (edits.tasks && edits.tasks.some(item => !editableTasks.has(item.module) || !current.framework.modules.some(module => module.id === item.module) ||
+      if (edits.tasks && edits.tasks.some(item => Object.hasOwn(item, 'assignee') || !editableTasks.has(item.module) || !current.framework.modules.some(module => module.id === item.module) ||
         current.framework.tasks.some(task => task.id === item.id && !editableTasks.has(task.module)))) return false;
       return Object.keys(edits).length > 0;
     };
@@ -1332,12 +1332,6 @@ async function handleApi(req, res, url) {
     const id = url.searchParams.get('id');
     const { doc } = await requireProject(req, id, 'owner');
     return sendJson(res, 200, { ok: true, preview: await stopWorkspacePreview(doc.project.id) });
-  }
-
-  const previewRoute = path.match(/^\/api\/v2\/project\/workspace\/preview\/([a-z0-9][a-z0-9_-]{0,63})\/([a-z0-9_-]{40,50})(\/.*)?$/i);
-  if (previewRoute && ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'].includes(method)) {
-    const suffix = previewRoute[3] || '/';
-    return proxyWorkspacePreview(previewRoute[1], previewRoute[2], req, res, suffix + url.search);
   }
 
   if (path === '/api/v2/project/workspace' && method === 'POST') {
@@ -1522,11 +1516,19 @@ async function handleApi(req, res, url) {
         result = await ai.implementTask({
           project: fresh.project, summary: fresh.clarify.summary, task: current,
           module: fresh.framework.modules.find((item) => item.id === current.module) || {},
-          interfaces: fresh.architecture, architecture: fresh.architecture,
+          interfaces: fresh.framework.interfaces.filter(item => item.module === current.module), architecture: fresh.architecture,
           targetBranch: baseBranch, instruction, files: context.files, existingPaths: paths,
         });
       } finally {
         await context.cleanup();
+      }
+      const authorized = await requireV2Doc(doc.project.id);
+      const liveTask = authorized.framework.tasks.find(item => item.id === current.id);
+      const permission = projectAccess(authorized, req);
+      if (!liveTask || authorized.project.archived || authorized.github?.fullName !== fresh.github.fullName ||
+        (permission.role !== 'owner' && !permission.editTasks.includes(liveTask.module)) ||
+        JSON.stringify(liveTask) !== JSON.stringify(current) || authorized.delivery?.rev !== fresh.delivery?.rev) {
+        throw httpError(409, '任务、项目产物或编辑权限已变化，请重新发起 AI 编码');
       }
       const branch = 'weft/task-' + String(current.id).replace(/[^a-z0-9_-]/gi, '-').slice(0, 32) + '-' + Date.now().toString(36);
       const baseSha = await getGithubBranchSha(fresh.github.fullName, baseBranch);
@@ -1660,6 +1662,15 @@ async function handleApi(req, res, url) {
         if (Object.hasOwn(patch, 'status')) {
           if (!['todo', 'doing', 'blocked', 'done'].includes(patch.status)) throw httpError(400, '无效的任务状态');
           task.status = patch.status;
+        }
+        if (Object.hasOwn(patch, 'priority')) {
+          if (!['P0','P1','P2'].includes(patch.priority)) throw httpError(400, '无效的任务优先级');
+          task.priority = patch.priority;
+        }
+        if (Object.hasOwn(patch, 'acceptance')) {
+          if (!Array.isArray(patch.acceptance) || patch.acceptance.length > 12 ||
+            patch.acceptance.some(item => typeof item !== 'string' || !item.trim() || item.length > 300)) throw httpError(400, '验收标准最多 12 条，每条不超过 300 字');
+          task.acceptance = patch.acceptance.map(item => item.trim());
         }
         for (const field of ['title', 'blocker', 'note', 'branch', 'assignee']) {
           if (!Object.hasOwn(patch, field)) continue;
@@ -1804,6 +1815,15 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true, ...v2Payload(await requireV2Doc(doc.project.id)) });
   }
 
+  if (path === '/api/v2/project/review/checks' && method === 'GET') {
+    const { doc } = await requireProject(req, url.searchParams.get('id'));
+    const number = Number(url.searchParams.get('pr'));
+    if (!Number.isSafeInteger(number) || number < 1) throw httpError(400, '无效的 PR 编号');
+    if (!doc.github) throw httpError(409, '项目尚未关联仓库');
+    const pr = await getGithubPullRequest(doc.github.fullName, number);
+    return sendJson(res, 200, await getCommitChecks(doc.github.fullName, pr.headSha));
+  }
+
   if (path === '/api/v2/project/review/diff' && method === 'GET') {
     const { doc, access } = req.projectContext || await requireProject(req, url.searchParams.get('id'));
     if (!access.canReview) throw httpError(403, '只有项目负责人可以查看站内代码差异');
@@ -1932,6 +1952,7 @@ async function handleApi(req, res, url) {
       const by = req.actor?.login || current.team.owner || '负责人';
       review.human = { approved: Boolean(body.approved), by, at: new Date().toISOString(), note };
       review.status = body.approved ? 'approved' : 'ai_review';
+      appendReviewAudit(current, req, review, body.approved ? 'approved' : 'rejected');
     });
     return sendJson(res, 200, { ok: true, review: next.reviews.find((item) => item.id === body.review), ...v2Payload(next) });
   }
@@ -1950,6 +1971,13 @@ async function handleApi(req, res, url) {
       throw httpError(409, 'PR 提交或目标分支已变化，请重新审核');
     }
     if (pr.base !== doc.github.defaultBranch || (pr.state !== 'open' && !pr.merged)) throw httpError(409, '只支持合并目标为默认分支的打开 PR');
+    if (!pr.merged) {
+      const checks = await getCommitChecks(doc.github.fullName, pr.headSha);
+      if (checks.partial || checks.items.some(item => item.status !== 'completed' ||
+        !['success','neutral','skipped'].includes(item.conclusion))) {
+        throw httpError(409, '当前提交的 GitHub 检查仍在运行、未通过或结果不完整');
+      }
+    }
     const current = await requireV2Doc(doc.project.id);
     const latest = current.reviews.find((item) => item.pr === review.pr);
     if (projectAccess(current, req).role !== 'owner' || current.github?.fullName !== doc.github.fullName || latest?.id !== review.id || !latest.human?.approved) {
@@ -1963,6 +1991,7 @@ async function handleApi(req, res, url) {
       merged.status = 'merged';
       merged.mergedAt = new Date().toISOString();
       merged.mergeCommit = result.sha;
+      if (!current.reviewAudit?.some(item => item.review === merged.id && item.action === 'merged')) appendReviewAudit(current, req, merged, 'merged');
       if (current.github) current.github.pulls = current.github.pulls.filter((item) => item.number !== review.pr);
     });
     return sendJson(res, 200, { ok: true, merged: result, ...v2Payload(next) });

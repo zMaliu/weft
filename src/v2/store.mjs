@@ -6,11 +6,13 @@ import { readFile, writeFile, readdir, mkdir, rename, unlink } from 'node:fs/pro
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
+import { recordDelivery } from './delivery.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..', '..');
 export const V2_DIR = process.env.LOOM_V2_DATA_DIR || join(APP, 'data/v2/projects');
 export const IDEA_DIR = process.env.LOOM_V2_IDEA_DIR || join(APP, 'data/v2/ideas');
+const bootTime = Date.now() - process.uptime() * 1000;
 const STEPS = ['clarify', 'framework', 'architecture', 'progress'];
 
 const SAFE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -244,6 +246,8 @@ function normalizeFramework(raw) {
     estimate: [1, 2, 3, 5, 8].includes(Number(t.estimate)) ? Number(t.estimate) : 3,
     status: taskStates.includes(str(t.status)) ? str(t.status) : 'todo',
     blocker: str(t.blocker),
+    priority: ['P0','P1','P2'].includes(t.priority) ? t.priority : 'P1',
+    acceptance: arr(t.acceptance).map(str).filter(Boolean).slice(0,12).map(line => line.slice(0,300)),
     note: str(t.note),
     issue: Number(t.issue) || 0,
     assignee: str(t.assignee),
@@ -374,6 +378,10 @@ function projectStats(doc) {
 export function projectPayload(doc) {
   return {
     dialogue: clone(doc.dialogue || []),
+    agentRuns: clone((doc.agentRuns || []).map(run => run.status === 'running' && Date.parse(run.startedAt) < bootTime
+      ? { ...run, status: 'interrupted' } : run)),
+    reviewAudit: clone(doc.reviewAudit || []),
+    delivery: clone(doc.delivery || null),
     project: clone(doc.project),
     clarify: clone(doc.clarify),
     framework: clone(doc.framework),
@@ -423,9 +431,10 @@ async function withProjectWrite(id, write) {
   }
 }
 
-async function writeProject(doc) {
+async function writeProject(doc, previous = null) {
   await mkdir(V2_DIR, { recursive: true });
   const next = normalizeDoc(doc);
+  recordDelivery(next, previous);
   next.project.updatedAt = nowIso();
   const path = pathFor(next.project.id);
   const tmp = path + '.tmp-' + process.pid + '-' + randomBytes(6).toString('hex');
@@ -451,9 +460,11 @@ export function saveProject(doc) {
       // 团队身份和授权只走 updateProject，旧快照保存不能覆盖它们。
       doc.team = latest.team;
       if (latest.dialogue) doc.dialogue = latest.dialogue;
+      if (latest.agentRuns) doc.agentRuns = latest.agentRuns;
+      if (latest.reviewAudit) doc.reviewAudit = latest.reviewAudit;
       retainModuleGrants({ framework: latest.framework, team: doc.team }, doc.framework.modules);
     }
-    return writeProject(doc);
+    return writeProject(doc, latest);
   });
 }
 
@@ -461,8 +472,9 @@ export function updateProject(id, update) {
   return withProjectWrite(id, async () => {
     const doc = await readProject(id);
     if (!doc) throw v2Error(404, '项目不存在：' + id);
+    const previous = clone(doc);
     if (update(doc) === false) return doc;
-    return writeProject(doc);
+    return writeProject(doc, previous);
   });
 }
 
