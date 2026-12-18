@@ -136,7 +136,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '2.0.0';
+const VERSION = '2.0.1';
 const fsRoot = () => process.env.LOOM_FS_ROOT || homedir();
 
 function isInsideRoot(target, root) {
@@ -2804,10 +2804,10 @@ server.requestTimeout = 300000;
 server.headersTimeout = 60000;
 
 process.on('uncaughtException', (error) => {
-  console.error('[weft] uncaughtException', error && (error.stack || error.message || error));
+  console.error('[weft] uncaughtException', safeText(error?.message || error,500));
 });
 process.on('unhandledRejection', (error) => {
-  console.error('[weft] unhandledRejection', error && (error.stack || error.message || error));
+  console.error('[weft] unhandledRejection', safeText(error?.message || error,500));
 });
 
 export function startServer() {
@@ -2816,6 +2816,7 @@ export function startServer() {
   const interval = Number(process.env.LOOM_GITHUB_SYNC_MS || 60 * 1000);
   startAutoSync(interval > 0 ? interval : 60 * 1000);
   server.listen(port, host, () => {
+    if(process.env.NODE_ENV==='test')return;
     console.log('织序 Weft  http://' + host + ':' + port);
     console.log('  /api/report   四关判据与进度');
     console.log('  /api/graph    规格图谱与追溯');

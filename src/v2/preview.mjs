@@ -10,6 +10,7 @@ import { githubError } from './github.mjs';
 
 const execFile = promisify(execFileCallback);
 const previews = new Map();
+const previewStarts = new Map();
 const SAFE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const IMAGE = process.env.LOOM_PREVIEW_IMAGE || 'node:22-alpine';
 const IGNORED = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.nuxt', 'vendor', '.weft-preview']);
@@ -26,6 +27,20 @@ function networkName(id) {
   containerName(id);
   return 'weft-preview-net-' + id.toLowerCase();
 }
+
+const proxyName = name => name + '-proxy';
+const loopbackRelay = `const http=require('node:http');
+const target=process.argv[1];
+http.createServer((request,response)=>{
+  const relay=http.request({hostname:target,port:3000,path:request.url,method:request.method,headers:request.headers}, upstream=>{
+    response.writeHead(upstream.statusCode,upstream.headers);
+    upstream.pipe(response);
+  });
+  relay.setTimeout(120000,()=>relay.destroy());
+  relay.on('error',()=>{if(!response.headersSent)response.writeHead(502);response.end();});
+  response.on('close',()=>relay.destroy());
+  request.pipe(relay);
+}).listen(3000,'0.0.0.0');`;
 
 async function docker(args, options = {}) {
   try {
@@ -96,7 +111,15 @@ async function snapshotWorkspace(id, sourcePath = workspaceDirectory(id)) {
   return { destination, script, framework };
 }
 
-export async function startWorkspacePreview(id, branch = '') {
+export function startWorkspacePreview(id, branch = '') {
+  const name=containerName(id);
+  if(previewStarts.has(name))throw githubError(409,'预览正在启动，请稍后刷新');
+  const starting=launchPreview(id,branch).finally(()=>previewStarts.delete(name));
+  previewStarts.set(name,starting);
+  return starting;
+}
+
+async function launchPreview(id, branch) {
   const name = containerName(id);
   const network = networkName(id);
   if (previews.has(name)) return getWorkspacePreview(id);
@@ -112,6 +135,7 @@ export async function startWorkspacePreview(id, branch = '') {
   const token = randomBytes(32).toString('base64url');
   const previewBase = '/p/' + encodeURIComponent(id.toLowerCase()) + '/' + token + '/';
   try {
+    await docker(['rm', '--force', proxyName(name)]).catch(() => {});
     await docker(['rm', '--force', name]).catch(() => {});
     await docker(['network', 'rm', network]).catch(() => {});
     await docker(['run', '--rm', '--memory', '512m', '--cpus', '1', '--pids-limit', '128',
@@ -125,14 +149,19 @@ export async function startWorkspacePreview(id, branch = '') {
       : framework === 'next' ? ' --hostname 0.0.0.0 --port 3000' : ' --host 0.0.0.0 --port 3000';
     await docker(['run', '--detach', '--rm', '--name', name,
       '--network', network,
-      '--publish', '127.0.0.1::3000',
       '--memory', '512m', '--cpus', '1', '--pids-limit', '128',
       '--security-opt', 'no-new-privileges', '--cap-drop', 'ALL', '--user', 'node',
       '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
       '--workdir', '/workspace', '--env', 'PORT=3000', '--env', 'HOST=0.0.0.0', '--env', 'HOSTNAME=0.0.0.0',
       '--mount', 'type=bind,src=' + destination + ',dst=/workspace',
       IMAGE, 'sh', '-lc', 'exec npm run ' + script + ' --' + previewArgs], { timeout: 120000 });
-    const published = await docker(['port', name, '3000/tcp']);
+    // The code container stays on an internal network. Docker Desktop cannot
+    // publish its ports directly, so only a fixed-purpose relay also uses bridge.
+    await docker(['run','--detach','--rm','--name',proxyName(name),'--network','bridge','--publish','127.0.0.1::3000',
+      '--memory','128m','--cpus','0.5','--pids-limit','48','--security-opt','no-new-privileges',
+      '--cap-drop','ALL','--user','node','--read-only',IMAGE,'node','-e',loopbackRelay,name]);
+    await docker(['network','connect',network,proxyName(name)]);
+    const published = await docker(['port', proxyName(name), '3000/tcp']);
     const port = Number((published.match(/:(\d+)\s*$/m) || [])[1]);
     if (!Number.isInteger(port)) throw githubError(503, 'Docker 未分配预览端口');
     const preview = { id, name, port, destination, script, previewBase, token, branch: branch || '', startedAt: new Date().toISOString(), expiresAt: Date.now() + TOKEN_TTL_MS };
@@ -144,15 +173,16 @@ export async function startWorkspacePreview(id, branch = '') {
       if (running !== 'true') break;
       try {
         const response = await fetch('http://127.0.0.1:' + port + previewBase, { signal: AbortSignal.timeout(1500) });
+        await response.body?.cancel();
         if (response.status < 400) return getWorkspacePreview(id);
       } catch (error) { lastError = error; }
       await new Promise((resolveWait) => setTimeout(resolveWait, 800));
     }
-    const logs = await docker(['logs', '--tail', '40', name]).catch(() => '');
     await stopWorkspacePreview(id);
-    throw githubError(503, '预览服务未能启动' + (logs ? '：' + logs.slice(-1800) : lastError ? '：' + lastError.message : ''));
+    throw githubError(503, '预览服务未能启动，请确认启动脚本监听 PORT 和 HOST' + (lastError ? '，等待页面响应超时' : ''));
   } catch (error) {
     previews.delete(name);
+    await docker(['rm', '--force', proxyName(name)]).catch(() => {});
     await docker(['rm', '--force', name]).catch(() => {});
     await docker(['network', 'rm', network]).catch(() => {});
     await rm(destination, { recursive: true, force: true }).catch(() => {});
@@ -171,6 +201,7 @@ export async function getWorkspacePreview(id) {
   const running = await docker(['inspect', '--format', '{{.State.Running}}', name]).then((value) => value === 'true').catch(() => false);
   if (!running) {
     previews.delete(name);
+    await docker(['rm', '--force', proxyName(name)]).catch(() => {});
     await docker(['network', 'rm', networkName(id)]).catch(() => {});
     await rm(preview.destination, { recursive: true, force: true }).catch(() => {});
     return { running: false, url: '' };
@@ -183,6 +214,7 @@ export async function stopWorkspacePreview(id) {
   const network = networkName(id);
   const preview = previews.get(name);
   previews.delete(name);
+  await docker(['rm', '--force', proxyName(name)]).catch(() => {});
   await docker(['rm', '--force', name]).catch(() => {});
   await docker(['network', 'rm', network]).catch(() => {});
   if (preview) await rm(preview.destination, { recursive: true, force: true }).catch(() => {});

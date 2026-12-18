@@ -305,6 +305,10 @@ function launch(thread,run,messages,services,resume){
     const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(1200000)]);
     const event=(type,data,actor=modelActor)=>append(thread,run.id,type,actor,data);
     const ctx={thread,run,services,signal};
+    const finishTransfer=async()=>{
+      run.status='completed';run.stopReason='final';
+      await event('assistant.message',{text:'想法已转入项目。可以打开项目继续设计。'});
+    };
     const prior=()=>messages.findLast(m=>m.role==='assistant'&&m.tool_calls?.length);
     const processCalls=async(start=0)=>{
       const calls=prior()?.tool_calls||[];
@@ -325,8 +329,7 @@ function launch(thread,run,messages,services,resume){
           addResult(messages,call,{ok:true,data:result});
           await event('tool.result',{callId:call.id,name,ok:true,summary:'操作完成'});
           if(name==='transfer_idea_to_project'&&thread.archived){
-            run.status='completed';run.stopReason='final';
-            await event('assistant.message',{text:'想法已转入项目。可以打开项目继续设计。'});
+            await finishTransfer();
             return false;
           }
         }catch(e){
@@ -351,9 +354,14 @@ function launch(thread,run,messages,services,resume){
         else {
           try{
             const result=await useTool(call.function.name,parseArgs(call.function.name,call.function.arguments),{...ctx,approved:true,approval:pending,note});
+            signal.throwIfAborted();
             addResult(messages,call,{ok:true,data:result});
             await event('tool.result',{callId:call.id,name:call.function.name,ok:true,summary:'审批操作完成'});
-          }catch(e){addResult(messages,call,{ok:false,error:e.status<500?safeText(e.message,500):'操作失败'});}
+            if(call.function.name==='transfer_idea_to_project'&&thread.archived){await finishTransfer();return;}
+          }catch(e){
+            signal.throwIfAborted();
+            addResult(messages,call,{ok:false,error:e.status<500?safeText(e.message,500):'操作失败'});
+          }
         }
         if(!await processCalls(run.callIndex+1))return;
       }
