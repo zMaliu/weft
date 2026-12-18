@@ -7,6 +7,7 @@ import { lstat, mkdir, readdir, readFile, realpath, rm, stat } from 'node:fs/pro
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
+import {randomBytes} from 'node:crypto';
 import { githubToken, githubError } from './github.mjs';
 
 const execFile = promisify(execFileCallback);
@@ -86,7 +87,7 @@ export async function createWorkspaceBranchSnapshot(id, branch) {
   const ref = 'refs/remotes/origin/' + name;
   await git(checkout, ['fetch', '--no-tags', 'origin', 'refs/heads/' + name + ':' + ref], token, { timeout: 120000 });
   const sha = await git(checkout, ['rev-parse', '--verify', ref + '^{commit}'], token);
-  const snapshot = join(tmpdir(), 'weft-preview-source-' + String(id).toLowerCase() + '-' + Date.now().toString(36));
+  const snapshot = join(tmpdir(), 'weft-preview-source-' + String(id).toLowerCase() + '-' + randomBytes(8).toString('hex'));
   await git(checkout, ['worktree', 'add', '--detach', snapshot, sha], token, { timeout: 30000 });
   return {
     path: snapshot, sha,

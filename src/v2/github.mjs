@@ -251,6 +251,7 @@ export async function getPullRequest(fullName, number) {
     user: String((pr.user && pr.user.login) || ''),
     base: String((pr.base && pr.base.ref) || ''),
     head: String((pr.head && pr.head.ref) || ''),
+    headRepo: String(pr.head?.repo?.full_name || ''),
     headSha: String(pr.head?.sha || ''),
     baseSha: String(pr.base?.sha || ''),
     changedFiles: Number(pr.changed_files) || 0,
@@ -258,6 +259,17 @@ export async function getPullRequest(fullName, number) {
     merged: Boolean(pr.merged),
     mergeCommit: String(pr.merge_commit_sha || ''),
   };
+}
+
+export async function findPullByBranch(fullName,branch,base){
+  const owner=fullName.split('/')[0];
+  const query=new URLSearchParams({state:'all',head:owner+':'+branch,base,per_page:'20'});
+  const rows=await ghFetch('/repos/'+fullName+'/pulls?'+query);
+  const matches=Array.isArray(rows)?rows.filter(pr=>pr.head?.ref===branch&&pr.base?.ref===base&&
+    pr.head?.repo?.full_name?.toLowerCase()===fullName.toLowerCase()):[];
+  if(matches.length>1)throw githubError(409,'此分支有多条 PR，请在工作项上手动核对并关联');
+  const [selected]=matches;
+  return selected?getPullRequest(fullName,selected.number):null;
 }
 
 export async function getCommitChecks(fullName, sha) {

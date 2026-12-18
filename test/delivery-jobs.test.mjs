@@ -1,0 +1,81 @@
+import './helpers/env.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdir,readFile,stat,utimes} from 'node:fs/promises';
+import {join,dirname} from 'node:path';
+import {createDeliveryJournal,jobRecord} from '../server/delivery-jobs.mjs';
+import {assessMergeEvidence} from '../src/v2/merge-evidence.mjs';
+import {runtimeHTML} from '../public/runtime.js';
+
+const root=join(dirname(process.env.LOOM_V2_DATA_DIR),'delivery-test');
+const id='job_'+'1'.repeat(32);
+const other='job_'+'2'.repeat(32);
+const commit='a'.repeat(40);
+
+test('交付记录跨进程可读，仅保存恢复所需字段并过期清理',async()=>{
+  await mkdir(root);
+  let now=Date.now();
+  const make=()=>createDeliveryJournal(root,{clock:()=>now});
+  const original=make();
+  const requestMarker='用户未公开的需求正文';
+  const running=await original.start({id,kind:'v2:ai-task',project:'p_demo',actorId:8,repo:'tester/demo',taskId:'T1',instruction:requestMarker});
+  await running.checkpoint('branch_prepared',{base:'main',branch:'weft/task-T1',command:requestMarker});
+  await running.checkpoint('branch_created');
+  await running.checkpoint('commit_created',{commit,output:requestMarker});
+  assert.equal((await original.read(id)).status,'running');
+  const restarted=make();
+  const row=await restarted.read(id);
+  assert.equal(row.status,'interrupted');
+  assert.equal(row.stage,'commit_created');
+  assert.equal(row.branch,'weft/task-T1');
+  assert.equal(row.commit,commit);
+  assert.equal(row.actorId,8);
+  assert.equal(jobRecord(row).actorId,undefined);
+  const file=join(root,id+'.json');
+  assert.ok(!(await readFile(file,'utf8')).includes(requestMarker));
+  assert.equal((await stat(file)).mode&0o777,0o600);
+  assert.equal(await restarted.read([id]),null);
+  await running.checkpoint('pull_created',{pr:14});
+  await running.checkpoint('saved');
+  await running.finish('done');
+  assert.equal((await restarted.read(id)).status,'done');
+  assert.equal((await restarted.list('p_demo'))[0].pr,14);
+  assert.deepEqual(await restarted.list('p_other'),[]);
+  const at=new Date(now);
+  await utimes(file,at,at);
+  now+=15*86400000;
+  assert.equal(await restarted.read(id),null);
+  const next=await restarted.start({id:other,kind:'v2:review',project:'p_demo',actorId:8});
+  await next.finish('error');
+  await assert.rejects(stat(file),{code:'ENOENT'});
+  assert.equal((await restarted.list('p_demo'))[0].status,'error');
+});
+
+test('只有匹配提交上的成功检查可作为通过证据，失败和待运行检查会阻止合并',()=>{
+  const pass={verdict:'pass'};
+  const github=(...items)=>({items,partial:false});
+  const success={status:'completed',conclusion:'success'};
+  assert.equal(assessMergeEvidence(github(),[],pass).needsNote,true);
+  assert.equal(assessMergeEvidence(github({status:'completed',conclusion:'skipped'}),[],pass).needsNote,true);
+  assert.equal(assessMergeEvidence(github(success),[],pass).needsNote,false);
+  assert.equal(assessMergeEvidence(github(),[{kind:'check',status:'passed'}],pass).needsNote,false);
+  assert.equal(assessMergeEvidence(github(),[{kind:'install',status:'passed'}],pass).needsNote,true);
+  assert.match(assessMergeEvidence(github(success),[{kind:'check',status:'failed'}],pass).blocked,/隔离检查/);
+  assert.match(assessMergeEvidence(github(success,{status:'in_progress'}),[],pass).blocked,/GitHub/);
+  assert.match(assessMergeEvidence({items:[success],partial:true},[],pass).blocked,/结果不完整/);
+  assert.equal(assessMergeEvidence(github(success),[],{...pass,stats:{partial:true}}).needsNote,true);
+});
+
+test('Web 预览用快照提交核对版本，支持现存 GitHub 短提交号',()=>{
+  const state={preview:{running:true,branch:'feature',url:'/p/p_demo/'+'x'.repeat(43)+'/',commit}};
+  const data={access:{role:'owner'},workspace:{enabled:true},github:{branches:[{name:'feature',sha:commit.slice(0,7)}]}};
+  const current=runtimeHTML(data,state);
+  assert.match(current,/aaaaaaaaaaaa/);
+  assert.match(current,/运行最新代码/);
+  assert.doesNotMatch(current,/GitHub 有较新的提交/);
+  data.github.branches[0].sha='bbbbbbb';
+  assert.match(runtimeHTML(data,state),/GitHub 有较新的提交/);
+  data.workspace={enabled:true,branch:'feature',remoteSha:commit,syncedAt:'2026-12-18T10:00:00Z'};
+  data.github.syncedAt='2026-12-18T09:00:00Z';
+  assert.doesNotMatch(runtimeHTML(data,state),/GitHub 有较新的提交/);
+});

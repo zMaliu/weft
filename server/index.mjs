@@ -8,12 +8,14 @@ import { createServer } from 'node:http';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {artifact,patchArtifact,restore} from './artifacts.mjs';
 import * as agent from './agent/engine.mjs';
+import {createDeliveryJournal,jobRecord} from './delivery-jobs.mjs';
 import {append as appendAgent,safeText} from './agent/storage.mjs';
 import {getSnapshot,backup} from '../src/v2/history.mjs';
 import {updateBoard} from '../src/v2/planning.mjs';
 import {collaborationOverview,readMentionsThrough} from '../src/v2/collaboration.mjs';
 import {setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
 import {checkBranch,runSnapshot} from '../src/v2/checks.mjs';
+import {assessMergeEvidence} from '../src/v2/merge-evidence.mjs';
 import {isSensitivePreviewPath} from '../src/v2/preview.mjs';
 import { deliveryContext } from '../src/v2/delivery.mjs';
 import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
@@ -24,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { buildReport } from '../src/report.mjs';
 import { makeProject } from '../src/spec/model.mjs';
+import {findPullByBranch} from '../src/v2/github.mjs';
 import { attributeCommits } from '../src/git/attribution.mjs';
 import { traceEntity } from '../src/trace.mjs';
 import { REVIEW_DIFF_LIMIT } from '../src/ai/v2-prompts.mjs';
@@ -141,7 +144,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 const fsRoot = () => process.env.LOOM_FS_ROOT || homedir();
 
 function isInsideRoot(target, root) {
@@ -217,32 +220,45 @@ const JOB_TTL = 60 * 60 * 1000;
 // POST 立即返回 job id，生成在服务端继续跑，客户端短请求轮询结果。
 const jobs = new Map();
 const exclusiveJobs=new Set();
+const deliveryJournal=createDeliveryJournal(join(AGENT_DIR,'jobs'));
 
-function startExclusiveJob(kind,key,task){
+function startExclusiveJob(kind,key,task,delivery){
   if(exclusiveJobs.has(key))throw httpError(409,'已有操作正在处理，请等待完成');
   exclusiveJobs.add(key);
-  return startJob(kind,async()=>{try{return await task();}finally{exclusiveJobs.delete(key);}});
+  return startJob(kind,task,delivery,()=>exclusiveJobs.delete(key));
 }
 const requestContext = deliveryContext;
 const seenWebhookDeliveries = new Set();
 
-function startJob(kind, task) {
+function startJob(kind,task,delivery,onSettled) {
   const id = 'job_' + randomBytes(16).toString('hex');
   const actorId = requestContext.getStore()?.actor?.id;
-  const job = { id, kind, actorId, status: 'running', startedAt: Date.now(), finishedAt: null, result: null, error: null };
+  const job = { id, kind, actorId, project:delivery?.project,status: 'running', startedAt: Date.now(), finishedAt: null, result: null, error: null };
   jobs.set(id, job);
   for(const [key,value] of jobs)if(value.finishedAt&&Date.now()-value.finishedAt>JOB_TTL)jobs.delete(key);
-  Promise.resolve().then(task)
-    .then((result) => {
-      job.status = 'done';
-      job.result = result;
+  Promise.resolve().then(async()=>{
+    let journal;
+    try{
+      if(delivery){
+        journal=await deliveryJournal.start({...delivery,id,kind,actorId});
+        job.stage='queued';
+      }
+      const result=await task(journal&&{async checkpoint(stage,fields){
+        await journal.checkpoint(stage,fields);
+        job.stage=stage;
+      }});
+      if(journal)await journal.finish('done');
+      job.result=result;
+      job.status='done';
+    }catch(err){
+      if(journal)await journal.finish('error').catch(()=>{});
+      job.status='error';
+      job.error={message:safeText(err?.message||err,600)};
+    }finally{
       job.finishedAt = Date.now();
-    })
-    .catch((err) => {
-      job.status = 'error';
-      job.error = { message:safeText((err && err.message)||err,600) };
-      job.finishedAt = Date.now();
-    });
+      onSettled?.();
+    }
+  });
   return job;
 }
 
@@ -262,6 +278,7 @@ function readJob(id) {
     elapsedMs: (job.finishedAt || Date.now()) - job.startedAt,
     result: job.result,
     error: job.error,
+    ...(job.stage?{stage:job.stage}:{}),
   };
 }
 
@@ -655,6 +672,16 @@ function filterChecks(doc,filters){
   const limit=Math.max(1,Math.min(20,Number(filters.limit)||10));
   return (doc.checks||[]).filter(c=>['branch','taskId','commit'].every(k=>!filters[k]||filters[k]===c[k])).slice(0,limit);
 }
+function mergeEvidence(doc,checks,review){
+  return assessMergeEvidence(checks,(doc.checks||[]).filter(c=>c.commit===checks.sha),review);
+}
+function assertMergeEvidence(evidence,note){
+  if(evidence.blocked)throw httpError(409,evidence.blocked);
+  if(evidence.needsNote&&!note)throw httpError(400,evidence.reasons.join('。')+'。请记录继续合并的理由。');
+}
+function matchesReview(pr,review){
+  return Boolean(review.commit&&review.baseCommit&&pr.headSha===review.commit&&pr.baseSha===review.baseCommit&&pr.base===review.base);
+}
 async function recordCheck(doc,body,req,signal){
   if(!doc.github||!doc.workspace.enabled||doc.project.archived)throw httpError(409,'请先关联仓库并启用工作区');
   const branch=body.branch||doc.workspace.branch||doc.github.defaultBranch;
@@ -745,9 +772,10 @@ async function handleAgent(req,res,url,importRepo){
       const review=doc.reviews.find(r=>r.pr===args.pr);
       if(!review||(args.reviewId&&review.id!==args.reviewId)||!currentReviewBaseline(doc,review))return null;
       const pr=await getGithubPullRequest(doc.github.fullName,args.pr);
-      if(pr.state!=='open'||pr.base!==doc.github.defaultBranch||review.commit!==pr.headSha||review.baseCommit!==pr.baseSha)return null;
+      if(pr.state!=='open'||pr.base!==doc.github.defaultBranch||!matchesReview(pr,review))return null;
       const checks=await getCommitChecks(doc.github.fullName,pr.headSha);
-      return {head:pr.headSha,base:pr.baseSha,review:review.id,needsNote:review.verdict!=='pass'||!!review.stats?.partial||!checks.items.length};
+      const evidence=mergeEvidence(doc,checks,review);
+      return {head:pr.headSha,base:pr.baseSha,review:review.id,needsNote:evidence.needsNote,reasons:evidence.reasons,blocked:evidence.blocked};
     },
     async execute(name,args,{thread,doc,access,signal,note,guard}){
       signal.throwIfAborted();
@@ -791,7 +819,7 @@ async function handleAgent(req,res,url,importRepo){
         if(!doc.delivery?.baseline)throw httpError(409,'请先确认当前版本的开发基线');
         return invoke(p+'/scaffold','POST',{...body,confirmForce:args.force===true});
       }
-      if(name==='run_checks'||name==='install_dependencies')return recordCheck(doc,{...args,installOnly:name==='install_dependencies'},req,signal);
+      if(name==='run_checks'||name==='install_dependencies')return invoke(p+'/checks','POST',{...body,installOnly:name==='install_dependencies'});
       if(name==='close_pr')return closeForProject(doc,args,{...req,agentSignal:signal});
       if(name==='merge_pr'){
         const live=await services.guard(doc,args);
@@ -1110,8 +1138,54 @@ async function handleApi(req, res, url) {
     const body=method==='POST'?await readBody(req):{};
     const {doc}=await requireProject(req,body.project||url.searchParams.get('project'),method==='POST'?'owner':'view');
     if(method==='GET')return sendJson(res,200,{checks:filterChecks(doc,Object.fromEntries(url.searchParams))});
-    const job=startJob('v2:check',()=>recordCheck(doc,body,req));
+    const job=startJob('v2:check',async journal=>{
+      const {doc:current}=await requireProject(req,doc.project.id,'owner');
+      if(current.github?.fullName!==doc.github?.fullName)throw httpError(409,'项目仓库已变化');
+      await journal.checkpoint('checking',{branch:body.branch||current.workspace.branch||current.github?.defaultBranch});
+      const result=await recordCheck(current,body,req,req.agentSignal);
+      await journal.checkpoint('saved',{branch:result.check.branch,commit:result.check.commit});
+      return result;
+    },{project:doc.project.id,repo:doc.github?.fullName,taskId:body.taskId});
     return sendJson(res,202,{ok:true,job:readJob(job.id)});
+  }
+  if(path==='/api/v2/project/delivery-jobs'&&method==='GET'){
+    const {doc,access}=req.projectContext||await requireProject(req,url.searchParams.get('project'));
+    const taskId=url.searchParams.get('task');
+    const rows=await deliveryJournal.list(doc.project.id);
+    return sendJson(res,200,{jobs:rows.filter(row=>(!taskId||row.taskId===taskId)&&
+      (access.role==='owner'||row.actorId===req.actor?.id)).slice(0,20).map(jobRecord)});
+  }
+  if(path==='/api/v2/project/delivery-jobs/reconcile'&&method==='POST'){
+    const body=await readBody(req);
+    const {doc}=await requireProject(req,body.project,'owner');
+    if(doc.project.archived)throw httpError(409,'归档项目只读');
+    const row=await deliveryJournal.read(body.job);
+    if(!row||row.project!==doc.project.id||row.repo!==doc.github?.fullName||!row.branch||!row.base||!['v2:ai-task','v2:scaffold'].includes(row.kind))throw httpError(404,'找不到可核对的交付作业');
+    if(row.status==='running'||row.stage==='saved')throw httpError(409,'作业正在运行或已经保存，无需找回');
+    const targetRepo=doc.github.fullName;
+    const pr=row.pr?await getGithubPullRequest(targetRepo,row.pr):await findPullByBranch(targetRepo,row.branch,row.base);
+    if(!pr)throw httpError(409,'GitHub 未找到此分支的 PR。请打开对应分支核对是否已有提交。');
+    if(pr.head!==row.branch||pr.base!==row.base||pr.headRepo.toLowerCase()!==targetRepo.toLowerCase()||
+      !/^[a-f0-9]{40}$/i.test(pr.headSha))throw httpError(409,'PR 与已记录的仓库或分支不一致');
+    const next=await updateV2Project(doc.project.id,current=>{
+      if(current.project.archived||current.github?.fullName!==targetRepo||projectAccess(current,req).role!=='owner')throw httpError(409,'项目、仓库或权限已变化');
+      if(row.kind==='v2:scaffold'){
+        if(current.scaffold&&current.scaffold.pr!==pr.number)throw httpError(409,'已有另一份框架 PR，未覆盖');
+        if(current.scaffold?.pr===pr.number)return false;
+        if(!current.scaffold)current.scaffold={status:pr.merged?'merged':pr.state==='closed'?'closed':'pr_open',at:new Date().toISOString(),
+          branch:pr.head,pr:pr.number,prUrl:pr.url,commit:pr.headSha.slice(0,7)};
+      }else{
+        const task=current.framework.tasks.find(task=>task.id===row.taskId);
+        if(!task)throw httpError(404,'关联工作项不存在');
+        if(task.pull&&(task.pull.repo!==targetRepo||task.pull.number!==pr.number))throw httpError(409,'已有另一条关联 PR，未覆盖');
+        if(task.pull?.number===pr.number)return false;
+        if(task.aiRun?.pr&&task.aiRun.pr!==pr.number)throw httpError(409,'已有另一条 AI 交付记录，未覆盖');
+        setTaskPull(task,targetRepo,pr,row.baseline?{revs:row.baseline}:undefined);
+      }
+      if(pr.state==='open'&&!current.github.pulls.some(item=>item.number===pr.number))current.github.pulls.unshift(pr);
+      appendReviewAudit(current,req,{id:'',pr:pr.number,commit:pr.headSha},'reconciled');
+    });
+    return sendJson(res,200,{pr:pr.number,project:projectPayloadFor(next,projectAccess(next,req))});
   }
   if(path==='/api/v2/project/review/close'&&method==='POST'){
     const body=await readBody(req);
@@ -1784,8 +1858,9 @@ async function handleApi(req, res, url) {
   if (path === '/api/v2/project/workspace/preview' && method === 'POST') {
     const body = await readBody(req);
     const { doc } = await requireProject(req, body.project, 'owner');
-    if (!doc.workspace?.enabled) throw httpError(409, '请先启用项目工作区');
-    return sendJson(res, 200, { ok: true, preview: await startWorkspacePreview(doc.project.id, body.branch || '') });
+    if (doc.project.archived||!doc.workspace?.enabled) throw httpError(409, '请在未归档项目中启用工作区');
+    const branch=body.branch||doc.workspace.branch||doc.github?.defaultBranch||'';
+    return sendJson(res, 200, { ok: true, preview: await startWorkspacePreview(doc.project.id, branch) });
   }
 
   if (path === '/api/v2/project/workspace/preview' && method === 'DELETE') {
@@ -1819,15 +1894,19 @@ async function handleApi(req, res, url) {
 
   if (path === '/api/v2/project/workspace/sync' && method === 'POST') {
     const body = await readBody(req);
-    const doc = await requireV2Doc(body.project);
-    if (!doc.workspace?.enabled) throw httpError(409, '请先启用项目工作区');
+    const {doc} = await requireProject(req,body.project,'owner');
+    if (doc.project.archived||!doc.workspace?.enabled) throw httpError(409, '请在未归档项目中启用工作区');
     try {
       const { path: workspacePath, ...status } = await syncWorkspace(doc, { initialize: true });
       void workspacePath;
-      const next = await updateV2Project(doc.project.id, (current) => { current.workspace = status; });
+      const next = await updateV2Project(doc.project.id, (current) => {
+        if(current.project.archived||current.github?.fullName!==doc.github?.fullName||projectAccess(current,req).role!=='owner')throw httpError(409,'项目或仓库已变化');
+        current.workspace = status;
+      });
       return sendJson(res, 200, { ok: true, workspace: next.workspace });
     } catch (error) {
       const next = await updateV2Project(doc.project.id, (current) => {
+        if(current.project.archived||current.github?.fullName!==doc.github?.fullName||projectAccess(current,req).role!=='owner')return false;
         current.workspace.status = 'error';
         current.workspace.message = String(error.message || '工作区同步失败').slice(0, 500);
       }).catch(() => doc);
@@ -1882,9 +1961,11 @@ async function handleApi(req, res, url) {
     if(body.force && body.confirmForce!==true)throw httpError(409,'请先确认覆盖已有框架的风险');
     if (doc.scaffold && !body.force) throw httpError(409, '初版框架已经生成过；如需重建请传 force=true');
     const ai = await requireV2Ai();
-    const job = startExclusiveJob('v2:scaffold',doc.project.id+':scaffold', async () => {
+    const job = startExclusiveJob('v2:scaffold',doc.project.id+':scaffold', async journal => {
       const fresh = await requireV2Doc(doc.project.id);
+      if(fresh.project.archived||fresh.github?.fullName!==doc.github.fullName||!fresh.delivery?.baseline)throw httpError(409,'项目、仓库或基线已变化');
       const base = fresh.github.defaultBranch || 'main';
+      await journal.checkpoint('preparing',{base,baseline:fresh.delivery.baseline.revs});
       const baseSha = await getGithubBranchSha(fresh.github.fullName,base);
       const tree = await getGithubRepoTree(fresh.github.fullName,baseSha);
       const allowed = new Set(['README.md', 'readme.md', 'LICENSE', 'LICENSE.md', '.gitignore']);
@@ -1906,8 +1987,10 @@ async function handleApi(req, res, url) {
       for(const f of res.scaffold.files)assertCandidatePath(f.path);
       if(await getGithubBranchSha(fresh.github.fullName,base)!==baseSha)throw httpError(409,'生成期间默认分支已更新，请重试');
       const branch = 'weft/scaffold-' + randomBytes(4).toString('hex');
+      await journal.checkpoint('branch_prepared',{branch,base});
       req.agentSignal?.throwIfAborted();
       await createGithubBranch(fresh.github.fullName, branch, baseSha);
+      await journal.checkpoint('branch_created',{branch,base});
       req.agentSignal?.throwIfAborted();
       const commit = await commitGithubFiles(
         fresh.github.fullName,
@@ -1915,6 +1998,7 @@ async function handleApi(req, res, url) {
         'chore: initial scaffold from Weft',
         branch
       );
+      await journal.checkpoint('commit_created',{commit:commit.sha});
       req.agentSignal?.throwIfAborted();
       const pr = await createGithubPullRequest(fresh.github.fullName, {
         title: 'chore: initial scaffold from Weft',
@@ -1922,6 +2006,7 @@ async function handleApi(req, res, url) {
         head: branch,
         base,
       });
+      await journal.checkpoint('pull_created',{pr:pr.number});
       const latest = await requireV2Doc(doc.project.id);
       latest.scaffold = {
         status: 'pr_open',
@@ -1942,8 +2027,9 @@ async function handleApi(req, res, url) {
         latest.scaffold.localNote = local.note;
       }
       await saveV2Project(latest);
+      await journal.checkpoint('saved');
       return { scaffold: latest.scaffold, analysis: res.scaffold.notes };
-    });
+    },{project:doc.project.id,repo:doc.github.fullName,baseline:doc.delivery.baseline.revs});
     return sendJson(res, 202, { ok: true, job: readJob(job.id) });
   }
 
@@ -1977,13 +2063,14 @@ async function handleApi(req, res, url) {
     if (!instruction) throw httpError(400, '请输入至少 1 个有效字符作为修改要求');
     if (instruction.length > 4000) throw httpError(400, '修改要求不能超过 4000 个字符');
     const ai = await requireV2Ai();
-    const job = startExclusiveJob('v2:ai-task',doc.project.id+':'+task.id, async () => {
+    const job = startExclusiveJob('v2:ai-task',doc.project.id+':'+task.id, async journal => {
       const fresh = await requireV2Doc(doc.project.id);
       const current = fresh.framework.tasks.find((item) => item.id === task.id);
-      if (!current || !fresh.github || fresh.github.fullName !== doc.github.fullName) throw httpError(409, '项目任务或仓库已变化，请刷新后重试');
+      if (!current || fresh.project.archived || !fresh.delivery?.baseline || !fresh.github || fresh.github.fullName !== doc.github.fullName) throw httpError(409, '项目任务、基线或仓库已变化，请刷新后重试');
       if (access.role !== 'owner' && !projectAccess(fresh, req).editTasks.includes(current.module)) throw httpError(403, '任务编辑授权已变更');
+      await journal.checkpoint('preparing',{base:baseBranch,baseline:fresh.delivery.baseline.revs});
       const context = await readWorkspaceBranchContext(fresh.project.id, baseBranch);
-      let implementation,check=null,attempts=0;
+      let implementation,check=null,attempts=0,testCommand;
       const checkResults=[];
       try {
         const sourcePaths = await getGithubRepoTree(fresh.github.fullName, context.sha);
@@ -2001,17 +2088,21 @@ async function handleApi(req, res, url) {
           });
           req.agentSignal?.throwIfAborted();
           implementation=result.implementation;
+          if(attempt===0)testCommand=implementation.testCommand;
+          // A repair must be measured with the same command that previously failed.
+          implementation.testCommand=testCommand;
           for(const f of implementation.files)accumulated.set(f.path,f);
           if(accumulated.size>16)throw httpError(422,'修改涉及文件过多，请拆分任务');
           implementation.files=[...accumulated.values()];
           const candidate=await applyCandidate(context.path,implementation.files);
-          if(!implementation.testCommand)break;
+          if(!testCommand)break;
+          await journal.checkpoint('checking');
           try{
-            check=await runSnapshot(context.path,{branch:baseBranch,command:implementation.testCommand,signal:req.agentSignal});
+            check=await runSnapshot(context.path,{branch:baseBranch,command:testCommand,signal:req.agentSignal});
             checkResults.push(check);
           }catch(error){
             req.agentSignal?.throwIfAborted();
-            check={status:'not_run',reason:error.status===503?'Docker 不可用':'检查准备失败'};
+            check={status:attempt>0?'failed':'not_run',reason:error.status===503?'Docker 不可用':'检查准备失败'};
             break;
           }
           if(check.status==='passed'||check.phase!=='check'||attempt!==0)break;
@@ -2032,10 +2123,13 @@ async function handleApi(req, res, url) {
       const branch = 'weft/task-' + String(current.id).replace(/[^a-z0-9_-]/gi, '-').slice(0, 32) + '-' + randomBytes(4).toString('hex');
       const baseSha = await getGithubBranchSha(fresh.github.fullName, baseBranch);
       if(baseSha!==context.sha)throw httpError(409,'开发分支已变化，请重新运行');
+      await journal.checkpoint('branch_prepared',{branch,base:baseBranch});
       req.agentSignal?.throwIfAborted();
       await createGithubBranch(fresh.github.fullName, branch, baseSha);
+      await journal.checkpoint('branch_created');
       req.agentSignal?.throwIfAborted();
       const commit = await commitGithubFiles(fresh.github.fullName, implementation.files, 'feat: ' + current.title.slice(0, 65) + ' (Weft AI)', branch);
+      await journal.checkpoint('commit_created',{commit:commit.sha});
       if(!checkResults.includes(check))checkResults.push(check||{id:'ck_'+randomBytes(4).toString('hex'),kind:'check',status:'not_run',at:new Date().toISOString(),reason:'生成结果未指定检查命令'});
       for(const item of checkResults)await saveCheck(fresh,{...item,id:item.id||'ck_'+randomBytes(4).toString('hex'),kind:'check',branch,commit:item===check||checkResults.at(-1)===item?commit.sha:undefined},current.id);
       req.agentSignal?.throwIfAborted();
@@ -2046,16 +2140,21 @@ async function handleApi(req, res, url) {
           (implementation.notes ? '\n\n注意事项\n' + implementation.notes : ''),
         head: branch, base: baseBranch,
       });
+      await journal.checkpoint('pull_created',{pr:pr.number});
       const evidence={at:new Date().toISOString(),repo:fresh.github.fullName,status:'pr_open',branch,base:baseBranch,pr:pr.number,prUrl:pr.url,
         commit:String(commit.sha||'').slice(0,12),summary:implementation.summary,notes:implementation.notes,testCommand:implementation.testCommand};
       await updateV2Project(doc.project.id,latest=>{
         const task=latest.framework.tasks.find(item=>item.id===current.id);
-        if(!task||latest.github?.fullName!==fresh.github.fullName)throw httpError(409,'PR 已创建，但对应任务或仓库已变化：'+pr.url);
+        if(!task||latest.project.archived||latest.github?.fullName!==fresh.github.fullName||
+          JSON.stringify(task)!==JSON.stringify(current))throw httpError(409,'PR 已创建，但任务或仓库已变化。请打开交付作业记录核对。');
+        const currentAccess=projectAccess(latest,req);
+        if(currentAccess.role!=='owner'&&!currentAccess.editTasks.includes(task.module))throw httpError(403,'任务授权已变化，请负责人核对交付记录');
         setTaskPull(task,fresh.github.fullName,{...pr,head:branch,base:baseBranch,headSha:commit.sha},fresh.delivery?.baseline);
         task.aiRun=evidence;
       });
+      await journal.checkpoint('saved');
       return { taskId: current.id, aiRun:evidence, testCommand: implementation.testCommand, check, attempts, files: implementation.files.map((file) => file.path) };
-    });
+    },{project:doc.project.id,repo:doc.github.fullName,taskId:task.id,baseline:doc.delivery.baseline.revs});
     return sendJson(res, 202, { ok: true, job: readJob(job.id) });
   }
 
@@ -2329,7 +2428,8 @@ async function handleApi(req, res, url) {
     if (!doc.github) throw httpError(409, '项目尚未关联仓库');
     const pr = await getGithubPullRequest(doc.github.fullName, number);
     const github=await getCommitChecks(doc.github.fullName, pr.headSha);
-    return sendJson(res, 200, {...github,local:filterChecks(doc,{commit:pr.headSha,limit:20})});
+    const review=doc.reviews.find(item=>item.pr===number&&matchesReview(pr,item));
+    return sendJson(res, 200, {...github,local:filterChecks(doc,{commit:pr.headSha,limit:20}),assessment:mergeEvidence(doc,github,review)});
   }
 
   if (path === '/api/v2/project/review/diff' && method === 'GET') {
@@ -2369,7 +2469,8 @@ async function handleApi(req, res, url) {
       if (branch === base) throw httpError(400, '请选择与默认分支不同的分支');
     }
     const ai = await requireV2Ai();
-    const job = startJob('v2:review', async () => {
+    const job = startJob('v2:review', async journal => {
+      await journal.checkpoint('preparing',{branch,base,commit:prInfo?.headSha});
       const fresh = await requireV2Doc(doc.project.id);
       if (fresh.github?.fullName !== doc.github.fullName) throw httpError(409, '项目仓库已更新');
       const branchVersions = prInfo ? null : await Promise.all([
@@ -2435,8 +2536,9 @@ async function handleApi(req, res, url) {
         if (current.github?.fullName !== doc.github.fullName || projectAccess(current, req).role !== 'owner') throw httpError(409, '项目权限或仓库已更新');
         current.reviews.unshift(review);
       });
+      await journal.checkpoint('saved');
       return { review };
-    });
+    },{project:doc.project.id,repo:doc.github.fullName,pr:prNumber});
     return sendJson(res, 202, { ok: true, job: readJob(job.id) });
   }
 
@@ -2445,22 +2547,28 @@ async function handleApi(req, res, url) {
     const doc = await requireV2Doc(body.project);
     const selected = doc.reviews.find((item) => item.id === body.review);
     if (!selected) throw httpError(404, '审核记录不存在');
+    const note=safeText(body.note,2000).trim();
+    let checks;
     if (selected.pr) {
       if (!doc.github) throw httpError(409, '项目仓库已更新');
       const pr = await getGithubPullRequest(doc.github.fullName, selected.pr);
-      if (pr.state !== 'open' || selected.commit !== pr.headSha || selected.baseCommit !== pr.baseSha) {
+      if (pr.state !== 'open' || !matchesReview(pr,selected)) {
         throw httpError(409, 'PR 已更新，请先重新审核');
       }
+      if(body.approved)checks=await getCommitChecks(doc.github.fullName,pr.headSha);
     }
     const next = await updateV2Project(doc.project.id, (current) => {
       if (projectAccess(current, req).role !== 'owner') throw httpError(403, '只有项目负责人可以复核');
+      if(current.project.archived||current.github?.fullName!==doc.github?.fullName)throw httpError(409,'项目或仓库已变化');
       const review = current.reviews.find((item) => item.id === body.review);
       if (!review) throw httpError(404, '审核记录不存在');
       if(!currentReviewBaseline(current,review))throw httpError(409,'设计基线已更新，请按当前基线重新审核');
       if (review.pr && current.reviews.find((item) => item.pr === review.pr)?.id !== review.id) throw httpError(409, '请复核最新的审核结果');
       if (review.status === 'merged') throw httpError(409, 'PR 已合并');
-      const note = String(body.note || '').trim().slice(0, 2000);
-      if (body.approved && (review.verdict !== 'pass' || review.stats?.partial) && !note) {
+      if(body.approved&&checks){
+        const evidence=mergeEvidence(current,checks,review);
+        if(evidence.needsNote&&!note)throw httpError(400,evidence.reasons.join('。')+'。请记录继续合并的理由。');
+      }else if (body.approved && (review.verdict !== 'pass' || review.stats?.partial) && !note) {
         throw httpError(400, '请记录继续合并的理由');
       }
       const by = req.actor?.login || current.team.owner || '负责人';
@@ -2481,25 +2589,21 @@ async function handleApi(req, res, url) {
     if(!currentReviewBaseline(doc,review))throw httpError(409,'设计基线已更新，请按当前基线重新审核');
     if (!doc.github) throw httpError(400, '没有关联仓库');
     if (doc.reviews.find((item) => item.pr === review.pr)?.id !== review.id) throw httpError(409, '请复核最新的审核结果');
-    const pr = await getGithubPullRequest(doc.github.fullName, review.pr);
-    if (!review.commit || !review.baseCommit || pr.headSha !== review.commit || pr.baseSha !== review.baseCommit || pr.base !== review.base) {
+    let pr = await getGithubPullRequest(doc.github.fullName, review.pr);
+    if (!matchesReview(pr,review)) {
       throw httpError(409, 'PR 提交或目标分支已变化，请重新审核');
     }
     if (pr.base !== doc.github.defaultBranch || (pr.state !== 'open' && !pr.merged)) throw httpError(409, '只支持合并目标为默认分支的打开 PR');
-    if (!pr.merged) {
-      const checks = await getCommitChecks(doc.github.fullName, pr.headSha);
-      if ((doc.checks||[]).find(c=>c.commit===pr.headSha&&c.kind==='check')?.status==='failed')throw httpError(409,'当前提交的 Weft 隔离检查未通过');
-      if (checks.partial || checks.items.some(item => item.status !== 'completed' ||
-        !['success','neutral','skipped'].includes(item.conclusion))) {
-        throw httpError(409, '当前提交的 GitHub 检查仍在运行、未通过或结果不完整');
-      }
-    }
+    const checks=pr.merged?null:await getCommitChecks(doc.github.fullName,pr.headSha);
+    if(checks)pr=await getGithubPullRequest(doc.github.fullName,review.pr);
+    if(!matchesReview(pr,review)||(!pr.merged&&pr.state!=='open'))throw httpError(409,'检查期间 PR 已变化，请重新审核');
     const current = await requireV2Doc(doc.project.id);
     const latest = current.reviews.find((item) => item.pr === review.pr);
-    if (projectAccess(current, req).role !== 'owner' || current.project.archived || current.github?.fullName !== doc.github.fullName || latest?.id !== review.id || !latest.human?.approved || !currentReviewBaseline(current,latest) ||
-      (!pr.merged&&(current.checks||[]).find(c=>c.commit===pr.headSha&&c.kind==='check')?.status==='failed')) {
+    if (projectAccess(current, req).role !== 'owner' || current.project.archived || current.github?.fullName !== doc.github.fullName ||
+      current.github.defaultBranch!==pr.base || latest?.id !== review.id || !latest.human?.approved || !currentReviewBaseline(current,latest)) {
       throw httpError(409, '审核记录或项目权限已更新');
     }
+    if(!pr.merged)assertMergeEvidence(mergeEvidence(current,checks,latest),latest.human.note);
     req.agentSignal?.throwIfAborted();
     const result = pr.merged ? { merged: true, sha: pr.mergeCommit } : await mergeGithubPullRequest(doc.github.fullName, review.pr, 'merge', review.commit);
     if (!result.merged) throw httpError(409, result.message || 'GitHub 合并失败');
@@ -2774,7 +2878,20 @@ async function handleApi(req, res, url) {
 
   if (path.startsWith('/api/ai/jobs/') && method === 'GET') {
     const id = path.slice('/api/ai/jobs/'.length);
-    return sendJson(res, 200, { ok: true, job: readJob(id) });
+    const inMemory=jobs.get(id);
+    if(inMemory&&!(inMemory.project&&inMemory.finishedAt&&Date.now()-inMemory.finishedAt>JOB_TTL)){
+      const job=readJob(id),project=jobs.get(id)?.project;
+      if(project)await requireProject(req,project);
+      return sendJson(res,200,{ok:true,job});
+    }
+    if(inMemory)jobs.delete(id);
+    const saved=await deliveryJournal.read(id);
+    if(!saved||(githubOAuthRequired()&&saved.actorId!==req.actor?.id))throw httpError(404,'任务不存在');
+    await requireProject(req,saved.project);
+    const record=jobRecord(saved);
+    return sendJson(res,200,{ok:true,job:{...record,elapsedMs:(saved.finishedAt||saved.updatedAt)-saved.startedAt,
+      status:saved.status==='done'?'done':'error',result:saved.status==='done'?{deliveryRecord:record}:null,
+      error:saved.status==='done'?null:{message:'交付操作未确认完成。请在交付记录核对已创建的分支或 PR，再决定是否重试。'}}});
   }
 
   if (path === '/api/ai/status' && method === 'GET') {

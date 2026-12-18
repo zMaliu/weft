@@ -164,7 +164,7 @@ async function launchPreview(id, branch) {
     const published = await docker(['port', proxyName(name), '3000/tcp']);
     const port = Number((published.match(/:(\d+)\s*$/m) || [])[1]);
     if (!Number.isInteger(port)) throw githubError(503, 'Docker 未分配预览端口');
-    const preview = { id, name, port, destination, script, previewBase, token, branch: branch || '', startedAt: new Date().toISOString(), expiresAt: Date.now() + TOKEN_TTL_MS };
+    const preview = { id, name, port, destination, script, previewBase, token, branch: branch || '', commit:branchSnapshot?.sha||'',startedAt: new Date().toISOString(), expiresAt: Date.now() + TOKEN_TTL_MS };
     previews.set(name, preview);
     const deadline = Date.now() + 60000;
     let lastError;
@@ -206,7 +206,7 @@ export async function getWorkspacePreview(id) {
     await rm(preview.destination, { recursive: true, force: true }).catch(() => {});
     return { running: false, url: '' };
   }
-  return { running: true, url: preview.previewBase, script: preview.script, branch: preview.branch, startedAt: preview.startedAt };
+  return { running: true, url: preview.previewBase, script: preview.script, branch: preview.branch,commit:preview.commit,startedAt: preview.startedAt };
 }
 
 export async function stopWorkspacePreview(id) {

@@ -245,6 +245,7 @@ async function useTool(name,args,ctx){
       ...(question?{questions:getQuestions(args),allowSkip:args.allowSkip===true}:{requiredRole:'owner',title:safeText(args.title||name,120),
         summary:safeText(args.summary||'审核后继续执行',500),details:{tool:name,guard,rev:doc.delivery?.rev,repo:doc.github?.fullName,args:safeText(JSON.stringify(args),10000)}})};
     if(name==='merge_pr'&&!guard)throw v2Error(409,'请先完成针对当前 PR 的独立审核');
+    if(guard?.blocked)throw v2Error(409,guard.blocked);
     run.status=question?'waiting_user':'waiting_approval';
     run.stopReason=question?'asked_user':'awaiting_approval';
     run.pending={type:question?'question':'approval',id:pending.id};
@@ -565,7 +566,8 @@ export function resume(thread,runId,body,services,pendingId){
           if(pending.kind==='merge'){
             const guard=await services.guard(doc,JSON.parse(pending.details.args));
             if(!guard||guard.head!==pending.details.guard.head||guard.base!==pending.details.guard.base||guard.review!==pending.details.guard.review)throw v2Error(409,'PR 或审核已更新');
-            if(guard.needsNote&&!note)throw v2Error(422,'请说明批准理由');
+            if(guard.blocked)throw v2Error(409,guard.blocked);
+            if(guard.needsNote&&!note)throw v2Error(422,(guard.reasons||[]).join('。')+'。请说明批准理由。');
           }
         }
         pending.status=body.decision;resolution={pending,decision:body.decision,note};

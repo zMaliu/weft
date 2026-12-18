@@ -34,6 +34,7 @@ export function agentHTML(state,data){
     (run?.error?'<p role="alert">'+esc(run.error.message)+'</p>':'')+
     '<p data-agent-progress role="status">'+(run?.status==='running'?'正在处理…':'')+'</p>'+
     (approval?'<article class="agent-pending"><strong>负责人审批</strong><p>'+esc(tools[approval.details?.tool]||approval.title)+'</p>'+
+    (approval.details?.guard?.needsNote?'<p class="review-hint">'+esc(approval.details.guard.reasons?.join('。')||'需要说明批准理由')+'。</p>':'')+
     '<details><summary>审批参数</summary><pre>'+esc(approval.details?.args||'')+'</pre></details>'+
     (data.access.role==='owner'?'<form data-agent-approval><textarea name="note" maxlength="2000" placeholder="审批理由"></textarea><div><button class="btn btn--primary" value="approved">批准</button> <button class="btn" value="rejected">拒绝</button></div></form>':'')+'</article>':'')+
     (question?'<article class="agent-pending"><strong>等你回答</strong>'+(canAct?'<form data-agent-answers>'+question.questions.map(q=>'<fieldset><legend>'+esc(q.question)+'</legend>'+

@@ -1057,7 +1057,8 @@ export function createProgressStep(ctx) {
           result.textContent = '提交 ' + checks.sha.slice(0,8) + ' · ' +
             (checks.items.map(item => item.name + '：' + (item.conclusion || item.status)).join('；') || 'GitHub 未报告检查') +
             (checks.partial ? '（仅显示部分结果）' : '') +
-            (checks.local?.length?' · Weft '+checks.local.map(c=>({passed:'通过',failed:'失败',not_run:'未运行'})[c.status]||c.status).join('、'):'');
+            (checks.local?.length?' · Weft '+checks.local.map(c=>({passed:'通过',failed:'失败',not_run:'未运行'})[c.status]||c.status).join('、'):'')+
+            (checks.assessment?.reasons?.length?' · '+checks.assessment.reasons.join('。'):'');
         } catch (error) { result.textContent = error.message; }
       });
     });
@@ -1096,9 +1097,13 @@ export function createProgressStep(ctx) {
         try {
           const review = ctx.data().reviews.find((item) => item.id === reviewId);
           let note = '';
-          if (approved && (review?.verdict !== 'pass' || review?.stats?.partial)) {
-            note = window.prompt('说明你决定继续合并的理由。')?.trim() || '';
-            if (!note) return;
+          if(approved){
+            const checks=review?.pr?await api('/api/v2/project/review/checks?'+new URLSearchParams({id:ctx.id,pr:review.pr})):null;
+            if(checks?.assessment?.needsNote||review?.verdict!=='pass'||review?.stats?.partial){
+              const reasons=checks?.assessment?.reasons?.join('。');
+              note=window.prompt((reasons?reasons+'。\n':'')+'请说明你决定继续合并的理由。')?.trim()||'';
+              if(!note)return;
+            }
           }
           const body = { project: ctx.id, review: reviewId, approved, note };
           await api('/api/v2/project/review/human', { method: 'POST', body });
@@ -1119,12 +1124,21 @@ export function createProgressStep(ctx) {
         if (!window.confirm('确认将此 PR 合并到默认分支？')) return;
         btn.disabled = true;
         try {
+          const review=ctx.data().reviews.find(item=>item.id===reviewId);
+          const checks=await api('/api/v2/project/review/checks?'+new URLSearchParams({id:ctx.id,pr:review.pr}));
+          if(checks.assessment?.blocked)throw new Error(checks.assessment.blocked);
+          if(checks.assessment?.needsNote&&!review.human?.note){
+            const note=window.prompt(checks.assessment.reasons.join('。')+'。\n请说明你决定继续合并的理由。')?.trim()||'';
+            if(!note)return;
+            await api('/api/v2/project/review/human',{method:'POST',body:{project:ctx.id,review:reviewId,approved:true,note}});
+          }
           await api('/api/v2/project/review/merge', { method: 'POST', body: { project: ctx.id, review: reviewId } });
           showToast('PR 已合并');
           await ctx.refresh();
         } catch (err) {
-          btn.disabled = false;
           ctx.showError(err);
+        } finally {
+          btn.disabled = false;
         }
       });
     });

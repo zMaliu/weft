@@ -1,4 +1,5 @@
 import {api,esc,downloadText} from './lib.js';
+import {bindDeliveryJobs,deliveryJobsPanel} from './delivery-jobs.js';
 const states={todo:'待办',doing:'进行中',blocked:'阻塞',done:'完成'};
 const types=['Epic','Story','Task','Bug'];
 const kinds={sprint:'迭代',milestone:'里程碑',release:'发布'};
@@ -49,7 +50,7 @@ export function boardHTML(data,s){
     (canEdit(selected)&&data.github?.fullName?'<form data-bind-pull><label>GitHub PR 编号 <input name="pr" type="number" min="1" required value="'+(Number(selected.pull?.number)||'')+'"></label><button class="btn">关联或刷新 PR</button></form>':'')+
     (canPlan?'<div class="board-rank">'+(selectedIndex>0?'<button class="btn" data-board-rank="'+esc(tasks[selectedIndex-1].id)+'">上移</button>':'')+
       (selectedIndex<tasks.length-1?'<button class="btn" data-board-rank="'+esc(tasks[selectedIndex+2]?.id||'')+'">下移</button>':'')+
-      (selected.status==='todo'&&!selected.pull&&!selected.aiRun&&!selected.issue&&!selected.assignee?'<button class="btn btn--text" data-board-remove>移除未开始事项</button>':'')+'</div>':'')+'</section>':'';
+      (selected.status==='todo'&&!selected.pull&&!selected.aiRun&&!selected.issue&&!selected.assignee?'<button class="btn btn--text" data-board-remove>移除未开始事项</button>':'')+'</div>':'')+deliveryJobsPanel+'</section>':'';
   return '<section class="board"><header><div><span class="eyebrow">项目协作</span><h2>工作项与交付计划</h2></div><button class="btn" data-board-export>导出 JSON</button>'+
     (canPlan?'<button class="btn" data-board-import>导入 JSON</button><input type="file" accept="application/json,.json" data-board-file hidden><button class="btn btn--primary" data-task="new">新建工作项</button>':'')+'</header>'+
     '<form data-board-filter><input name="search" value="'+esc(s.search||'')+'" placeholder="搜索标题、编号或负责人"><select name="sprint" aria-label="迭代"><option value="">所有迭代</option>'+options([...new Set(tasks.map(t=>t.sprint).filter(Boolean))],s.sprint)+'</select>'+
@@ -90,6 +91,7 @@ function historyChart(rows){
   return '<ol class="board-history">'+recent.map(h=>'<li><time>'+esc(h.day)+'</time><progress aria-label="剩余点数" max="'+max+'" value="'+(Number(h.left)||0)+'"></progress><span>'+Number(h.left)+' 点 · 已完成 '+Number(h.done)+'/'+Number(h.total)+(h.points!=null?' · '+Number(h.points)+' 点':'')+'</span></li>').join('')+'</ol>';
 }
 export function bindBoard(root,data,s,{paint,save,error}){
+  bindDeliveryJobs(root,data.project.id,data.access,{task:s.selected,refresh:save});
   const write=async body=>{
     try{await save(await api('/api/v2/project/board',{method:'PATCH',body:{project:data.project.id,expectedRev:data.delivery?.versions.tasks.rev||0,expectedBoardRev:data.board?.rev||0,...body}}));}
     catch(e){error(e.message);}

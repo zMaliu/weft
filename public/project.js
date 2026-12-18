@@ -6,6 +6,7 @@ import { createArchitectureStep } from './architecture.js';
 import { createProgressStep } from './progress.js';
 import { createTeamPanel } from './team.js';
 import { runtimeHTML } from './runtime.js';
+import {bindDeliveryJobs,deliveryStageLabel} from './delivery-jobs.js';
 import {agentHTML,bindAgent,connectAgent} from './agent.js';
 import {boardHTML,bindBoard} from './board.js';
 import {overviewHTML} from './overview.js';
@@ -154,9 +155,14 @@ export async function mount(root, ctx) {
     const path = '/api/v2/project/workspace/preview';
     const query = '?id=' + encodeURIComponent(id);
     try {
-      if (action === 'enable') {
-        const result = await api('/api/v2/project/workspace', { method: 'POST', body: { project: id }, timeout: 120000 });
+      if (action === 'enable'||action==='sync') {
+        const result = await api('/api/v2/project/workspace'+(action==='sync'?'/sync':''), { method: 'POST', body: { project: id }, timeout: 120000 });
         S.data.workspace = result.workspace;
+        showToast(action==='sync'?'工作区同步已完成':'工作区已启用');
+      } else if(action==='restart'){
+        const branch=state.preview?.branch||state.branch||S.data.workspace?.branch||S.data.github?.defaultBranch;
+        state.preview=(await api(path+query,{method:'DELETE'})).preview;
+        state.preview=(await api(path,{method:'POST',body:{project:id,branch},timeout:240000})).preview;
       } else {
         const result = action === 'start' ? await api(path, { method: 'POST', body: { project: id, branch: state.branch || S.data.scaffold?.branch || S.data.workspace?.branch || S.data.github?.defaultBranch || '' }, timeout: 240000 })
           : await api(path + query, { method: action === 'stop' ? 'DELETE' : 'GET' });
@@ -210,12 +216,18 @@ export async function mount(root, ctx) {
           const job = await pollJob(jobId, {
             timeout,
             signal: ctx.signal,
-            onTick: (elapsed) => {
+            onTick: (elapsed,job) => {
               const el = root.querySelector('#job-elapsed');
-              if (el) el.textContent = Math.round(elapsed / 1000) + 's';
+              if (el) el.textContent = [deliveryStageLabel(job.stage),Math.round(elapsed/1000)+'s'].filter(Boolean).join(' · ');
             },
           });
           S.job = null;
+          if(job.result?.deliveryRecord){
+            await loadData();
+            showToast('已恢复交付状态，可在交付作业记录中查看。');
+            paint();
+            return null;
+          }
           return job.result || {};
         } catch (err) {
           S.job = null;
@@ -372,6 +384,7 @@ export async function mount(root, ctx) {
       return;
     }
     if (S.runtime && !S.panel) {
+      bindDeliveryJobs(root,S.data.project.id,S.data.access,{refresh:data=>{S.data=data;}});
       root.querySelector('[data-runtime-branch]')?.addEventListener('change', event => { S.runtimeState.branch = event.target.value; });
       root.querySelectorAll('[data-runtime-action]').forEach(button => {
         button.onclick = () => void runtimeAction(button.dataset.runtimeAction);
