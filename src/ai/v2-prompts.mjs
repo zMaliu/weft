@@ -603,12 +603,16 @@ function formatReviewChecklists(framework) {
   return lines.length ? lines.join('\n') : '（框架里没有提供模块审核清单）';
 }
 
-export function buildReviewMessages({ repo, branch, base, diff, framework, architecture }) {
+export function buildReviewMessages({ repo, branch, base, diff, framework, architecture, requirements, workItems, filenames }) {
   const parts = [];
   parts.push('仓库：' + (typeof repo === 'string' && repo.trim() ? repo.trim() : '（未提供）'));
   parts.push('分支：' + (typeof branch === 'string' && branch.trim() ? branch.trim() : '（未提供）') + '；基线：' + (typeof base === 'string' && base.trim() ? base.trim() : '（未提供）'));
   parts.push('项目框架（模块业务域）：\n' + JSON.stringify(framework || {}, null, 0));
   parts.push('代码架构（分层 / 目录）：\n' + JSON.stringify(architecture || {}, null, 0));
+  if (requirements) parts.push('需求摘要：\n'+JSON.stringify(requirements));
+  if (workItems?.length) parts.push('关联工作项及验收标准：\n'+JSON.stringify(workItems));
+  if (filenames) parts.push('可引用的差异文件：\n'+JSON.stringify(filenames)+
+    '\n意见的 file 必须使用清单中的原始路径。module 只填写已定义模块的编号或名称，无法关联时留空。');
   parts.push('模块审核清单（按 aiRole + reviewChecklist 逐条核对；findings 的 problem 写「未满足：<清单项>」）：\n' + formatReviewChecklists(framework));
   parts.push('待审核 diff：\n' + reviewDiffText(diff));
   parts.push('请审核这份代码，只指出问题与返修建议，不要改代码。');

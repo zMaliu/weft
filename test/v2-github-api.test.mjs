@@ -355,6 +355,7 @@ test('提交文件与分支对比（Git Data / compare）', async () => {
 
 test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定合并', async () => {
   const savedFetch = globalThis.fetch;
+  let nextTool;
   const env = { LOOM_GITHUB_OAUTH_CLIENT_ID: 'test-client', LOOM_GITHUB_OAUTH_CLIENT_SECRET: 'test-secret', DEEPSEEK_API_KEY: 'test-ai-key' };
   const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   Object.assign(process.env, env);
@@ -367,8 +368,13 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
       return Response.json({ login, id: { tester: 7, colleague: 8, stranger: 9 }[login] });
     }
     if (String(url).endsWith('/chat/completions')) {
+      if(JSON.parse(options.body).stream){
+        const delta=nextTool?{tool_calls:[{index:0,id:'fixture-merge',function:{name:'merge_pr',arguments:JSON.stringify(nextTool)}}]}:{content:'已记录负责人决定'};
+        nextTool=null;
+        return new Response('data: '+JSON.stringify({choices:[{delta}]})+'\n\ndata: [DONE]\n\n');
+      }
       const reply = { review: { verdict: reviewVerdict, summary: '已检查边界条件。', findings: reviewVerdict==='pass'?[]:[
-        { severity: 'major', module: '接口', file: 'src/example.js', line: 1, problem: '缺少错误处理', why: '调用方无法区分异常', suggestion: '返回明确的错误结果' },
+        { severity: 'major', module: 'M1', file: 'src/example.js', line: 1, problem: '缺少错误处理', why: '调用方无法区分异常', suggestion: '返回明确的错误结果' },
       ] } };
       return Response.json({ choices: [{ message: { content: JSON.stringify(reply) } }] });
     }
@@ -473,6 +479,41 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
     const approved = await act(owner, approval, { project: id, review, approved: true, by: 'colleague', note: '由负责人验证边界行为。' });
     assert.equal(approved.body.review.human.by, 'tester');
     const merge = '/api/v2/project/review/merge';
+    const threads='/api/v2/agent/threads/t_'+id.slice(2);
+    async function agentSnapshot(condition){
+      for(let i=0;i<150;i++){
+        const snapshot=(await act(owner,threads)).body;
+        if(condition(snapshot))return snapshot;
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      assert.fail('未取得预期的审批状态');
+    }
+    async function requestMerge(reviewId){
+      nextTool={pr:7,reviewId};
+      const turn=await act(owner,threads+'/turns',{message:'请提交当前 PR 的合并审批'});
+      assert.equal(turn.status,202);
+      const waiting=await agentSnapshot(s=>s.run?.id===turn.body.runId&&s.pending?.approvals?.length);
+      return {path:'/api/v2/agent/approvals/'+waiting.pending.approvals[0].id,runId:turn.body.runId};
+    }
+    async function rejectMerge(pending){
+      const result=await act(owner,pending.path,{decision:'rejected',note:'负责人要求进一步验证'});
+      assert.equal(result.status,202);
+      await agentSnapshot(s=>s.events?.some(e=>e.runId===pending.runId&&e.type==='run.ended'));
+    }
+    const firstRequest=await requestMerge(review);
+    assert.equal((await act(member,firstRequest.path,{decision:'rejected'})).status,403);
+    await rejectMerge(firstRequest);
+    const rejected=(await act(owner,read)).body.reviews.find(r=>r.id===review);
+    assert.equal(rejected.status,'ai_review');
+    assert.deepEqual([rejected.human.approved,rejected.human.by,rejected.human.via,rejected.human.note],
+      [false,'tester','approval','负责人要求进一步验证']);
+    assert.equal((await act(owner,merge,{project:id,review})).status,409);
+    const staleRequest=await requestMerge(review);
+    assert.equal((await act(owner,approval,{project:id,review,approved:true,note:'较新的人工复核'})).status,200);
+    assert.equal((await act(owner,staleRequest.path,{decision:'approved',note:'较早的审批'})).status,409);
+    await rejectMerge(staleRequest);
+    assert.equal((await act(owner,read)).body.reviews.find(r=>r.id===review).human.note,'较新的人工复核');
+    assert.equal(mergedHead,undefined);
     reviewHead = 'c'.repeat(40);
     assert.equal((await act(owner, merge, { project: id, review })).status, 409);
     assert.equal(mergedHead, undefined);
@@ -492,9 +533,12 @@ test('GitHub OAuth、协作者按模块授权、负责人查看差异并决定�
       assert.match(stale.body.error,/检查期间/);
       assert.equal(mergedHead,undefined);
     }finally{moveBaseDuringCheck=false;reviewBase='b'.repeat(40);}
-    const merged = await act(owner, merge, { project: id, review });
-    assert.equal(merged.status, 200);
-    assert.deepEqual(merged.body.reviewAudit.map(entry => entry.action), ['approved','merged']);
+    const finalRequest=await requestMerge(review);
+    assert.equal((await act(owner,finalRequest.path,{decision:'approved',note:'负责人核对了当前提交'})).status,202);
+    await agentSnapshot(s=>s.events?.some(e=>e.runId===finalRequest.runId&&e.type==='run.ended'));
+    const merged=(await act(owner,read)).body;
+    assert.equal(merged.reviews.find(r=>r.id===review).human.via,'approval');
+    assert.deepEqual(merged.reviewAudit.map(entry => entry.action), ['approved','rejected','approved','approved','merged']);
     assert.equal(mergedHead, reviewHead);
 
     reviewVerdict='pass';

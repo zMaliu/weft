@@ -15,6 +15,7 @@ import {getSnapshot,backup} from '../src/v2/history.mjs';
 import {updateBoard} from '../src/v2/planning.mjs';
 import {collaborationOverview,readMentionsThrough} from '../src/v2/collaboration.mjs';
 import {searchKinds,searchWorkspace} from '../src/v2/search.mjs';
+import {reviewContext} from '../src/v2/review-context.mjs';
 import {setTaskPull,taskEvidence,taskHandoff} from '../src/v2/handoff.mjs';
 import {checkBranch,runSnapshot} from '../src/v2/checks.mjs';
 import {assessMergeEvidence} from '../src/v2/merge-evidence.mjs';
@@ -146,7 +147,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP = join(HERE, '..');
 const PUBLIC = join(APP, 'public');
-const VERSION = '2.4.1';
+const VERSION = '2.5.0';
 const fsRoot = () => process.env.LOOM_FS_ROOT || homedir();
 
 function isInsideRoot(target, root) {
@@ -404,6 +405,19 @@ function safeLogPath(path) {
 function appendReviewAudit(doc, req, review, action) {
   doc.reviewAudit = [...(doc.reviewAudit || []), { at: new Date().toISOString(), actor: req.actor?.login || '本地用户',
     review: review.id, pr: review.pr, commit: review.commit, action }].slice(-100);
+}
+
+function recordHumanReview(doc,req,review,approved,note,via) {
+  review.human={approved,by:req.actor?.login||doc.team.owner||'负责人',at:new Date().toISOString(),note,...(via?{via}:{})};
+  review.status=approved?'approved':'ai_review';
+  appendReviewAudit(doc,req,review,approved?'approved':'rejected');
+}
+
+function unchangedHumanReview(review,approval) {
+  const {humanAt}=approval.details.guard;
+  return humanAt===undefined
+    ? !review.human?.at||review.human.at<=approval.createdAt
+    : (review.human?.at||null)===humanAt;
 }
 
 function currentReviewBaseline(doc,review) {
@@ -728,11 +742,11 @@ async function closeForProject(doc,body,req){
   return result;
 }
 function captureApi(req){
-  return async(path,method='POST',body={},query='',signal)=>{
+  return async(path,method='POST',body={},query='',signal,viaApproval=null)=>{
     signal?.throwIfAborted();
     let result,status;
     const fake={...req,method,parsedBody:body,projectContext:undefined,
-      headers:{...req.headers,'x-weft-csrf':'1','content-length':'0'},socket:req.socket,agentSignal:signal};
+      headers:{...req.headers,'x-weft-csrf':'1','content-length':'0'},socket:req.socket,agentSignal:signal,viaApproval};
     const reply={writeHead(s){status=s;},end(data){result=data?JSON.parse(data):{};}};
     await handleApi(fake,reply,new URL(path+query,'http://127.0.0.1'));
     if(status>=400)throw httpError(status,result.error);
@@ -783,10 +797,23 @@ async function handleAgent(req,res,url,importRepo){
       if(pr.state!=='open'||pr.base!==doc.github.defaultBranch||!matchesReview(pr,review))return null;
       const checks=await getCommitChecks(doc.github.fullName,pr.headSha);
       const evidence=mergeEvidence(doc,checks,review);
-      return {head:pr.headSha,base:pr.baseSha,review:review.id,needsNote:evidence.needsNote,reasons:evidence.reasons,blocked:evidence.blocked};
+      return {head:pr.headSha,base:pr.baseSha,review:review.id,humanAt:review.human?.at||null,needsNote:evidence.needsNote,reasons:evidence.reasons,blocked:evidence.blocked};
     },
-    async execute(name,args,{thread,doc,access,signal,note,guard}){
+    async rejectMerge(thread,pending,note){
+      const {guard,repo}=pending.details;
+      if(!guard)return;
+      await updateV2Project(thread.projectId,doc=>{
+        if(projectAccess(doc,req).role!=='owner')throw httpError(403,'只有项目负责人可以复核');
+        const review=doc.reviews.find(r=>r.id===guard.review);
+        if(!review||doc.project.archived||doc.github?.fullName!==repo||review.status==='merged'||
+          review.commit!==guard.head||review.baseCommit!==guard.base||doc.reviews.find(r=>r.pr===review.pr)?.id!==review.id||
+          !currentReviewBaseline(doc,review)||!unchangedHumanReview(review,pending))return false;
+        recordHumanReview(doc,req,review,false,note,'approval');
+      });
+    },
+    async execute(name,args,{thread,doc,access,signal,note,approval}){
       signal.throwIfAborted();
+      const guard=approval?.details.guard;
       const invoke=(path,method,body,query)=>capture(path,method,body,query,signal);
       const project=thread.projectId,p='/api/v2/project',body={...args,project};
       const query='?id='+encodeURIComponent(project||'');
@@ -832,7 +859,7 @@ async function handleAgent(req,res,url,importRepo){
       if(name==='merge_pr'){
         const live=await services.guard(doc,args);
         if(!live||!guard||live.review!==guard.review||live.head!==guard.head||live.base!==guard.base)throw httpError(409,'PR 已变化，请重新审核');
-        await invoke(p+'/review/human','POST',{project,review:guard.review,approved:true,note});
+        await capture(p+'/review/human','POST',{project,review:guard.review,approved:true,note},'',signal,approval);
         const result=await invoke(p+'/review/merge','POST',{project,review:guard.review});
         return {merged:result.merged,pr:args.pr};
       }
@@ -2509,11 +2536,13 @@ async function handleApi(req, res, url) {
         if (latest.headSha !== prInfo.headSha || latest.baseSha !== prInfo.baseSha) throw httpError(409, 'PR 已更新，请重新审核');
       }
       if (!compare.files.length) throw httpError(400, '当前没有可审核的代码差异');
-      const allowedFiles=compare.files.filter(file=>!isSensitivePreviewPath(file.filename));
-      const fullDiff = allowedFiles.map((f) => (
-        '### ' + f.filename + ' (' + f.status + ', +' + f.additions + ' -' + f.deletions + ')\n' + safeText(f.patch,50000)
-      )).join('\n\n');
-      const diff = fullDiff.slice(0, REVIEW_DIFF_LIMIT);
+      const {filenames,diff,partial}=reviewContext(compare.files,REVIEW_DIFF_LIMIT);
+      if(!filenames.length)throw httpError(422,'这次变更没有可提供给 AI 的文本差异，请人工查看代码');
+      const repo=fresh.github.fullName;
+      const workItems=fresh.framework.tasks.filter(task=>prNumber&&(
+        (task.pull?.repo===repo&&task.pull.number===prNumber)||
+        (!task.pull&&task.aiRun?.pr===prNumber&&(!task.aiRun.repo||task.aiRun.repo===repo))))
+        .slice(0,12).map(({id,title,module,acceptance})=>({id,title,module,acceptance}));
       const res = await ai.reviewCode({
         repo: fresh.github.fullName,
         branch,
@@ -2521,6 +2550,7 @@ async function handleApi(req, res, url) {
         diff,
         framework: fresh.framework,
         architecture: fresh.architecture,
+        requirements:fresh.clarify.summary,workItems,filenames,
         signal:req.agentSignal,
       });
       if (prInfo) {
@@ -2543,7 +2573,7 @@ async function handleApi(req, res, url) {
         findings: (res.review.findings || []).slice(0, 20),
         stats: { files: prInfo?.changedFiles || compare.totalFiles || compare.files.length,
           additions: compare.files.reduce((n, f) => n + f.additions, 0), deletions: compare.files.reduce((n, f) => n + f.deletions, 0),
-          partial: allowedFiles.length!==compare.files.length || fullDiff.length > diff.length || compare.files.length < (compare.totalFiles || prInfo?.changedFiles || compare.files.length) || compare.files.some((file) => !file.patch || file.truncated) },
+          partial: partial || compare.files.length < (compare.totalFiles || prInfo?.changedFiles || compare.files.length) },
         commit: prInfo?.headSha || compare.commits.at(-1)?.sha || null,
         baseCommit: prInfo?.baseSha || null,
         baselineBound:!!fresh.baseline,
@@ -2589,16 +2619,15 @@ async function handleApi(req, res, url) {
       if(!currentReviewBaseline(current,review))throw httpError(409,'设计基线已更新，请按当前基线重新审核');
       if (review.pr && current.reviews.find((item) => item.pr === review.pr)?.id !== review.id) throw httpError(409, '请复核最新的审核结果');
       if (review.status === 'merged') throw httpError(409, 'PR 已合并');
+      if(req.viaApproval&&(req.viaApproval.details.rev!==current.delivery?.rev||
+        !unchangedHumanReview(review,req.viaApproval)))throw httpError(409,'已有更新的复核或设计决定，请重新发起审批');
       if(body.approved&&checks){
         const evidence=mergeEvidence(current,checks,review);
         if(evidence.needsNote&&!note)throw httpError(400,evidence.reasons.join('。')+'。请记录继续合并的理由。');
       }else if (body.approved && (review.verdict !== 'pass' || review.stats?.partial) && !note) {
         throw httpError(400, '请记录继续合并的理由');
       }
-      const by = req.actor?.login || current.team.owner || '负责人';
-      review.human = { approved: Boolean(body.approved), by, at: new Date().toISOString(), note };
-      review.status = body.approved ? 'approved' : 'ai_review';
-      appendReviewAudit(current, req, review, body.approved ? 'approved' : 'rejected');
+      recordHumanReview(current,req,review,Boolean(body.approved),note,req.viaApproval?'approval':undefined);
     });
     return sendJson(res, 200, { ok: true, review: next.reviews.find((item) => item.id === body.review), ...v2Payload(next) });
   }

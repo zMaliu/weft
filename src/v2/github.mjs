@@ -362,6 +362,7 @@ export async function compareBranches(fullName, base, head) {
       additions: Number(f.additions) || 0,
       deletions: Number(f.deletions) || 0,
       patch: String(f.patch || '').slice(0, 4000),
+      truncated: String(f.patch || '').length > 4000,
     })),
   };
 }

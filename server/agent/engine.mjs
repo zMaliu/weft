@@ -326,7 +326,7 @@ async function useTool(name,args,ctx){
     const {value,...meta}=artifact(next,key);
     return meta;
   }
-  return services.execute(name,args,{thread,doc,access,signal:ctx.signal,note:ctx.note,guard:ctx.approval?.details.guard});
+  return services.execute(name,args,{thread,doc,access,signal:ctx.signal,note:ctx.note,approval:ctx.approval});
 }
 
 async function checkpoint(run,messages){
@@ -403,7 +403,10 @@ function launch(thread,run,messages,services,resume){
         if(!call)throw v2Error(409,'缺少挂起工具的上下文');
         const {pending,decision,note,answers,skip}=resume;
         if(pending.kind==='question')addResult(messages,call,{ok:true,data:{answers,skipped:skip}});
-        else if(decision==='rejected')addResult(messages,call,{ok:false,error:'APPROVAL_REJECTED',note});
+        else if(decision==='rejected'){
+          addResult(messages,call,{ok:false,error:'APPROVAL_REJECTED',note});
+          await event('tool.result',{callId:call.id,name:call.function.name,ok:false,summary:'负责人驳回了这项操作'});
+        }
         else {
           try{
             const result=await useTool(call.function.name,parseArgs(call.function.name,call.function.arguments),{...ctx,approved:true,approval:pending,note});
@@ -413,7 +416,9 @@ function launch(thread,run,messages,services,resume){
             if(call.function.name==='transfer_idea_to_project'&&thread.archived){await finishTransfer();return;}
           }catch(e){
             signal.throwIfAborted();
-            addResult(messages,call,{ok:false,error:e.status<500?safeText(e.message,500):'操作失败'});
+            const error=e.status<500?safeText(e.message,500):'批准后的操作未完成，请核对项目状态';
+            addResult(messages,call,{ok:false,error});
+            await event('tool.result',{callId:call.id,name:call.function.name,ok:false,summary:error});
           }
         }
         if(!await processCalls(run.callIndex+1))return;
@@ -566,9 +571,12 @@ export function resume(thread,runId,body,services,pendingId){
           if(pending.kind==='merge'){
             const guard=await services.guard(doc,JSON.parse(pending.details.args));
             if(!guard||guard.head!==pending.details.guard.head||guard.base!==pending.details.guard.base||guard.review!==pending.details.guard.review)throw v2Error(409,'PR 或审核已更新');
+            if(pending.details.guard.humanAt!==undefined&&guard.humanAt!==pending.details.guard.humanAt)throw v2Error(409,'已有更新的人工复核，请重新发起审批');
             if(guard.blocked)throw v2Error(409,guard.blocked);
             if(guard.needsNote&&!note)throw v2Error(422,(guard.reasons||[]).join('。')+'。请说明批准理由。');
           }
+        }else if(pending.kind==='merge'){
+          await services.rejectMerge?.(thread,pending,note);
         }
         pending.status=body.decision;resolution={pending,decision:body.decision,note};
       }

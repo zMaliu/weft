@@ -906,9 +906,11 @@ export function normalizeReview(raw) {
   };
 }
 
-export function validateReview(raw) {
+export function validateReview(raw, { filenames, modules } = {}) {
   const node = normalizeReview(raw);
   const errors = [];
+  const availableFiles = Array.isArray(filenames) ? new Set(filenames) : null;
+  const availableModules = Array.isArray(modules) ? new Set(modules.map(str).filter(Boolean)) : null;
 
   if (!REVIEW_VERDICTS.has(node.verdict)) {
     errors.push('review.verdict: 只能是 pass 或 needs_work（当前 ' + (node.verdict || '空') + '）');
@@ -921,6 +923,8 @@ export function validateReview(raw) {
       errors.push(at + '.severity: 只能是 blocker/major/minor/info（当前 ' + (finding.severity || '空') + '）');
     }
     if (!finding.file) errors.push(at + '.file: 不能为空');
+    else if (availableFiles && !availableFiles.has(finding.file)) errors.push(at + '.file: 必须对应本次提供的差异文件');
+    if (availableModules && finding.module && !availableModules.has(finding.module)) errors.push(at + '.module: 须为已定义模块的编号或名称，也可留空');
     if (!finding.problem) errors.push(at + '.problem: 不能为空（说清哪里错/有什么风险）');
     if (!finding.why) errors.push(at + '.why: 不能为空（会造成什么后果）');
     if (!finding.suggestion) errors.push(at + '.suggestion: 不能为空（给出可执行的返修建议）');
@@ -1033,11 +1037,14 @@ export async function reviewCode(input = {}) {
   const repo = str(src.repo);
   const branch = str(src.branch);
   const base = str(src.base);
+  const filenames = Array.isArray(src.filenames) ? src.filenames : undefined;
+  const modules = filenames ? arr(framework.modules).flatMap(m => [m.id,m.name]) : undefined;
   const { value } = await generateValidated({
     stage: 'v2:reviewCode',
     signal:src.signal,
-    messages: buildReviewMessages({ repo, branch, base, diff, framework, architecture }),
-    validate: (raw) => validateReview(raw),
+    messages: buildReviewMessages({ repo, branch, base, diff, framework, architecture,
+      requirements:src.requirements,workItems:src.workItems,filenames }),
+    validate: (raw) => validateReview(raw,{filenames,modules}),
   });
   return { review: value };
 }

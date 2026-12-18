@@ -80,6 +80,32 @@ test('仅讨论模式即使模型要求修改也不会写入',async()=>{
   assert.equal((await readProject(doc.project.id)).clarify.summary,null);
 });
 
+test('审批驳回和批准后的执行失败都出现在会话时间线',async()=>{
+  for(const decision of ['rejected','approved']){
+    let step=0,executions=0,toolResult;
+    const {thread,services}=await fixture(async({messages})=>{
+      if(step++===0)return call('close_pr',{pr:9});
+      toolResult=JSON.parse(messages.at(-1).content);
+      return reply('已收到结果');
+    });
+    services.names=()=>['close_pr'];
+    services.execute=async()=>{
+      executions++;
+      throw Object.assign(new Error('PR 已被关闭'),{status:409});
+    };
+    const run=await start(thread,{message:'结束这个测试 PR'},services);
+    const waiting=await wait(thread,'waiting_approval');
+    await new Promise(r=>setTimeout(r,20));
+    await resume(thread,run.id,{decision},services,waiting.pending.id);
+    await wait(thread,'completed');
+    assert.equal(executions,decision==='approved'?1:0);
+    assert.deepEqual(toolResult.ok,false);
+    const row=(await events(thread.id)).find(e=>e.type==='tool.result'&&e.data.name==='close_pr');
+    assert.equal(row.data.ok,false);
+    assert.equal(row.data.summary,decision==='approved'?'PR 已被关闭':'负责人驳回了这项操作');
+  }
+});
+
 test('智能体读取并更新项目交付计划，旧版本写入被拒绝',async()=>{
   let step=0;
   const plan={kind:'sprint',name:'验证迭代',target:'2027-01-04',expectedBoardRev:0,expectedTaskRev:0};

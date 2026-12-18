@@ -302,7 +302,8 @@ function humanReviewHTML(review, pr) {
       (review.human && review.human.at ? ' · ' + esc(fmtWhen(review.human.at)) : '') + '</span>' +
       '<button type="button" class="btn btn--text" data-action="merge-review" data-review="' + reviewId + '" title="使用 merge commit 合并">合并到 ' + esc(review.base || 'main') + '（merge commit）</button>';
   } else {
-    actions = '<button type="button" class="btn" data-action="approve-review" data-review="' + reviewId + '">负责人通过</button>' +
+    actions = (review.human?.approved===false?'<span class="review-note">负责人已退回</span>':'') +
+      '<button type="button" class="btn" data-action="approve-review" data-review="' + reviewId + '">负责人通过</button>' +
       '<button type="button" class="btn btn--text" data-action="reject-review" data-review="' + reviewId + '">退回</button>';
   }
   const hint = !merged && (review.verdict !== 'pass' || review.stats?.partial)
